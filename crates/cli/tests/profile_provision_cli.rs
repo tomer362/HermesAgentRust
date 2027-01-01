@@ -547,3 +547,66 @@ fn fresh_create_mirrors_launch_credentials_and_honors_policy_flags() {
     );
     assert!(!state.join("profiles/clone-bare").exists());
 }
+
+#[test]
+fn profile_create_reports_live_multiplexer_served_status() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(state.join("config.yaml"), "model:\n  default: m\n").unwrap();
+
+    // No live multiplexer: the default "start the gateway" next step.
+    let plain = cli(&state, &home, &["profile", "create", "plain", "--no-alias"]);
+    assert!(
+        plain.status.success(),
+        "{} {}",
+        stdout(&plain),
+        stderr(&plain)
+    );
+    assert!(
+        stdout(&plain).contains("plain gateway start"),
+        "{}",
+        stdout(&plain)
+    );
+
+    std::fs::write(
+        hermes_config::gateway_pid::path(&state),
+        serde_json::json!({
+            "pid": std::process::id(),
+            "kind": hermes_config::gateway_pid::GATEWAY_KIND
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The live gateway already serves the new profile: report it is served now.
+    std::fs::write(
+        state.join("gateway_state.json"),
+        r#"{"served_profiles": ["default", "hot"]}"#,
+    )
+    .unwrap();
+    let hot = cli(&state, &home, &["profile", "create", "hot", "--no-alias"]);
+    assert!(hot.status.success(), "{} {}", stdout(&hot), stderr(&hot));
+    assert!(
+        stdout(&hot).contains("(served now by the running multiplexed gateway"),
+        "{}",
+        stdout(&hot)
+    );
+
+    // A live gateway that has not recorded the new profile suggests a restart.
+    std::fs::write(
+        state.join("gateway_state.json"),
+        r#"{"served_profiles": ["default"]}"#,
+    )
+    .unwrap();
+    let cold = cli(&state, &home, &["profile", "create", "cold", "--no-alias"]);
+    assert!(cold.status.success(), "{} {}", stdout(&cold), stderr(&cold));
+    assert!(
+        stdout(&cold).contains(
+            "hermes gateway restart    Serve this profile from the running multiplexed gateway"
+        ),
+        "{}",
+        stdout(&cold)
+    );
+}

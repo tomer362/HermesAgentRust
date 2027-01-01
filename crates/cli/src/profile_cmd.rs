@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use hermes_config::document as doc;
+use hermes_config::profile_alias;
 use hermes_config::profile_config::{
     AGENTS_FILE, SOUL_FILE, read_identity_text, write_identity_text,
 };
@@ -17,7 +18,6 @@ use hermes_config::profile_remove::{GatewayStop, gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use serde_json::Value;
 
-use crate::profile_alias;
 use crate::profiles::Profiles;
 
 /// `_die`: print the message and exit.
@@ -447,7 +447,15 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     println!("\nNext steps:");
     println!("  {name} setup              Configure API keys and model");
     println!("  {name} chat               Start chatting");
-    println!("  {name} gateway start      Start the messaging gateway");
+    match created.served_now {
+        Some(true) => println!(
+            "  (served now by the running multiplexed gateway \u{2014} add its bot token and it connects)"
+        ),
+        Some(false) => println!(
+            "  hermes gateway restart    Serve this profile from the running multiplexed gateway"
+        ),
+        None => println!("  {name} gateway start      Start the messaging gateway"),
+    }
     if cloned {
         println!("\n  Edit {}/.env for different API keys", path.display());
         println!(
