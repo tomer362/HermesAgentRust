@@ -9,7 +9,8 @@
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`,
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`,
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`,
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md` and
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`,
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE7_PARITY.md` and
 //! `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
@@ -114,6 +115,7 @@ mod tools_admin;
 mod update_admin;
 mod vault;
 mod webapp_admin;
+mod webapp_relay_admin;
 mod webhooks;
 mod workspaces;
 mod ws;
@@ -357,6 +359,10 @@ pub(super) struct DashboardState {
     host_terminal_transport: Mutex<Arc<dyn webapp_admin::HostTerminalTransport>>,
     /// Injectable Bot Desktop RFB transport seam.
     display_transport: Mutex<Arc<dyn webapp_admin::DisplayTransport>>,
+    /// Injectable Webapp relay HTTP/WebSocket transport seam (`/api/relay/*`).
+    webapp_relay_transport: Mutex<Arc<dyn webapp_relay_admin::WebappRelayTransport>>,
+    /// Live relayed Webapp sockets keyed by connection id for removal/re-point teardown.
+    relay_sockets: webapp_relay_admin::RelaySocketRegistry,
 }
 
 impl DashboardState {
@@ -481,6 +487,10 @@ impl DashboardState {
             display_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             host_terminal_transport: Mutex::new(host_terminal_transport),
             display_transport: Mutex::new(webapp_admin::default_display_transport()),
+            webapp_relay_transport: Mutex::new(Arc::new(
+                webapp_relay_admin::DefaultWebappRelayTransport,
+            )),
+            relay_sockets: webapp_relay_admin::RelaySocketRegistry::default(),
         }
     }
 
@@ -2358,7 +2368,7 @@ pub(super) async fn gate(
         };
         return security_headers(response, &path);
     }
-    if ws::is_ws_path(&path) {
+    if ws::is_ws_path(&path) || webapp_relay_admin::is_relay_ws_upgrade(&path, request.headers()) {
         return security_headers(next.run(request).await, &path);
     }
     if is_public_path(&path) {
@@ -3176,6 +3186,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .merge(gateway_control_admin::router())
         .merge(health_admin::router())
         .merge(import_admin::router())
+        .merge(webapp_relay_admin::router())
         .with_state(state)
 }
 
@@ -4272,6 +4283,8 @@ mod slice5_tests;
 
 #[cfg(test)]
 mod slice6_tests;
+#[cfg(test)]
+mod slice7_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
