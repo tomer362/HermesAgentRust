@@ -382,46 +382,22 @@ fn resolve_scoped_path(
     value: &str,
     root: &Path,
     data_root: &Path,
-    expand_placeholders: bool,
+    _expand_placeholders: bool,
 ) -> Result<PathBuf, String> {
-    let expanded = if expand_placeholders {
-        expand(value, root, data_root)
-    } else {
-        value.to_owned()
-    };
     if let Some(rest) = value.strip_prefix("./") {
         normalize_join(root, rest)
     } else if value == "${PLUGIN_ROOT}" || value.starts_with("${PLUGIN_ROOT}/") {
-        let rest = if expand_placeholders {
-            expanded
-                .strip_prefix(&root.to_string_lossy().into_owned())
-                .unwrap_or_default()
-                .trim_start_matches('/')
-                .to_owned()
-        } else {
-            value
-                .trim_start_matches("${PLUGIN_ROOT}")
-                .trim_start_matches('/')
-                .to_owned()
-        };
-        normalize_join(root, &rest)
+        let rest = value
+            .strip_prefix("${PLUGIN_ROOT}")
+            .unwrap_or_default()
+            .trim_start_matches(|ch| ch == '/' || ch == '\\');
+        normalize_join(root, rest)
     } else if value == "${PLUGIN_DATA}" || value.starts_with("${PLUGIN_DATA}/") {
-        if expand_placeholders {
-            let expanded_value = expand(value, root, data_root);
-            let base = data_root.to_string_lossy().into_owned();
-            let rest = expanded_value
-                .strip_prefix(&base)
-                .unwrap_or_default()
-                .trim_start_matches('/')
-                .to_owned();
-            normalize_join(data_root, &rest)
-        } else {
-            let rest = value
-                .trim_start_matches("${PLUGIN_DATA}")
-                .trim_start_matches('/')
-                .to_owned();
-            normalize_join(data_root, &rest)
-        }
+        let rest = value
+            .strip_prefix("${PLUGIN_DATA}")
+            .unwrap_or_default()
+            .trim_start_matches(|ch| ch == '/' || ch == '\\');
+        normalize_join(data_root, rest)
     } else {
         Err("path must start with ./, ${PLUGIN_ROOT}, or ${PLUGIN_DATA}".to_owned())
     }
