@@ -106,7 +106,9 @@ pub struct KanbanRuntimeSettings {
     pub dispatch_interval_seconds: u64,
     pub notify_interval_seconds: u64,
     pub max_spawn: Option<usize>,
+    pub max_in_progress: Option<usize>,
     pub max_in_progress_per_profile: Option<usize>,
+    pub dispatch_profiles: Option<Vec<String>>,
     pub failure_limit: i64,
     pub claim_ttl_seconds: i64,
     pub stale_timeout_seconds: i64,
@@ -125,7 +127,9 @@ impl Default for KanbanRuntimeSettings {
             dispatch_interval_seconds: 60,
             notify_interval_seconds: 5,
             max_spawn: None,
+            max_in_progress: None,
             max_in_progress_per_profile: None,
+            dispatch_profiles: None,
             failure_limit: 2,
             claim_ttl_seconds: 1800,
             stale_timeout_seconds: 0,
@@ -362,6 +366,29 @@ impl Default for GatewaySettings {
     }
 }
 
+fn parse_dispatch_profiles(value: Option<&Value>) -> Option<Vec<String>> {
+    let value = value?;
+    let names = match value {
+        Value::Null => Vec::new(),
+        Value::String(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        // A malformed present value fails closed (claims nothing).
+        _ => Vec::new(),
+    };
+    Some(names)
+}
+
 fn kanban_runtime_settings(
     config: &Value,
     env: &dyn Fn(&str) -> Option<String>,
@@ -396,9 +423,10 @@ fn kanban_runtime_settings(
         .and_then(Value::as_u64)
         .filter(|value| *value >= 1)
         .unwrap_or(defaults.notify_interval_seconds);
-    let max_spawn =
-        positive_usize(get("max_spawn")).or_else(|| positive_usize(get("max_in_progress")));
+    let max_spawn = positive_usize(get("max_spawn"));
+    let max_in_progress = positive_usize(get("max_in_progress"));
     let max_in_progress_per_profile = positive_usize(get("max_in_progress_per_profile"));
+    let dispatch_profiles = parse_dispatch_profiles(get("dispatch_profiles"));
     let failure_limit = get("failure_limit")
         .and_then(Value::as_i64)
         .filter(|value| *value >= 1)
@@ -436,7 +464,9 @@ fn kanban_runtime_settings(
         dispatch_interval_seconds,
         notify_interval_seconds,
         max_spawn,
+        max_in_progress,
         max_in_progress_per_profile,
+        dispatch_profiles,
         failure_limit,
         claim_ttl_seconds,
         stale_timeout_seconds,
@@ -861,7 +891,9 @@ mod tests {
                 "notify_in_gateway": true,
                 "dispatch_interval_seconds": 15,
                 "max_spawn": 3,
+                "max_in_progress": 5,
                 "max_in_progress_per_profile": 2,
+                "dispatch_profiles": ["worker", " reviewer "],
                 "failure_limit": 4,
                 "dispatch_stale_timeout_seconds": 300,
                 "reconcile_orphans": false,
@@ -876,7 +908,23 @@ mod tests {
         assert!(enabled.kanban.notify_enabled);
         assert_eq!(enabled.kanban.dispatch_interval_seconds, 15);
         assert_eq!(enabled.kanban.max_spawn, Some(3));
+        assert_eq!(enabled.kanban.max_in_progress, Some(5));
         assert_eq!(enabled.kanban.max_in_progress_per_profile, Some(2));
+        assert_eq!(
+            enabled.kanban.dispatch_profiles,
+            Some(vec!["worker".to_owned(), "reviewer".to_owned()])
+        );
+        let csv_profiles = GatewaySettings::from_config(
+            &json!({"kanban": {"dispatch_profiles": "ops, coder"}}),
+            &no_env,
+        );
+        assert_eq!(
+            csv_profiles.kanban.dispatch_profiles,
+            Some(vec!["ops".to_owned(), "coder".to_owned()])
+        );
+        let empty_profiles =
+            GatewaySettings::from_config(&json!({"kanban": {"dispatch_profiles": null}}), &no_env);
+        assert_eq!(empty_profiles.kanban.dispatch_profiles, Some(Vec::new()));
         assert_eq!(enabled.kanban.failure_limit, 4);
         assert_eq!(enabled.kanban.stale_timeout_seconds, 300);
         assert!(!enabled.kanban.reconcile_orphans);

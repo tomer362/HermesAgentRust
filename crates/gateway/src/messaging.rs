@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use hermes_tools::messaging::{
-    AgentDelivery, ArtifactDelivery, PlatformMessenger, ReactionReceipt,
+    AgentDelivery, ArtifactDelivery, KanbanWakeRequest, PlatformMessenger, ReactionReceipt,
 };
 use serde_json::Value;
 
@@ -542,6 +542,144 @@ impl PlatformMessenger for GatewayMessenger {
     ) -> Result<ArtifactDelivery, String> {
         self.upload_artifact_with_metadata(platform_name, chat_id, thread_id, path, metadata)
             .await
+    }
+
+    async fn upload_artifacts(
+        &self,
+        platform_name: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        paths: &[PathBuf],
+        metadata: Option<&Value>,
+    ) -> Vec<Result<ArtifactDelivery, String>> {
+        let platform_name = platform_name.trim().to_ascii_lowercase();
+        let chat_id = chat_id.trim();
+        if platform_name.is_empty() || chat_id.is_empty() {
+            return paths
+                .iter()
+                .map(|_| Err("upload_artifacts requires a platform and chat_id".to_owned()))
+                .collect();
+        }
+        let platform = match self.platform(&platform_name) {
+            Ok(platform) => platform,
+            Err(error) => return paths.iter().map(|_| Err(error.clone())).collect(),
+        };
+        if !platform.capabilities().supports_media {
+            let error = format!("platform {platform_name:?} does not support artifact uploads");
+            return paths.iter().map(|_| Err(error.clone())).collect();
+        }
+        let target = {
+            let mut target = format!("{platform_name}:{chat_id}");
+            if let Some(thread) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+                target.push(':');
+                target.push_str(thread);
+            }
+            target
+        };
+        let mut results: Vec<Option<Result<ArtifactDelivery, String>>> =
+            (0..paths.len()).map(|_| None).collect();
+        let mut image_indices: Vec<usize> = Vec::new();
+        let mut image_locations: Vec<(String, String)> = Vec::new();
+        let mut image_paths: Vec<PathBuf> = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() => {}
+                    _ => {
+                        results[index] = Some(Err(format!(
+                            "artifact path is not a regular file: {}",
+                            path.display()
+                        )));
+                        continue;
+                    }
+                }
+                match std::fs::canonicalize(path) {
+                    Ok(location) => {
+                        image_indices.push(index);
+                        image_locations
+                            .push((location.to_string_lossy().into_owned(), String::new()));
+                        image_paths.push(path.clone());
+                    }
+                    Err(error) => {
+                        results[index] = Some(Err(format!("resolve artifact path: {error}")));
+                    }
+                }
+            }
+        }
+        let mut batch_metadata = metadata
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(thread) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+            batch_metadata
+                .entry("thread_id".to_owned())
+                .or_insert_with(|| Value::String(thread.to_owned()));
+        }
+        let batch_metadata = (!batch_metadata.is_empty()).then_some(Value::Object(batch_metadata));
+        if !image_locations.is_empty() {
+            let sent = platform
+                .send_multiple_images(chat_id, &image_locations, batch_metadata.as_ref())
+                .await;
+            for (position, index) in image_indices.into_iter().enumerate() {
+                let path = &image_paths[position];
+                let location = image_locations[position].0.clone();
+                if sent.success {
+                    results[index] = Some(Ok(ArtifactDelivery {
+                        target: target.clone(),
+                        platform: Some(platform.id().to_string()),
+                        chat_id: Some(chat_id.to_owned()),
+                        path: location,
+                        message_id: sent.message_id.clone(),
+                    }));
+                } else {
+                    results[index] = Some(Err(format!(
+                        "{} rejected image batch upload {}: {}",
+                        platform.id(),
+                        path.display(),
+                        sent.error.as_deref().unwrap_or("unknown error")
+                    )));
+                }
+            }
+        }
+        for (index, path) in paths.iter().enumerate() {
+            if results[index].is_some() {
+                continue;
+            }
+            results[index] = Some(
+                self.upload_artifact_with_metadata(
+                    &platform_name,
+                    chat_id,
+                    thread_id,
+                    path,
+                    metadata,
+                )
+                .await,
+            );
+        }
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err("upload was not attempted".to_owned())))
+            .collect()
+    }
+
+    async fn wake_session(&self, request: KanbanWakeRequest) -> Result<(), String> {
+        // Bounded production fallback: no in-process gateway session-admission handle is
+        // wired into this bridge yet, so deliver the synthetic wake through the same chat
+        // route as a notification (recorded as a documented gap in the parity notes).
+        self.send_notification(
+            &request.platform,
+            &request.chat_id,
+            request.thread_id.as_deref(),
+            &request.text,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 }
 

@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hermes_sqlite::{CompleteInput, GitOutput, GitRunner, KanbanActor, KanbanStore, NewTask};
+use hermes_sqlite::{
+    CompleteInput, GitOutput, GitRunner, KanbanActor, KanbanStore, NewTask, SystemGitRunner,
+};
 
 #[derive(Default)]
 struct FakeConfig {
@@ -417,4 +419,339 @@ fn worktree_cleanup_defers_when_shared_with_another_live_task() {
         "{events:?}"
     );
     let _ = shared;
+}
+
+#[test]
+fn board_default_workdir_persists_and_anchors_worktrees() {
+    let (dir, store) = store();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let (git, _config) = FakeGit::new(&repo);
+
+    let created = store.create_board("ops", Some("Ops")).unwrap();
+    assert_eq!(created.default_workdir, None);
+    let updated = store
+        .set_board_default_workdir("ops", Some(&repo.display().to_string()))
+        .unwrap();
+    assert_eq!(
+        updated.default_workdir.as_deref(),
+        Some(repo.display().to_string().as_str())
+    );
+    let boards = store.list_boards().unwrap();
+    let listed = boards.iter().find(|board| board.slug == "ops").unwrap();
+    assert_eq!(listed.default_workdir, updated.default_workdir);
+    assert_eq!(
+        store.board_default_workdir("ops").unwrap(),
+        updated.default_workdir
+    );
+
+    // Worktree tasks inherit the board default workdir at creation and anchor under the repo.
+    let inherited = store
+        .create_task("ops", &op(), worktree_task(None))
+        .unwrap()
+        .task;
+    assert_eq!(inherited.workspace_path, updated.default_workdir);
+    let resolved = store
+        .resolve_task_workspace_with_git("ops", &inherited.id, None, &git)
+        .unwrap();
+    let expected = repo
+        .canonicalize()
+        .unwrap()
+        .join(".worktrees")
+        .join(&inherited.id);
+    assert_eq!(
+        resolved.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+
+    // `dir` tasks inherit it too; scratch tasks never do.
+    let dir_task = store
+        .create_task(
+            "ops",
+            &op(),
+            NewTask {
+                title: "dir task".to_owned(),
+                assignee: "worker".to_owned(),
+                workspace_kind: Some("dir".to_owned()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    assert_eq!(dir_task.workspace_path, updated.default_workdir);
+    let scratch_task = store
+        .create_task(
+            "ops",
+            &op(),
+            NewTask {
+                title: "scratch".to_owned(),
+                assignee: "worker".to_owned(),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    assert_eq!(scratch_task.workspace_path, None);
+
+    // A relative board default is refused loudly.
+    store
+        .set_board_default_workdir("ops", Some("relative/repo"))
+        .unwrap();
+    let relative = store
+        .create_task("ops", &op(), worktree_task(None))
+        .unwrap()
+        .task;
+    let error = store
+        .resolve_task_workspace_with_git("ops", &relative.id, None, &git)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("non-absolute worktree path"), "{error}");
+
+    // Clearing the default restores the guidance error.
+    let cleared = store.set_board_default_workdir("ops", None).unwrap();
+    assert_eq!(cleared.default_workdir, None);
+    let none_task = store
+        .create_task("ops", &op(), worktree_task(None))
+        .unwrap()
+        .task;
+    let error = store
+        .resolve_task_workspace_with_git("ops", &none_task.id, None, &git)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("default_workdir"), "{error}");
+}
+
+#[test]
+fn completion_prose_artifacts_stage_before_cleanup_and_symlink_escape_is_rejected() {
+    let (dir, store) = store();
+    let task = store
+        .create_task(
+            "default",
+            &op(),
+            NewTask {
+                title: "prose artifacts".to_owned(),
+                assignee: "worker".to_owned(),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    let workspace = store
+        .resolve_task_workspace_with_git("default", &task.id, None, &SystemGitRunner)
+        .unwrap();
+    let report = workspace.join("report.txt");
+    std::fs::write(&report, b"prose deliverable").unwrap();
+    let outcome = store
+        .complete_task(
+            "default",
+            &op(),
+            &task.id,
+            CompleteInput {
+                summary: Some(format!(
+                    "Built the report at {}. It is ready.",
+                    report.display()
+                )),
+                result: None,
+                metadata: None,
+                created_cards: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.attachments.len(), 1, "{:?}", outcome.attachments);
+    let staged = std::path::Path::new(&outcome.attachments[0].stored_path);
+    assert!(staged.is_file(), "{}", staged.display());
+    assert_eq!(std::fs::read(staged).unwrap(), b"prose deliverable");
+    assert!(
+        staged.starts_with(
+            dir.path()
+                .canonicalize()
+                .unwrap()
+                .join("kanban/attachments")
+        )
+    );
+    let completed = store
+        .list_events("default", &task.id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "completed")
+        .unwrap();
+    let artifacts = completed.payload.unwrap()["artifacts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(
+        artifacts[0].as_str().unwrap(),
+        staged.canonicalize().unwrap().to_string_lossy()
+    );
+
+    // A symlink inside the scratch workspace pointing outside is refused, and the task stays live.
+    let escape_task = store
+        .create_task(
+            "default",
+            &op(),
+            NewTask {
+                title: "symlink escape".to_owned(),
+                assignee: "worker".to_owned(),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    let escape_workspace = store
+        .resolve_task_workspace_with_git("default", &escape_task.id, None, &SystemGitRunner)
+        .unwrap();
+    let outside = dir.path().join("outside-secret.txt");
+    std::fs::write(&outside, b"outside").unwrap();
+    #[cfg(unix)]
+    {
+        let link = escape_workspace.join("leak.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let error = store
+            .complete_task(
+                "default",
+                &op(),
+                &escape_task.id,
+                CompleteInput {
+                    summary: Some("done".to_owned()),
+                    result: None,
+                    metadata: Some(serde_json::json!({
+                        "artifacts": [link.display().to_string()]
+                    })),
+                    created_cards: Vec::new(),
+                },
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("escapes the managed scratch workspace"),
+            "{error}"
+        );
+        let unchanging = store.task_for_dispatch("default", &escape_task.id).unwrap();
+        assert_ne!(unchanging.status, "done");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+}
+
+#[test]
+fn cleanup_defers_when_sibling_board_or_unreadable_board_uses_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = KanbanStore::open_at(&home.join("kanban.db")).unwrap();
+    let task = store
+        .create_task(
+            "default",
+            &op(),
+            NewTask {
+                title: "shared across boards".to_owned(),
+                assignee: "worker".to_owned(),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    let workspace = store
+        .resolve_task_workspace_with_git("default", &task.id, None, &SystemGitRunner)
+        .unwrap();
+
+    let sibling_dir = home.join("kanban/boards/other");
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    let sibling = KanbanStore::open_at(&sibling_dir.join("kanban.db")).unwrap();
+    let sibling_task = sibling
+        .create_task(
+            "default",
+            &op(),
+            NewTask {
+                title: "live sibling".to_owned(),
+                assignee: "worker".to_owned(),
+                workspace_kind: Some("scratch".to_owned()),
+                workspace_path: Some(workspace.display().to_string()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    assert_eq!(sibling_task.status, "ready");
+
+    store
+        .complete_task(
+            "default",
+            &op(),
+            &task.id,
+            CompleteInput {
+                summary: Some("done".to_owned()),
+                result: None,
+                metadata: None,
+                created_cards: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        workspace.is_dir(),
+        "sibling live task must defer cleanup of the shared workspace"
+    );
+    let event = store
+        .list_events("default", &task.id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "workspace_cleanup_deferred_shared")
+        .unwrap();
+    assert_eq!(event.payload.unwrap()["reason"], "shared");
+
+    // An unreadable sibling board database defers cleanup with reason "unknown".
+    let second = store
+        .create_task(
+            "default",
+            &op(),
+            NewTask {
+                title: "unknown sharing".to_owned(),
+                assignee: "worker".to_owned(),
+                workspace_kind: Some("scratch".to_owned()),
+                workspace_path: Some(workspace.display().to_string()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    let second_workspace = workspace.clone();
+    store
+        .complete_task(
+            "default",
+            &op(),
+            &second.id,
+            CompleteInput {
+                summary: Some("done".to_owned()),
+                result: None,
+                metadata: None,
+                created_cards: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let broken_dir = home.join("kanban/boards/broken");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(broken_dir.join("kanban.db"), b"not a sqlite database").unwrap();
+    // Remove the sibling live task so only the corrupt DB scan remains.
+    let connection = rusqlite::Connection::open(sibling_dir.join("kanban.db")).unwrap();
+    connection
+        .execute("UPDATE tasks SET status = 'done'", [])
+        .unwrap();
+    drop(connection);
+    let removed = store
+        .cleanup_workspace_after_terminal_with_git("default", &second.id, &SystemGitRunner)
+        .unwrap();
+    assert!(!removed);
+    assert!(second_workspace.is_dir());
+    let event = store
+        .list_events("default", &second.id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "workspace_cleanup_deferred_shared")
+        .unwrap();
+    assert_eq!(event.payload.unwrap()["reason"], "unknown");
 }
