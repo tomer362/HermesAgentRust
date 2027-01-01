@@ -650,17 +650,15 @@ impl SystemProcessProbe {
 
 impl ProcessProbe for SystemProcessProbe {
     fn pid_exists(&self, pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
         #[cfg(unix)]
         {
-            rustix::process::Pid::from_raw(pid as i32)
-                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+            pid != 0
+                && rustix::process::Pid::from_raw(pid as i32)
+                    .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
         }
         #[cfg(not(unix))]
         {
-            true
+            pid != 0
         }
     }
 
