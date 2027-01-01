@@ -4402,7 +4402,25 @@ impl RpcServer {
                     );
                 }
                 let rows = self.profile_skill_rows().await?;
-                exec(format_skills_list_text(&rows))
+                let cwd = live
+                    .as_ref()
+                    .map(|session| lock(&session.state).cwd.clone())
+                    .filter(|cwd| !cwd.trim().is_empty());
+                let root = self.inner.profile_root.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    let mut output = format_skills_list_text(&rows);
+                    if let Some(notice) = hermes_config::skills::project_skills_notice_for_profile(
+                        &root,
+                        cwd.as_deref().map(Path::new),
+                    ) {
+                        output.push('\n');
+                        output.push_str(&notice);
+                    }
+                    output
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+                exec(output)
             }
             "goal" => {
                 let result = self.slash_goal(arg, &live).await;

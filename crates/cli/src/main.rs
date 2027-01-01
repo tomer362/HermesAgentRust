@@ -114,6 +114,7 @@ mod setup_terminal;
 mod skills_config_cmd;
 mod skills_hub_cmd;
 mod skills_opt;
+mod skills_secret_prompt;
 mod skills_tap;
 mod skills_trust;
 mod skin_cmd;
@@ -2210,6 +2211,15 @@ enum SkillsAction {
         enable: Vec<String>,
         #[arg(long = "disable")]
         disable: Vec<String>,
+        /// Enable every skill in a category (repeatable).
+        #[arg(long = "enable-category")]
+        enable_category: Vec<String>,
+        /// Disable every skill in a category (repeatable; essential skills stay enabled).
+        #[arg(long = "disable-category")]
+        disable_category: Vec<String>,
+        /// Interactive numbered checklist (upstream checklist parity when no curses UI).
+        #[arg(long)]
+        interactive: bool,
         #[arg(long)]
         json: bool,
     },
@@ -3051,6 +3061,12 @@ async fn run() -> Result<()> {
             {
                 eprintln!("{notice}");
             }
+            if interactive_chat
+                && let Some(notice) =
+                    hermes_config::skills::project_skills_notice_for_profile(&root, None)
+            {
+                eprintln!("{notice}");
+            }
             // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
             let toolsets = if !explicit_toolsets && interactive_chat && !fixture_tools {
                 hermes_tools::cli_default_toolsets(&config_source)
@@ -3062,12 +3078,22 @@ async fn run() -> Result<()> {
                 .as_ref()
                 .map(|path| FixtureModel::open(path))
                 .transpose()?;
+            let project_cwd = workspace
+                .as_ref()
+                .map(|workspace| workspace.root_path().to_path_buf())
+                .or_else(|| std::env::current_dir().ok());
             let mut tools = Tools::new(
                 fixture.is_some() || fixture_tools,
                 &toolsets,
                 workspace,
                 &root,
-            );
+            )
+            .with_project_cwd(project_cwd);
+            if interactive_chat && crate::skills_secret_prompt::is_interactive_stdin() {
+                tools = tools.with_skill_secret_capture(
+                    crate::skills_secret_prompt::terminal_secret_capture(&root),
+                );
+            }
             if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&config_source) {
                 tools = tools.with_tool_search(search_config);
             }
@@ -5077,10 +5103,24 @@ async fn run() -> Result<()> {
                 platform,
                 enable,
                 disable,
+                enable_category,
+                disable_category,
+                interactive,
                 json,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                skills_config_cmd::run(&root, platform.as_deref(), &enable, &disable, json)?;
+                skills_config_cmd::run(
+                    &root,
+                    skills_config_cmd::ConfigRequest {
+                        platform: platform.as_deref(),
+                        enable: &enable,
+                        disable: &disable,
+                        enable_category: &enable_category,
+                        disable_category: &disable_category,
+                        interactive,
+                        json,
+                    },
+                )?;
             }
             SkillsAction::Publish {
                 skill_path,

@@ -284,6 +284,41 @@ override is configured, so offline/CI runs stay local.
   (`skills/.usage.json`) and corrupted-record fail-closed behavior are covered; terminal already
   enforces `skill_lock::command_refusal` on foreground/background/programmatic paths.
 
+### Depth slice 4 (ClawHub budget/concurrency, session cwd/notices/secret prompts, publish/config)
+
+- **ClawHub catalog budget + owner enrichment workers** (`skills_hub/sources.rs`,
+  `tests/skills_hub_depth.rs`): interactive full-catalog walks (`max_items > 0`) stop at the
+  upstream 12s wall-clock budget (`CLAWHUB_CATALOG_WALK_BUDGET`, injectable clock via
+  `with_now`/`with_catalog_budget`) and never cache a budget-cut partial walk; the offline index
+  builder (`max_items == 0`) stays unbounded. `enrich_owners` runs a bounded worker pool
+  (`CLAWHUB_OWNER_ENRICH_WORKERS` = 30, `with_owner_workers`) with at most `workers` lookups in
+  flight, dispatches no new lookup past the deadline, drops an in-flight result arriving past it,
+  keeps the 50-consecutive-failure abort and reports deterministic counts with fake clock/HTTP.
+- **Project-local session cwd pinning and notices** (`crates/tools/src/dispatcher.rs`,
+  `skills_readiness.rs`, `crates/config/src/skills.rs`, `crates/sqlite/src/session_resources.rs`,
+  `crates/gateway/src/api_server/mod.rs`, `crates/rpc/src/backend.rs`, `crates/cli/src/`):
+  `Tools::with_project_cwd` rebuilds `skills_list`/`skill_view` with the turn's project cwd (maps
+  to `SkillsTool::with_project_cwd`); gateway turns read the stored session workspace via
+  `session_stored_cwd` (or `TurnSurfaces.project_cwd`), RPC `ProfileBackend` pins `request.cwd`,
+  and CLI chat pins the workspace/current dir. `untrusted_project_skills_root_for`,
+  `project_skills_notice_for` and `project_skills_notice_for_profile` add explicit-cwd trust
+  notices with upstream loaded/untrusted wording; CLI chat startup, interactive `/skills list`
+  and RPC `/skills` surface them. `secret_capture_with_prompt` builds a callback that trims and
+  persists a prompted value to the profile `.env`; `Tools::with_skill_secret_capture` forwards it
+  to both skill tools. CLI interactive TTY chat attaches a line-oriented terminal callback
+  (`skills_secret_prompt.rs`); RPC `ProfileBackend` bridges `PromptClient::prompt_value("secret")`
+  to the callback on multi-thread runtimes (current-thread/headless fails closed); gateway
+  `TurnSurfaces.secret_capture` is the hook, left `None` on unattended/streaming surfaces.
+- **Publish prompt + config checklist/flag parity** (`crates/cli/src/skills_hub_cmd.rs`,
+  `skills_config_cmd.rs`, `crates/cli/src/main.rs`): `skills publish` prompts once for a GitHub
+  token on an interactive TTY when the env/`gh`/App chain is anonymous, persists `GITHUB_TOKEN`
+  to the profile `.env` and retries with the PAT; injected `publish_with_prompt`/`prompt_publish_auth`
+  seams cover prompt capture and blank/cancel/non-interactive fallback to the existing error hint.
+  `skills config` adds repeatable `--enable-category`/`--disable-category` (category expansion
+  with essential-skill protection, unknown category error) and `--interactive` numbered text
+  checklist (platform choice, individual vs category modes, toggle list, essential guard) alongside
+  the existing flags/JSON listing.
+
 ## Gaps
 
 - Remote adapters now cover official/GitHub/ClawHub/skills.sh/URL plus the centralized Hermes
@@ -294,20 +329,23 @@ override is configured, so offline/CI runs stay local.
   tap-listing disk caches + `skills.sh.json` grouping sidecar, router index-skip/index-miss
   fallback budgets/overall timeout + timed-out reporting, skills.sh sitemap shard retries/gzip
   headers and stale cache fallback, ClawHub 429 `Retry-After` backoff and shared cross-process
-  disk caches for ClawHub/LobeHub/browse.sh/GitHub taps plus Hermes index. Still not ported:
-  ClawHub full-catalog wall-clock budget tuning and owner-enrichment concurrency (the port is
-  sequential with the same failure abort and budget).
+  disk caches for ClawHub/LobeHub/browse.sh/GitHub taps plus Hermes index, ClawHub interactive
+  catalog wall-clock budget and bounded owner-enrichment workers (slice 4).
 - CLI `skills update` requires remote adapters enabled and runs synchronously; no TUI/gateway
   update confirmation surface. Remote `skills inspect` requires metadata or a bundle from the
   configured router; local-skill inspection is unchanged.
-- Project-local loading is profile/CLI/cwd based; gateway session-cwd pinning and slash-command
-  untrusted notices beyond the helper are not wired. Project-tier provenance is reported through
-  the external root path. The interactive CLI/gateway secret-prompt callback is exposed as
-  `SkillsTool::with_secret_capture` but no terminal prompt UI is attached by default; only the
-  gateway unsupported hint/missing-env readiness fields are wired.
-- `skills publish` CLI has no interactive credential prompt (uses `GitHubAuth` env/`gh`/App
-  chain); `skills config` is non-interactive flags/list instead of the upstream curses checklist;
-  `skills browse` requires remote adapters enabled (offline local browse remains `skills list`).
+- Project-local session cwd pinning, slash-command untrusted notices and interactive secret
+  prompts are wired for CLI chat/TTY, RPC multi-thread `PromptClient("secret")` and gateway
+  `TurnSurfaces.secret_capture`; remaining limits: CLI prompt input echoes the typed value (no
+  masked termios prompt), gateway API streaming/local-viewer masked secret overlay is not wired
+  (`TurnSurfaces.secret_capture` stays `None` there, headless fail-closed), and RPC on a
+  current-thread runtime falls back to the fail-closed unsupported hint. Project-tier provenance
+  is still reported through the external root path.
+- `skills publish` now prompts on interactive TTYs for the PAT when the credential chain is
+  anonymous (non-interactive runs keep the existing error hint; prompt input is not masked).
+  `skills config` offers structured flags plus a numbered text checklist instead of the upstream
+  curses UI; `skills browse` still requires remote adapters enabled (offline local browse remains
+  `skills list`).
   `skills search`/`browse` now apply the Hermes-index source skip / index-miss fallback budget
   and skills.sh caches fall back to stale entries on fetch error.
 - Scanner rule simplifications without look-around remain (some `deception_hide`/`forget_rules`
@@ -359,5 +397,13 @@ override is configured, so offline/CI runs stay local.
   (GitHub rate-limit retry/clock/flag and tap-listing cache/grouping tests),
   `crates/cli/tests/skills_depth.rs` (config/browse/snapshot/publish CLI),
   `crates/cli/tests/skills_hub_remote.rs` (stale-index/generic install failure classification),
-  `crates/cli/tests/skills_curator.rs` (purge TTL/dry-run/ledger/rollback) and
-  `crates/cli/tests/skills_trust.rs` (symlinked skill count/listing confinement).
+  `crates/cli/tests/skills_curator.rs` (purge TTL/dry-run/ledger/rollback, background flag
+  async/synchronous output) and `crates/cli/tests/skills_trust.rs` (symlinked skill count/listing
+  confinement). Slice-4 tests: `skills_hub_depth.rs` (ClawHub catalog budget/partial-cache and
+  bounded owner workers, failure abort, fake-clock budget), `skills_readiness.rs`/
+  `dispatcher.rs` (prompt capture persistence, project-cwd pinning, headless fail-closed),
+  `config/skills.rs` (explicit-cwd notices), `rpc/backend.rs` (secret prompt bridge and
+  `request.cwd` project skill pinning), `gateway/api_server/mod.rs` (project cwd tools),
+  `cli/tests/chat_skills.rs` (untrusted `/skills list` notice), `cli/tests/skills_depth.rs`
+  (config category flags), unit tests in `skills_config_cmd.rs`/`skills_hub_cmd.rs`
+  (interactive checklist, publish credential prompt).

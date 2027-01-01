@@ -4,14 +4,17 @@
 //! network access.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 
 use hermes_tools::skills_hub::cache::IndexCache;
 use hermes_tools::skills_hub::github_auth::GitHubAuth;
 use hermes_tools::skills_hub::http::{HttpClient, HttpRequest, HttpResponse, HubClient};
 use hermes_tools::skills_hub::remote::HubRouter;
-use hermes_tools::skills_hub::sources::{GitHubSource, SkillMeta, SkillSource, SkillsShSource};
+use hermes_tools::skills_hub::sources::{
+    ClawHubSource, GitHubSource, SkillMeta, SkillSource, SkillsShSource,
+};
 use serde_json::{Value, json};
 
 fn meta(name: &str, source: &str, identifier: &str, trust: &str) -> SkillMeta {
@@ -881,4 +884,368 @@ fn github_grouping_sidecar_parser_flattens_first_grouping_wins() {
         Some("Decision Optimization")
     );
     assert!(GitHubSource::parse_skillsh_groupings("not json").is_none());
+}
+
+// ── ClawHub full-catalog budget and bounded owner-enrichment concurrency ──────────────────────
+
+const CLAWHUB_TEST_BASE: &str = "https://93.184.216.34/api/v1";
+
+struct CatalogBudgetHttp {
+    requests: AtomicUsize,
+    clock_ms: Arc<AtomicU64>,
+    step_ms: u64,
+    complete: bool,
+    stop_after: usize,
+}
+
+impl HttpClient for CatalogBudgetHttp {
+    fn get(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+        let page = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
+        self.clock_ms.fetch_add(self.step_ms, Ordering::SeqCst);
+        let body = if self.complete {
+            json!({"items": [{"slug": "complete", "displayName": "Complete"}]})
+        } else {
+            let slug = format!("skill-{page}");
+            let mut payload = json!({
+                "items": [{"slug": slug, "displayName": slug}],
+            });
+            if page < self.stop_after {
+                payload["nextCursor"] = json!(format!("cursor-{page}"));
+            }
+            payload
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string().into_bytes(),
+        })
+    }
+}
+
+fn clawhub_source(http: Arc<dyn HttpClient>) -> ClawHubSource {
+    ClawHubSource::new(
+        HubClient::new(http).with_allow_private(true),
+        CLAWHUB_TEST_BASE,
+    )
+}
+
+#[test]
+fn clawhub_full_catalog_walk_honors_injected_wall_clock_budget_and_skips_partial_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = IndexCache::with_default_ttl(temp.path().join("skills/.hub/index-cache"));
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock = Arc::clone(&clock_ms);
+    let partial_http = Arc::new(CatalogBudgetHttp {
+        requests: AtomicUsize::new(0),
+        clock_ms: Arc::clone(&clock_ms),
+        step_ms: 5_000,
+        complete: false,
+        stop_after: 10,
+    });
+    let partial_source = clawhub_source(Arc::clone(&partial_http) as Arc<dyn HttpClient>)
+        .with_cache(Some(cache.clone()))
+        .with_catalog_budget(Duration::from_secs(12))
+        .with_now(move || clock.load(Ordering::SeqCst) as f64 / 1000.0);
+    let partial = partial_source.search("", 10);
+    let ids: Vec<&str> = partial
+        .iter()
+        .map(|meta| meta.identifier.as_str())
+        .collect();
+    assert_eq!(ids, vec!["skill-1", "skill-2", "skill-3"]);
+    assert_eq!(
+        partial_http.requests.load(Ordering::SeqCst),
+        3,
+        "a 12s budget with 5s pages stops before a fourth request"
+    );
+
+    // The budget-cut walk must not poison the shared cache: a fresh source walks again and the
+    // complete one-page catalog is cached for the next instance.
+    let complete_http = Arc::new(CatalogBudgetHttp {
+        requests: AtomicUsize::new(0),
+        clock_ms: Arc::new(AtomicU64::new(0)),
+        step_ms: 5_000,
+        complete: true,
+        stop_after: 1,
+    });
+    let complete_source = clawhub_source(Arc::clone(&complete_http) as Arc<dyn HttpClient>)
+        .with_cache(Some(cache.clone()));
+    let complete = complete_source.search("", 10);
+    assert_eq!(complete.len(), 1);
+    assert_eq!(complete[0].identifier, "complete");
+    assert_eq!(complete_http.requests.load(Ordering::SeqCst), 1);
+
+    let cached_http = Arc::new(CatalogBudgetHttp {
+        requests: AtomicUsize::new(0),
+        clock_ms: Arc::new(AtomicU64::new(0)),
+        step_ms: 5_000,
+        complete: true,
+        stop_after: 1,
+    });
+    let cached = clawhub_source(Arc::clone(&cached_http) as Arc<dyn HttpClient>)
+        .with_cache(Some(cache))
+        .search("", 10);
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].identifier, "complete");
+    assert_eq!(
+        cached_http.requests.load(Ordering::SeqCst),
+        0,
+        "a complete walk is served from the shared catalog cache"
+    );
+
+    // Offline index-builder mode (max_items == 0) ignores the interactive budget and walks on.
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock = Arc::clone(&clock_ms);
+    let unbounded_http = Arc::new(CatalogBudgetHttp {
+        requests: AtomicUsize::new(0),
+        clock_ms: Arc::clone(&clock_ms),
+        step_ms: 20_000,
+        complete: false,
+        stop_after: 3,
+    });
+    let unbounded_source = clawhub_source(Arc::clone(&unbounded_http) as Arc<dyn HttpClient>)
+        .with_catalog_budget(Duration::from_secs(1))
+        .with_now(move || clock.load(Ordering::SeqCst) as f64 / 1000.0);
+    assert!(unbounded_source.search("", 0).is_empty());
+    assert_eq!(
+        unbounded_http.requests.load(Ordering::SeqCst),
+        3,
+        "index-builder catalog walks ignore the interactive wall-clock budget"
+    );
+}
+
+struct GateState {
+    active: usize,
+    max_active: usize,
+    permits: usize,
+}
+
+struct GateHttp {
+    state: Mutex<GateState>,
+    cv: Condvar,
+    started: mpsc::Sender<String>,
+    requests: AtomicUsize,
+}
+
+impl GateHttp {
+    fn new(started: mpsc::Sender<String>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                active: 0,
+                max_active: 0,
+                permits: 0,
+            }),
+            cv: Condvar::new(),
+            started,
+            requests: AtomicUsize::new(0),
+        })
+    }
+
+    fn release(&self, permits: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.permits += permits;
+        self.cv.notify_all();
+    }
+
+    fn max_active(&self) -> usize {
+        self.state.lock().unwrap().max_active
+    }
+}
+
+impl HttpClient for GateHttp {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let slug = request
+            .url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.active += 1;
+            state.max_active = state.max_active.max(state.active);
+            let _ = self.started.send(slug.clone());
+            while state.permits == 0 {
+                state = self.cv.wait(state).unwrap();
+            }
+            state.permits -= 1;
+            state.active -= 1;
+        }
+        let body = json!({
+            "skill": {"slug": slug},
+            "owner": {"handle": format!("owner-{slug}")},
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string().into_bytes(),
+        })
+    }
+}
+
+fn clawhub_meta(identifier: &str) -> SkillMeta {
+    SkillMeta {
+        name: identifier.to_owned(),
+        description: String::new(),
+        source: "clawhub".into(),
+        identifier: identifier.to_owned(),
+        trust_level: "community".into(),
+        repo: None,
+        path: None,
+        tags: Vec::new(),
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn clawhub_owner_enrichment_uses_bounded_concurrent_workers() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let gate = GateHttp::new(started_tx);
+    let source = clawhub_source(Arc::clone(&gate) as Arc<dyn HttpClient>).with_owner_workers(2);
+    let mut metas = vec![
+        clawhub_meta("s1"),
+        clawhub_meta("s2"),
+        clawhub_meta("s3"),
+        clawhub_meta("s4"),
+    ];
+    let handle = std::thread::spawn(move || {
+        let enriched = source.enrich_owners(&mut metas, None);
+        (metas, enriched)
+    });
+    let first = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first owner lookup starts");
+    let second = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second worker runs concurrently");
+    assert!(
+        started_rx.try_recv().is_err(),
+        "worker cap of 2 must keep the third lookup queued"
+    );
+    gate.release(2);
+    let third = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("third owner lookup starts after a slot frees");
+    let fourth = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fourth owner lookup starts after a slot frees");
+    assert_ne!(first, second);
+    assert_ne!(third, fourth);
+    gate.release(2);
+    let (metas, enriched) = handle.join().unwrap();
+    assert_eq!(enriched, 4);
+    assert_eq!(gate.max_active(), 2);
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 4);
+    let mut seen: Vec<String> = metas.iter().map(|meta| meta.identifier.clone()).collect();
+    seen.sort();
+    assert_eq!(seen, vec!["s1", "s2", "s3", "s4"]);
+    for meta in &metas {
+        assert_eq!(
+            meta.extra
+                .get("owner")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Some(format!("owner-{}", meta.identifier))
+        );
+    }
+}
+
+struct FailHttp {
+    requests: AtomicUsize,
+}
+
+impl HttpClient for FailHttp {
+    fn get(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(HttpResponse {
+            status: 404,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn clawhub_owner_enrichment_aborts_after_fifty_consecutive_failures() {
+    let http = Arc::new(FailHttp {
+        requests: AtomicUsize::new(0),
+    });
+    let source = clawhub_source(Arc::clone(&http) as Arc<dyn HttpClient>).with_owner_workers(1);
+    let mut metas: Vec<SkillMeta> = (0..60)
+        .map(|index| clawhub_meta(&format!("s{index}")))
+        .collect();
+    assert_eq!(source.enrich_owners(&mut metas, None), 0);
+    assert_eq!(
+        http.requests.load(Ordering::SeqCst),
+        50,
+        "dispatching stops at 50 consecutive failures"
+    );
+    assert!(metas.iter().all(|meta| !meta.extra.contains_key("owner")));
+}
+
+struct ClockedOwnerHttp {
+    clock_ms: Arc<AtomicU64>,
+    requests: AtomicUsize,
+}
+
+impl HttpClient for ClockedOwnerHttp {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.clock_ms.fetch_add(1_000, Ordering::SeqCst);
+        let slug = request
+            .url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let body = json!({
+            "skill": {"slug": slug},
+            "owner": {"handle": format!("owner-{slug}")},
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string().into_bytes(),
+        })
+    }
+}
+
+#[test]
+fn clawhub_owner_enrichment_stops_at_injected_wall_clock_budget() {
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let clock = Arc::clone(&clock_ms);
+    let http = Arc::new(ClockedOwnerHttp {
+        clock_ms: Arc::clone(&clock_ms),
+        requests: AtomicUsize::new(0),
+    });
+    let source = clawhub_source(Arc::clone(&http) as Arc<dyn HttpClient>)
+        .with_owner_workers(1)
+        .with_now(move || clock.load(Ordering::SeqCst) as f64 / 1000.0);
+    let mut metas: Vec<SkillMeta> = (0..4)
+        .map(|index| clawhub_meta(&format!("s{index}")))
+        .collect();
+    assert_eq!(
+        source.enrich_owners(&mut metas, Some(Duration::from_millis(1_500))),
+        1
+    );
+    assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        metas[0].extra.get("owner").and_then(Value::as_str),
+        Some("owner-s0")
+    );
+    assert!(metas[1].extra.get("owner").is_none());
+    assert!(metas[2].extra.get("owner").is_none());
+    assert!(metas[3].extra.get("owner").is_none());
+
+    let zero_http = Arc::new(FailHttp {
+        requests: AtomicUsize::new(0),
+    });
+    let zero_source =
+        clawhub_source(Arc::clone(&zero_http) as Arc<dyn HttpClient>).with_owner_workers(1);
+    let mut metas = vec![clawhub_meta("a"), clawhub_meta("b")];
+    assert_eq!(
+        zero_source.enrich_owners(&mut metas, Some(Duration::ZERO)),
+        0
+    );
+    assert_eq!(zero_http.requests.load(Ordering::SeqCst), 0);
 }

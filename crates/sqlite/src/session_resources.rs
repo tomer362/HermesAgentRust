@@ -472,6 +472,24 @@ pub fn get_session_api(root: &Path, id: &str) -> Result<Option<ApiSession>> {
     load_session(&connection, id)
 }
 
+/// Stored workspace cwd for a session (`session_metadata.cwd`), trimmed; `None` when the store
+/// or row is absent or the column is blank. Used to pin project-local skill discovery to the
+/// session workspace instead of the gateway process cwd.
+pub fn session_stored_cwd(root: &Path, id: &str) -> Result<Option<String>> {
+    let Some(connection) = read_connection(root)? else {
+        return Ok(None);
+    };
+    let cwd: Option<String> = connection
+        .query_row(
+            "SELECT NULLIF(TRIM(cwd), '') FROM session_metadata WHERE session_id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(cwd)
+}
+
 pub fn session_tombstoned(root: &Path, id: &str) -> Result<bool> {
     let Some(connection) = read_connection(root)? else {
         return Ok(false);

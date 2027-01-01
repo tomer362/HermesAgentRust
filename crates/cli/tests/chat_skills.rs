@@ -181,3 +181,53 @@ fn explicit_toolset_flag_replaces_the_default() {
     let (dir, _) = run(None, tool_replies(), &["--toolset", "todo"]);
     assert!(!dir.path().join("state/skills/demo/SKILL.md").exists());
 }
+
+#[test]
+fn slash_skills_list_reports_untrusted_project_skills_notice() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".hermes/skills/demo")).unwrap();
+    std::fs::write(
+        repo.join(".hermes/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: repo demo\n---\n# Demo\n",
+    )
+    .unwrap();
+    let replies = dir.path().join("replies.json");
+    std::fs::write(&replies, "[]").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["chat", "--fixture"])
+        .arg(&replies)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"/skills list\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let canonical = repo.canonicalize().unwrap();
+    assert!(
+        stdout.contains("◆ 1 project skill(s) found in")
+            && stdout.contains(&canonical.display().to_string()),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("hermes skills trust"), "stdout={stdout}");
+}
