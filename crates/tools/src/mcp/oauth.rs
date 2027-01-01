@@ -1703,6 +1703,90 @@ fn metadata_str(meta: &Map<String, Value>, key: &str) -> Option<String> {
 /// Actionable DCR refusal messages matching upstream `humanize_oauth_registration_error`
 /// (404 = provider has no RFC 7591 registration, typical for Google hosted MCP servers; 403 =
 /// allowlisted/pre-approved clients, with Figma's exact `client_name` quirk called out).
+/// Actionable provider-specific hints for token/registration/device failures. Returns `None`
+/// when the message is already actionable (for example the 403/404 DCR refusals produced by
+/// [`registration_failure_message`]) or unrecognized, so callers keep the original text.
+pub fn humanize_oauth_error(server_name: &str, server_url: &str, message: &str) -> Option<String> {
+    let sanitized = super::content::sanitize_error(message);
+    let bounded: String = sanitized.chars().take(400).collect();
+    let lower = bounded.to_ascii_lowercase();
+    if lower.contains("does not support automatic client registration")
+        || lower.contains("only allows pre-approved oauth clients")
+        || lower.contains("figma's remote mcp")
+        || lower.contains("client id metadata document")
+    {
+        return None;
+    }
+    let figma = figma_remote_mcp(server_name, server_url);
+    let guidance = if lower.contains("oauth token request rejected") {
+        let code = lower
+            .rsplit_once("): ")
+            .map(|(_, tail)| tail)
+            .unwrap_or(lower.as_str())
+            .split(|ch: char| ch.is_whitespace() || ch == ';')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        match code.as_str() {
+            "invalid_client" if figma => format!(
+                "the provider rejected this OAuth client. Figma only accepts allowlisted client names; clear oauth.client_id/client_secret or set client_name to \"{FIGMA_DCR_CLIENT_NAME}\" and run `hermes mcp login {server_name}`."
+            ),
+            "invalid_client" => format!(
+                "the provider rejected this OAuth client. Check oauth.client_id/oauth.client_secret under mcp_servers.{server_name}, or clear them and run `hermes mcp login {server_name}` to register a new client."
+            ),
+            "invalid_grant" => format!(
+                "the authorization code, refresh token or redirect URI was rejected. Run `hermes mcp login {server_name}` to authorize again."
+            ),
+            "invalid_scope" => format!(
+                "the provider rejected the requested OAuth scope. Check oauth.scope under mcp_servers.{server_name}."
+            ),
+            "unauthorized_client" => {
+                "this OAuth client is not authorized for the requested grant. Configure a pre-registered oauth.client_id/oauth.client_secret or use a supported flow.".to_owned()
+            }
+            "unsupported_grant_type" => {
+                "the provider does not support this OAuth grant type.".to_owned()
+            }
+            "access_denied" => format!(
+                "the authorization server denied the request. Run `hermes mcp login {server_name}` and approve the requested access."
+            ),
+            _ => return None,
+        }
+    } else if lower.contains("device authorization failed") {
+        if lower.contains("expired_token") {
+            format!(
+                "the device code expired before approval. Run `hermes mcp login {server_name} --flow device` again."
+            )
+        } else if lower.contains("access_denied") {
+            format!(
+                "the device authorization was denied. Run `hermes mcp login {server_name} --flow device` and approve the code."
+            )
+        } else {
+            return None;
+        }
+    } else if lower.contains("oauth client registration rejected") {
+        if lower.contains("invalid_redirect_uri") {
+            format!(
+                "the provider rejected the OAuth redirect URI. Check oauth.redirect_uri / oauth.redirect_port under mcp_servers.{server_name}."
+            )
+        } else if lower.contains("invalid_client_metadata") {
+            format!(
+                "the provider rejected the OAuth client metadata. Check oauth.client_name / oauth.scope under mcp_servers.{server_name}, or configure a pre-registered client."
+            )
+        } else {
+            format!(
+                "the provider rejected automatic client registration. Configure a pre-registered client with oauth.client_id/oauth.client_secret under mcp_servers.{server_name}, or supply a provider-allowed oauth.client_name."
+            )
+        }
+    } else if lower.contains("registration response had no client_id") {
+        format!(
+            "the provider's client registration response had no client_id. Configure a pre-registered client with oauth.client_id/oauth.client_secret under mcp_servers.{server_name}."
+        )
+    } else {
+        return None;
+    };
+    Some(format!("{bounded} — {guidance}"))
+}
+
 fn registration_failure_message(
     server_name: &str,
     server_url: &str,
@@ -3221,6 +3305,69 @@ mod tests {
         assert!(
             other_status.contains("OAuth client registration rejected (HTTP 500)"),
             "{other_status}"
+        );
+    }
+
+    #[test]
+    fn humanizer_adds_actionable_guidance_for_token_and_registration_errors() {
+        let grant = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth token request rejected (HTTP 400): invalid_grant",
+        )
+        .unwrap();
+        assert!(grant.contains("invalid_grant"), "{grant}");
+        assert!(grant.contains("hermes mcp login remote"), "{grant}");
+        let client = humanize_oauth_error(
+            "figma",
+            "https://mcp.figma.com/mcp",
+            "OAuth token request rejected (HTTP 401): invalid_client",
+        )
+        .unwrap();
+        assert!(client.contains("Claude Code"), "{client}");
+        let scope = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth token request rejected (HTTP 400): invalid_scope",
+        )
+        .unwrap();
+        assert!(scope.contains("oauth.scope"), "{scope}");
+        let redirect = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth client registration rejected (HTTP 400): invalid_redirect_uri",
+        )
+        .unwrap();
+        assert!(redirect.contains("redirect_uri"), "{redirect}");
+        let missing_client = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth client registration response had no client_id",
+        )
+        .unwrap();
+        assert!(
+            missing_client.contains("pre-registered"),
+            "{missing_client}"
+        );
+        let expired = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "Device authorization failed: expired_token",
+        )
+        .unwrap();
+        assert!(expired.contains("--flow device"), "{expired}");
+        // Already-actionable DCR refusals and unknown errors are left untouched.
+        assert!(
+            humanize_oauth_error(
+                "gmail",
+                "https://gmailmcp.googleapis.com/mcp",
+                "'gmail' does not support automatic client registration — ...",
+            )
+            .is_none()
+        );
+        assert!(
+            humanize_oauth_error("remote", "https://mcp.example.test/mcp", "network timeout",)
+                .is_none()
         );
     }
 }

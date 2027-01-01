@@ -24,6 +24,11 @@ use tokio::task::JoinHandle;
 use super::cache::{utility_rows_for_config, write_server_cache};
 use super::client::{ClientOptions, ListedPrompt, ListedResource, ListedTool, McpClient, McpError};
 use super::config::ServerConfig;
+use super::identity::adoption_identity;
+use super::ownership::{ConnectionOwnership, OwnershipError, OwnershipLedger};
+use super::snapshot_hub::{
+    SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorState {
@@ -99,7 +104,7 @@ pub enum MaintenanceAction {
     ConfigDisabled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SupervisedServerSnapshot {
     pub name: String,
     pub state: SupervisorState,
@@ -150,6 +155,8 @@ pub struct SupervisedServer {
     lifecycle_task: Mutex<Option<JoinHandle<()>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     in_flight: Arc<AtomicU32>,
+    profile: Option<PathBuf>,
+    hub: Option<Arc<SnapshotHub>>,
 }
 
 impl std::fmt::Debug for SupervisedServer {
@@ -212,7 +219,52 @@ fn write_cache_for(name: &str, config: &ServerConfig, client: &McpClient, tools:
     );
 }
 
+fn snapshot_from_inner(name: &str, inner: &SupervisedInner) -> SupervisedServerSnapshot {
+    SupervisedServerSnapshot {
+        name: name.to_owned(),
+        state: inner.state,
+        generation: inner.generation,
+        tools: inner.tools.clone(),
+        resources: inner.resources.clone(),
+        prompts: inner.prompts.clone(),
+        error: inner.error.clone(),
+        reconnect_attempts: inner.reconnect_attempts,
+        consecutive_failures: inner.consecutive_failures,
+        circuit_open_until: inner.circuit_open_until,
+        session_proven: inner.session_proven,
+        park_reason: inner.park_reason.clone(),
+        parked_probe_failures: inner.parked_probe_failures,
+    }
+}
+
+fn publish_snapshot_value(
+    hub: &Option<Arc<SnapshotHub>>,
+    profile: &Option<PathBuf>,
+    server_name: &str,
+    change: SnapshotChange,
+    snapshot: SupervisedServerSnapshot,
+) {
+    if let Some(hub) = hub {
+        hub.publish(SnapshotEvent {
+            profile: profile.clone(),
+            server_name: server_name.to_owned(),
+            change,
+            snapshot,
+        });
+    }
+}
+
 impl SupervisedServer {
+    fn publish_snapshot(&self, change: SnapshotChange) {
+        publish_snapshot_value(
+            &self.hub,
+            &self.profile,
+            &self.name,
+            change,
+            self.snapshot(),
+        );
+    }
+
     fn start_watcher(&self) {
         let Some(client) = self.client() else {
             return;
@@ -221,6 +273,8 @@ impl SupervisedServer {
         let inner = Arc::clone(&self.inner);
         let name = self.name.clone();
         let config = self.config.clone();
+        let hub = self.hub.clone();
+        let profile = self.profile.clone();
         let handle = tokio::spawn(async move {
             loop {
                 match receiver.recv().await {
@@ -238,21 +292,39 @@ impl SupervisedServer {
                             {
                                 match client.list_tools().await {
                                     Ok(tools) => {
-                                        {
+                                        let snapshot = {
                                             let mut state = inner
                                                 .write()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                                             state.tools = tools.clone();
                                             state.generation += 1;
                                             state.error = None;
-                                        }
+                                            snapshot_from_inner(&name, &state)
+                                        };
                                         write_cache_for(&name, &config, &client, &tools);
+                                        publish_snapshot_value(
+                                            &hub,
+                                            &profile,
+                                            &name,
+                                            SnapshotChange::Updated,
+                                            snapshot,
+                                        );
                                     }
                                     Err(error) => {
-                                        let mut state = inner
-                                            .write()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        state.error = Some(error.to_string());
+                                        let snapshot = {
+                                            let mut state = inner
+                                                .write()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            state.error = Some(error.to_string());
+                                            snapshot_from_inner(&name, &state)
+                                        };
+                                        publish_snapshot_value(
+                                            &hub,
+                                            &profile,
+                                            &name,
+                                            SnapshotChange::StateChanged,
+                                            snapshot,
+                                        );
                                     }
                                 }
                             }
@@ -269,11 +341,21 @@ impl SupervisedServer {
                                     .is_none_or(|result| result.advertises_resources())
                                 && let Ok(resources) = client.list_resources().await
                             {
-                                let mut state = inner
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.resources = resources;
-                                state.generation += 1;
+                                let snapshot = {
+                                    let mut state = inner
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state.resources = resources;
+                                    state.generation += 1;
+                                    snapshot_from_inner(&name, &state)
+                                };
+                                publish_snapshot_value(
+                                    &hub,
+                                    &profile,
+                                    &name,
+                                    SnapshotChange::Updated,
+                                    snapshot,
+                                );
                             }
                         }
                         "notifications/prompts/list_changed" => {
@@ -288,11 +370,21 @@ impl SupervisedServer {
                                     .is_none_or(|result| result.advertises_prompts())
                                 && let Ok(prompts) = client.list_prompts().await
                             {
-                                let mut state = inner
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.prompts = prompts;
-                                state.generation += 1;
+                                let snapshot = {
+                                    let mut state = inner
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state.prompts = prompts;
+                                    state.generation += 1;
+                                    snapshot_from_inner(&name, &state)
+                                };
+                                publish_snapshot_value(
+                                    &hub,
+                                    &profile,
+                                    &name,
+                                    SnapshotChange::Updated,
+                                    snapshot,
+                                );
                             }
                         }
                         "notifications/resources/updated" => {
@@ -309,11 +401,21 @@ impl SupervisedServer {
                                     .is_none_or(|result| result.advertises_resources())
                                 && let Ok(resources) = client.list_resources().await
                             {
-                                let mut state = inner
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.resources = resources;
-                                state.generation += 1;
+                                let snapshot = {
+                                    let mut state = inner
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state.resources = resources;
+                                    state.generation += 1;
+                                    snapshot_from_inner(&name, &state)
+                                };
+                                publish_snapshot_value(
+                                    &hub,
+                                    &profile,
+                                    &name,
+                                    SnapshotChange::Updated,
+                                    snapshot,
+                                );
                             }
                         }
                         _ => {}
@@ -437,21 +539,7 @@ impl SupervisedServer {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SupervisedServerSnapshot {
-            name: self.name.clone(),
-            state: inner.state,
-            generation: inner.generation,
-            tools: inner.tools.clone(),
-            resources: inner.resources.clone(),
-            prompts: inner.prompts.clone(),
-            error: inner.error.clone(),
-            reconnect_attempts: inner.reconnect_attempts,
-            consecutive_failures: inner.consecutive_failures,
-            circuit_open_until: inner.circuit_open_until,
-            session_proven: inner.session_proven,
-            park_reason: inner.park_reason.clone(),
-            parked_probe_failures: inner.parked_probe_failures,
-        }
+        snapshot_from_inner(&self.name, &inner)
     }
 
     pub fn tools(&self) -> Vec<ListedTool> {
@@ -751,6 +839,7 @@ impl SupervisedServer {
             {
                 client.shutdown().await;
             }
+            self.publish_snapshot(SnapshotChange::StateChanged);
             return MaintenanceAction::Recycled(reason.to_owned());
         }
         // 2. Parked server: self-probe when the backoff deadline has elapsed.
@@ -771,6 +860,8 @@ impl SupervisedServer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 inner.next_probe_at =
                     Some(now + self.parked_probe_delay(inner.parked_probe_failures));
+                drop(inner);
+                self.publish_snapshot(SnapshotChange::StateChanged);
                 return MaintenanceAction::ConfigDisabled;
             }
             match self.reconnect().await {
@@ -782,6 +873,8 @@ impl SupervisedServer {
                     inner.parked_probe_failures = 0;
                     inner.park_reason = None;
                     inner.next_probe_at = None;
+                    drop(inner);
+                    self.publish_snapshot(SnapshotChange::Updated);
                     return MaintenanceAction::Revived;
                 }
                 Err(error) => {
@@ -792,6 +885,8 @@ impl SupervisedServer {
                     inner.parked_probe_failures = inner.parked_probe_failures.saturating_add(1);
                     inner.next_probe_at =
                         Some(now + self.parked_probe_delay(inner.parked_probe_failures));
+                    drop(inner);
+                    self.publish_snapshot(SnapshotChange::StateChanged);
                     return MaintenanceAction::ProbeFailed(error.to_string());
                 }
             }
@@ -861,6 +956,7 @@ impl SupervisedServer {
                     inner.error = None;
                 }
                 write_cache_for(&self.name, &self.config, &client, &tools);
+                self.publish_snapshot(SnapshotChange::Updated);
             }
             Err(error) => {
                 let mut inner = self
@@ -868,6 +964,8 @@ impl SupervisedServer {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 inner.error = Some(error.to_string());
+                drop(inner);
+                self.publish_snapshot(SnapshotChange::StateChanged);
             }
         }
     }
@@ -889,6 +987,8 @@ impl SupervisedServer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.resources = resources;
             inner.generation += 1;
+            drop(inner);
+            self.publish_snapshot(SnapshotChange::Updated);
         }
     }
 
@@ -909,6 +1009,8 @@ impl SupervisedServer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.prompts = prompts;
             inner.generation += 1;
+            drop(inner);
+            self.publish_snapshot(SnapshotChange::Updated);
         }
     }
 
@@ -985,6 +1087,7 @@ impl SupervisedServer {
             Ok(()) => {
                 self.start_watcher();
                 self.start_event_refresh_task();
+                self.publish_snapshot(SnapshotChange::Updated);
                 Ok(())
             }
             Err(error) => {
@@ -1009,6 +1112,7 @@ impl SupervisedServer {
                     inner.parked_probe_failures = parked_failures;
                     inner.next_probe_at = Some(now + self.parked_probe_delay(parked_failures));
                 }
+                self.publish_snapshot(SnapshotChange::StateChanged);
                 Err(error)
             }
         }
@@ -1051,8 +1155,8 @@ impl SupervisedServer {
         match client.call_tool(tool_name, arguments.clone()).await {
             Ok(result) => {
                 self.record_success(self.timers.now());
-                Ok(serde_json::from_str(&result.render_for_model(&self.name))
-                    .unwrap_or_else(|_| Value::String(result.render_for_model(&self.name))))
+                let rendered = result.render_for_model_with_cache(&self.name, client.blob_cache());
+                Ok(serde_json::from_str(&rendered).unwrap_or(Value::String(rendered)))
             }
             Err(error) if !error.is_permanent() => {
                 self.record_failure(self.timers.now());
@@ -1063,8 +1167,9 @@ impl SupervisedServer {
                 match client.call_tool(tool_name, arguments).await {
                     Ok(result) => {
                         self.record_success(self.timers.now());
-                        Ok(serde_json::from_str(&result.render_for_model(&self.name))
-                            .unwrap_or_else(|_| Value::String(result.render_for_model(&self.name))))
+                        let rendered =
+                            result.render_for_model_with_cache(&self.name, client.blob_cache());
+                        Ok(serde_json::from_str(&rendered).unwrap_or(Value::String(rendered)))
                     }
                     Err(error) => {
                         self.record_failure(self.timers.now());
@@ -1137,6 +1242,7 @@ impl SupervisedServer {
             let mut client = client;
             client.shutdown().await;
         }
+        self.publish_snapshot(SnapshotChange::Shutdown);
     }
 }
 
@@ -1168,6 +1274,8 @@ fn build_supervised(
     tools: Vec<ListedTool>,
     resources: Vec<ListedResource>,
     prompts: Vec<ListedPrompt>,
+    profile: Option<PathBuf>,
+    hub: Option<Arc<SnapshotHub>>,
 ) -> Arc<SupervisedServer> {
     let now = timers.now();
     Arc::new(SupervisedServer {
@@ -1200,6 +1308,8 @@ fn build_supervised(
         lifecycle_task: Mutex::new(None),
         event_task: Mutex::new(None),
         in_flight: Arc::new(AtomicU32::new(0)),
+        profile,
+        hub,
     })
 }
 
@@ -1221,6 +1331,8 @@ pub async fn supervised_from_client(
         tools.clone(),
         resources,
         prompts,
+        None,
+        None,
     );
     if let Some(client) = server.client() {
         write_cache_for(&server.name, &server.config, &client, &tools);
@@ -1231,6 +1343,7 @@ pub async fn supervised_from_client(
     server
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervised_from_client_with_timers(
     name: &str,
     config: &ServerConfig,
@@ -1238,6 +1351,8 @@ async fn supervised_from_client_with_timers(
     client: McpClient,
     timers: Arc<dyn SupervisorTimers>,
     policy: SupervisorPolicy,
+    profile: Option<PathBuf>,
+    hub: Option<Arc<SnapshotHub>>,
 ) -> Arc<SupervisedServer> {
     let (tools, resources, prompts) = discover_client(&client).await;
     let server = build_supervised(
@@ -1250,6 +1365,8 @@ async fn supervised_from_client_with_timers(
         tools.clone(),
         resources,
         prompts,
+        profile,
+        hub,
     );
     if let Some(client) = server.client() {
         write_cache_for(&server.name, &server.config, &client, &tools);
@@ -1257,24 +1374,28 @@ async fn supervised_from_client_with_timers(
     server.start_watcher();
     server.start_lifecycle_task();
     server.start_event_refresh_task();
+    server.publish_snapshot(SnapshotChange::Connected);
     server
 }
 
 impl SupervisedServer {
+    #[allow(clippy::too_many_arguments)]
     async fn connect_named(
         name: String,
         config: ServerConfig,
         options: ClientOptions,
         timers: Arc<dyn SupervisorTimers>,
         policy: SupervisorPolicy,
+        profile: Option<PathBuf>,
+        hub: Option<Arc<SnapshotHub>>,
     ) -> Result<Arc<Self>, McpError> {
         let client =
             McpClient::connect_with_retry_and_options(name.clone(), &config, options.clone())
                 .await?;
-        Ok(
-            supervised_from_client_with_timers(&name, &config, options, client, timers, policy)
-                .await,
+        Ok(supervised_from_client_with_timers(
+            &name, &config, options, client, timers, policy, profile, hub,
         )
+        .await)
     }
 }
 
@@ -1286,6 +1407,9 @@ struct SupervisorInner {
     timers: Arc<dyn SupervisorTimers>,
     /// Per-server connect retry cooldown: `(consecutive_failures, retry_after_monotonic)`.
     connect_state: Mutex<BTreeMap<String, (u32, Option<Duration>)>>,
+    hub: Arc<SnapshotHub>,
+    owner_profile: Mutex<Option<PathBuf>>,
+    ownership: Arc<OwnershipLedger>,
 }
 
 impl SupervisorInner {
@@ -1347,6 +1471,12 @@ impl McpSupervisor {
 
     /// Build a supervisor with an injectable timer/clock seam (tests / embedders).
     pub fn with_timers(timers: Arc<dyn SupervisorTimers>) -> Self {
+        Self::with_timers_and_hub(timers, Arc::new(SnapshotHub::new()))
+    }
+
+    /// Build a supervisor with an injectable snapshot hub: pass [`super::snapshot_hub::global_snapshot_hub`]
+    /// for a process-wide push registry.
+    pub fn with_timers_and_hub(timers: Arc<dyn SupervisorTimers>, hub: Arc<SnapshotHub>) -> Self {
         Self {
             inner: Arc::new(SupervisorInner {
                 servers: Mutex::new(BTreeMap::new()),
@@ -1355,8 +1485,61 @@ impl McpSupervisor {
                 policy: Mutex::new(SupervisorPolicy::default()),
                 timers,
                 connect_state: Mutex::default(),
+                hub,
+                owner_profile: Mutex::new(None),
+                ownership: Arc::new(OwnershipLedger::new()),
             }),
         }
+    }
+
+    /// Build a supervisor over an injectable snapshot hub with real timers.
+    pub fn with_hub(hub: Arc<SnapshotHub>) -> Self {
+        Self::with_timers_and_hub(Arc::new(SystemSupervisorTimers), hub)
+    }
+
+    /// The snapshot push registry this supervisor publishes to.
+    pub fn snapshot_hub(&self) -> Arc<SnapshotHub> {
+        Arc::clone(&self.inner.hub)
+    }
+
+    /// Subscribe to snapshot push events; dropping the returned guard unsubscribes.
+    pub fn subscribe_snapshots(&self, callback: SnapshotCallback) -> SnapshotSubscription {
+        let hub = Arc::clone(&self.inner.hub);
+        hub.subscribe(callback)
+    }
+
+    /// Set the profile that owns connections managed by this supervisor. When set, connects
+    /// register in the ownership ledger and snapshot events carry the profile.
+    pub fn set_owner_profile(&self, profile: Option<PathBuf>) {
+        *self
+            .inner
+            .owner_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profile;
+    }
+
+    pub fn owner_profile(&self) -> Option<PathBuf> {
+        self.inner
+            .owner_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The per-profile connection ownership/adoption ledger.
+    pub fn ownership_ledger(&self) -> Arc<OwnershipLedger> {
+        Arc::clone(&self.inner.ownership)
+    }
+
+    /// Adopt this supervisor's owned connection for `profile` when the identity digest matches.
+    pub fn adopt_connection(
+        &self,
+        profile: &std::path::Path,
+        name: &str,
+        identity: &str,
+    ) -> Result<ConnectionOwnership, OwnershipError> {
+        let owner = self.owner_profile().ok_or(OwnershipError::NoOwner)?;
+        self.inner.ownership.adopt(&owner, name, profile, identity)
     }
 
     /// Set the circuit-breaker / keepalive / parking policy for subsequent connects.
@@ -1464,22 +1647,35 @@ impl McpSupervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let timers = Arc::clone(&self.inner.timers);
+        let hub = Arc::clone(&self.inner.hub);
+        let profile = self.owner_profile();
+        let identity = adoption_identity(name, &config);
         if let Some(old) = self.server(name) {
             old.shutdown().await;
         }
-        let server =
-            match SupervisedServer::connect_named(name.to_owned(), config, options, timers, policy)
-                .await
-            {
-                Ok(server) => {
-                    self.inner.clear_connect_failure(name);
-                    server
+        let server = match SupervisedServer::connect_named(
+            name.to_owned(),
+            config,
+            options,
+            timers,
+            policy,
+            profile.clone(),
+            Some(hub),
+        )
+        .await
+        {
+            Ok(server) => {
+                self.inner.clear_connect_failure(name);
+                if let Some(profile) = profile.as_deref() {
+                    self.inner.ownership.register_owner(profile, name, identity);
                 }
-                Err(error) => {
-                    self.inner.record_connect_failure(name);
-                    return Err(error.to_string());
-                }
-            };
+                server
+            }
+            Err(error) => {
+                self.inner.record_connect_failure(name);
+                return Err(error.to_string());
+            }
+        };
         self.inner
             .servers
             .lock()
@@ -1532,6 +1728,9 @@ impl McpSupervisor {
             let options = options.clone();
             let policy = policy.clone();
             let timers = Arc::clone(&timers);
+            let profile = self.owner_profile();
+            let hub = Arc::clone(&self.inner.hub);
+            let identity = adoption_identity(&name, &config);
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await;
                 let result = match SupervisedServer::connect_named(
@@ -1540,6 +1739,8 @@ impl McpSupervisor {
                     options,
                     timers,
                     policy,
+                    profile.clone(),
+                    Some(hub),
                 )
                 .await
                 {
@@ -1552,6 +1753,9 @@ impl McpSupervisor {
                             .insert(name.clone(), server);
                         if let Some(old) = old {
                             old.shutdown().await;
+                        }
+                        if let Some(profile) = profile.as_deref() {
+                            inner.ownership.register_owner(profile, &name, identity);
                         }
                         Ok(())
                     }
@@ -1654,7 +1858,18 @@ impl McpSupervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(name);
         if let Some(server) = removed_server {
+            let snapshot = server.snapshot();
             server.shutdown().await;
+            publish_snapshot_value(
+                &Some(Arc::clone(&self.inner.hub)),
+                &self.owner_profile(),
+                name,
+                SnapshotChange::Removed,
+                snapshot,
+            );
+            if let Some(profile) = self.owner_profile().as_deref() {
+                let _ = self.inner.ownership.remove_owner(profile, name);
+            }
             return true;
         }
         removed_config
@@ -1708,6 +1923,9 @@ impl McpSupervisor {
         };
         for server in servers {
             server.shutdown().await;
+        }
+        if let Some(profile) = self.owner_profile().as_deref() {
+            let _ = self.inner.ownership.remove_profile(profile);
         }
     }
 }
