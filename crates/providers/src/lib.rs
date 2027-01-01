@@ -23,6 +23,7 @@ pub mod custom;
 pub mod delegation;
 pub mod endpoint_probe;
 pub mod fallback;
+pub mod fast_mode;
 mod fixture;
 pub mod key_cmd;
 pub mod live_catalog;
