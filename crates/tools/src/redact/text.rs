@@ -47,11 +47,16 @@ static ENV_LOWER: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 const FLAG_NAMES: &str = r"(?:password|passwd|passphrase|pass|token|api[-_]?key|apikey|client[-_]?secret|access[-_]?key|account[-_]?key|auth[-_]?token|session[-_]?token|secret|bearer|credential)s?";
+/// Upstream `_QUOTED_FLAG_VALUE`: closed double/single quotes may span newlines and honour
+/// backslash escapes / shell `'\''` splices, an unterminated quote masks through end of line,
+/// and bare values stop at whitespace.
+const QUOTED_FLAG_VALUE: &str =
+    r##""(?:\\[\s\S]|[^"\\]){1,512}"|'(?:'\\''|[^']){1,512}'|["'][^\n]*|\S+"##;
 /// Upstream `_CLI_SECRET_FLAG_RE` prefix guard: a single dash right after a closer is code
 /// (`(\\d+)-token`), while `--` stays a flag after `)`/`]`/`}` (`run(a)--token=x`).
 static CLI_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r#"(?i)(^|[^\w\-])((?:--|-){FLAG_NAMES})(\s*=|\s+)("(?:\\.|[^"\\]){{1,512}}"|'[^']{{1,512}}'|\S+)"#
+        r#"(?i)(^|[^\w\-])((?:--|-){FLAG_NAMES})(\s*=|\s+)({QUOTED_FLAG_VALUE})"#
     ))
 });
 static QUOTED_ARGV_DOUBLE: LazyLock<Regex> = LazyLock::new(|| {
@@ -75,9 +80,9 @@ static DOCKER_ARGV_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)("(?:\\.|[^"\\]){1,512}"|'[^']{1,512}'|\S+)"#,
-    )
+    re(&format!(
+        r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)({QUOTED_FLAG_VALUE})"#
+    ))
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})"));
@@ -314,9 +319,21 @@ static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?im)(^[ \t]*(?:[<>][ \t]+)?{SECRET_HEADERS}[ \t]*:[ \t]*)([^\r\n]+)"
     ))
 });
-static HEADER_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+/// Upstream `_SECRET_HEADER_DOUBLE_QUOTED_RE`: shell line continuations inside the option and the
+/// value (`-H \\\n "x-api-key: \\\n secret"`) and escaped characters are part of the value.
+static HEADER_DOUBLE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r#"(?i)((?:^|[ \t])(?:-H[ \t]*|-H=|--header[ \t]+|--header=)["'])({SECRET_HEADERS}:[ \t]*)([^"'\r\n]+)(["'])"#
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=))")({SECRET_HEADERS}:[ \t]*)((?:\\\r?\n|\\.|[^"\\\r\n])+)(")"#
+    ))
+});
+static HEADER_SINGLE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=))')({SECRET_HEADERS}:[ \t]*)([^'\r\n]+)(')"#
+    ))
+});
+static HEADER_UNQUOTED_CURL: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=)){SECRET_HEADERS}:)((?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])+)"#
     ))
 });
 static COOKIE_LINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -324,11 +341,23 @@ static COOKIE_LINE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?im)(^[ \t]*(?:[<>][ \t]+)?(?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^\r\n]*)",
     )
 });
-static COOKIE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+static COOKIE_DOUBLE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(?i)((?:^|[ \t])(?:-H[ \t]*|-H=|--header[ \t]+|--header=)["'](?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^"'\r\n]*)(["'])"#,
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=))")((?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:\\\r?\n|\\.|[^"\\\r\n])*)(")"#,
     )
 });
+static COOKIE_SINGLE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=))')((?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^'\r\n]*)(')"#,
+    )
+});
+static COOKIE_UNQUOTED_CURL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?i)((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)|--header(?:(?:[ \t]|\\\r?\n)+|=))(?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])*)"#,
+    )
+});
+static CONTINUED_CURL_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[ \t])(?:-H|--header)(?:[ \t]+|=).*\\[ \t]*$"));
 static COOKIE_INLINE: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r#"(?i)(\b(?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"`]*)(?:;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"`]*))*)"#,
@@ -345,7 +374,26 @@ fn is_reference_value(value: &str) -> bool {
     references::is_reference_value(value)
 }
 
-fn header_line(captures: &Captures<'_>) -> String {
+fn continued_curl_header(source: &str, start: usize) -> bool {
+    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    if line_start == 0 {
+        return false;
+    }
+    let mut previous_end = line_start - 1;
+    if previous_end > 0 && source.as_bytes()[previous_end - 1] == b'\r' {
+        previous_end -= 1;
+    }
+    let previous_start = source[..previous_end]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    CONTINUED_CURL_HEADER.is_match(&source[previous_start..previous_end])
+}
+
+fn header_line(source: &str, captures: &Captures<'_>) -> String {
+    let start = captures.get(0).map_or(0, |matched| matched.start());
+    if continued_curl_header(source, start) {
+        return captures[0].to_owned();
+    }
     if MASKED_VALUE.is_match(&captures[2]) || is_reference_value(&captures[2]) {
         return captures[0].to_owned();
     }
@@ -365,23 +413,55 @@ const AUTH_SCHEMES: [&str; 8] = [
 
 fn redact_headers(text: &str) -> String {
     let source = text;
-    let mut text = HEADER_LINE.replace_all(text, header_line).into_owned();
-    text = HEADER_QUOTED
-        .replace_all(&text, |c: &Captures<'_>| {
-            if is_reference_value(&c[3])
-                || references::reference_at(source, c.get(3).map_or(0, |m| m.start()))
-            {
-                c[0].to_owned()
-            } else {
-                format!("{}{}***{}", &c[1], &c[2], &c[4])
-            }
-        })
+    let mut text = HEADER_LINE
+        .replace_all(text, |c: &Captures<'_>| header_line(source, c))
         .into_owned();
+    for pattern in [&*HEADER_DOUBLE_QUOTED, &*HEADER_SINGLE_QUOTED] {
+        let haystack = text.clone();
+        text = pattern
+            .replace_all(&haystack, |c: &Captures<'_>| {
+                let value_start = c.get(3).map_or(0, |matched| matched.start());
+                if is_reference_value(&c[3]) || references::reference_at(&haystack, value_start) {
+                    c[0].to_owned()
+                } else {
+                    format!("{}{}***{}", &c[1], &c[2], &c[4])
+                }
+            })
+            .into_owned();
+    }
+    {
+        let haystack = text.clone();
+        text = HEADER_UNQUOTED_CURL
+            .replace_all(&haystack, |c: &Captures<'_>| {
+                if is_reference_value(&c[2]) {
+                    c[0].to_owned()
+                } else {
+                    format!("{}***", &c[1])
+                }
+            })
+            .into_owned();
+    }
     text = redact_secret_header_inline(&text);
-    text = COOKIE_LINE.replace_all(&text, header_line).into_owned();
-    text = COOKIE_QUOTED
-        .replace_all(&text, |c: &Captures<'_>| format!("{}***{}", &c[1], &c[3]))
-        .into_owned();
+    {
+        let haystack = text.clone();
+        text = COOKIE_LINE
+            .replace_all(&haystack, |c: &Captures<'_>| header_line(&haystack, c))
+            .into_owned();
+    }
+    for pattern in [&*COOKIE_DOUBLE_QUOTED, &*COOKIE_SINGLE_QUOTED] {
+        let haystack = text.clone();
+        text = pattern
+            .replace_all(&haystack, |c: &Captures<'_>| {
+                format!("{}{}***{}", &c[1], &c[2], &c[4])
+            })
+            .into_owned();
+    }
+    {
+        let haystack = text.clone();
+        text = COOKIE_UNQUOTED_CURL
+            .replace_all(&haystack, |c: &Captures<'_>| format!("{}***", &c[1]))
+            .into_owned();
+    }
     COOKIE_INLINE
         .replace_all(&text, |c: &Captures<'_>| format!("{}***", &c[1]))
         .into_owned()

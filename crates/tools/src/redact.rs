@@ -21,7 +21,8 @@ pub use egress::{
     redact_for_egress, redact_log_urls, redact_terminal_output,
 };
 pub use plugin_patterns::{
-    register_redaction_patterns, reset_plugin_redaction_patterns, unregister_redaction_patterns,
+    PluginPatternFallbackMatcher, register_redaction_patterns, reset_plugin_redaction_patterns,
+    set_plugin_redaction_fallback, unregister_redaction_patterns,
 };
 pub use structured::{redact_structured, redact_structured_with};
 pub use text::{
