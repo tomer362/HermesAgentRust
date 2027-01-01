@@ -117,6 +117,14 @@ fn builtin_usage_fetcher_reads_nous_portal_and_opencode_go_through_injected_json
     assert_eq!(nous.windows.len(), 3);
     assert_eq!(nous.windows[0].label, "Today");
     assert_eq!(nous.windows[0].used_percent, Some(76.0));
+    let plan_usage = nous.plan_usage.as_ref().expect("plan_usage payload");
+    assert_eq!(plan_usage["kind"], "usage_window");
+    assert_eq!(plan_usage["plan"], "Pro");
+    assert_eq!(plan_usage["gauges"].as_array().unwrap().len(), 3);
+    assert_eq!(plan_usage["gauges"][0]["label"], "day");
+    assert_eq!(plan_usage["gauges"][0]["left_fraction"], 0.24);
+    assert_eq!(plan_usage["gauges"][0]["style"], "yellow");
+    assert_eq!(plan_usage["credits_pay"], false);
     assert!(
         nous.details
             .iter()

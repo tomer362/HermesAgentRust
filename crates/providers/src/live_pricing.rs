@@ -555,6 +555,51 @@ pub async fn nous_policy_allowed_ids(profile_root: &Path) -> Option<BTreeSet<Str
     .await
 }
 
+/// Cached-only org allowlist read: like [`nous_policy_allowed_ids_with`] but never dials the
+/// network. Returns `None` when no policy is present or the process pricing cache has no fresh
+/// authenticated Nous catalog (hot dashboard reads fail open rather than block).
+pub fn nous_policy_allowed_ids_cached_with(
+    cache: &PricingCache,
+    profile_root: &Path,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<BTreeSet<String>> {
+    if nous_policy_present(profile_root) != Some(true) || api_key.trim().is_empty() {
+        return None;
+    }
+    let scope = pricing_cache_scope("nous", base_url, api_key)?;
+    let rows = cache.get(&scope, api_key, now)?;
+    let ids: BTreeSet<String> = rows.into_keys().collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Cached-only org allowlist for the active profile using the process pricing cache and the
+/// profile's stored Nous credentials. No network I/O.
+pub fn nous_policy_allowed_ids_cached(profile_root: &Path) -> Option<BTreeSet<String>> {
+    if nous_policy_present(profile_root) != Some(true) {
+        return None;
+    }
+    let (base_url, api_key, _) = crate::live_catalog::catalog_credentials(profile_root, "nous");
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    nous_policy_allowed_ids_cached_with(global_cache(), profile_root, &base_url, &api_key, now)
+}
+
+/// Injectable org-policy allowlist source for picker/dashboard read paths.
+pub trait NousPolicyAllowlist: Send + Sync {
+    fn allowed_ids(&self, profile_root: &Path) -> Option<BTreeSet<String>>;
+}
+
+/// Default picker source: cached-only, no network I/O ([`nous_policy_allowed_ids_cached`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedNousPolicyAllowlist;
+
+impl NousPolicyAllowlist for CachedNousPolicyAllowlist {
+    fn allowed_ids(&self, profile_root: &Path) -> Option<BTreeSet<String>> {
+        nous_policy_allowed_ids_cached(profile_root)
+    }
+}
+
 fn global_cache_cell() -> &'static Arc<PricingCache> {
     static CACHE: OnceLock<Arc<PricingCache>> = OnceLock::new();
     CACHE.get_or_init(|| Arc::new(PricingCache::new()))
@@ -1120,6 +1165,64 @@ mod tests {
         assert_eq!(
             restrict_to_nous_policy(&curated, Some(&allowed), true),
             vec!["model-a", "model-b"]
+        );
+    }
+
+    #[test]
+    fn cached_policy_allowlist_reads_cache_only_when_token_claims_policy() {
+        use base64::Engine as _;
+        let token = |claims: Value| {
+            let payload =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+            format!("h.{payload}.s")
+        };
+        let root = tempfile::tempdir().unwrap();
+        let write_token = |policy_present: bool| {
+            std::fs::write(
+                root.path().join("auth.json"),
+                json!({
+                    "version": 1,
+                    "providers": {"nous": {"access_token": token(json!({"policy_present": policy_present}))}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let base = "https://inference.loopback";
+        let key = "portal-key";
+        let scope = pricing_cache_scope("nous", base, key).unwrap();
+        let cache = PricingCache::new();
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            "model-a".to_owned(),
+            PricingEntry {
+                prompt: "0.000001".to_owned(),
+                completion: "0.000002".to_owned(),
+                ..PricingEntry::default()
+            },
+        );
+        write_token(true);
+        assert!(
+            nous_policy_allowed_ids_cached_with(&cache, root.path(), base, key, 100.0).is_none()
+        );
+        cache.store(&scope, key, rows, 100.0, Some(300.0));
+        let allowed =
+            nous_policy_allowed_ids_cached_with(&cache, root.path(), base, key, 100.0).unwrap();
+        assert!(allowed.contains("model-a"));
+        // Expired cache entry is a miss (fail open), and a no-policy token never filters.
+        assert!(
+            nous_policy_allowed_ids_cached_with(&cache, root.path(), base, key, 401.0).is_none()
+        );
+        cache.store(
+            &scope,
+            key,
+            BTreeMap::from([("model-b".to_owned(), PricingEntry::default())]),
+            100.0,
+            Some(300.0),
+        );
+        write_token(false);
+        assert!(
+            nous_policy_allowed_ids_cached_with(&cache, root.path(), base, key, 100.0).is_none()
         );
     }
 }

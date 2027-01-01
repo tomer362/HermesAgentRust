@@ -135,6 +135,34 @@ def handle_hook(request_id, params):
     if hook == "post_tool_call":
         payload = params.get("payload") or {}
         reply(request_id, result={"results": [{"seen": payload.get("tool_name")}], "errors": []})
+    elif hook == "fetch_account_usage":
+        payload = params.get("payload") or {}
+        provider = payload.get("provider")
+        if provider == "plugin-silent":
+            reply(request_id, result={"results": [], "errors": []})
+        else:
+            reply(
+                request_id,
+                result={
+                    "results": [
+                        {
+                            "provider": provider,
+                            "source": "plugin_usage_api",
+                            "title": "Plugin limits",
+                            "plan": "Pro",
+                            "windows": [
+                                {
+                                    "label": "Weekly",
+                                    "used_percent": 42.0,
+                                    "scope": "account",
+                                }
+                            ],
+                            "details": ["Plugin detail"],
+                        }
+                    ],
+                    "errors": [],
+                },
+            )
     else:
         reply(request_id, result={"results": [], "errors": []})
 
@@ -176,7 +204,7 @@ def handle(request_id, method, params):
             key = params.get("plugin_key")
             PLUGINS[key] = params
             tools = [TOOLS[name] for name in ("fake_echo", "fake_crash", "fake_slow", "env_probe")]
-            hooks = ["post_tool_call", "pre_tool_call"]
+            hooks = ["post_tool_call", "pre_tool_call", "fetch_account_usage"]
             reply(request_id, result={"module": "fake", "tools": tools, "hooks": hooks})
         elif method == "invoke":
             handle_invoke(request_id, params)
