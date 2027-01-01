@@ -42,6 +42,7 @@ fn create_sibling_profile(state_root: &Path, name: &str, config: &str) -> PathBu
     dir
 }
 
+#[cfg(unix)]
 fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", BASE64.encode(bytes))
 }
