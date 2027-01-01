@@ -899,11 +899,32 @@ impl Terminal {
                 }
                 None => parse_terminal_config(&source),
             };
-            (profile, source, config)
+            let egress = if config.backend.trim() == "docker" {
+                hermes_config::egress::docker_egress_plan(&profile)
+            } else {
+                Ok(hermes_config::egress_docker::DockerEgressPlan::Off)
+            };
+            (profile, source, config, egress)
         })
         .await
-        .unwrap_or_else(|_| (PathBuf::new(), String::new(), TerminalConfig::default()));
-        let (profile, source, config) = loaded;
+        .unwrap_or_else(|_| {
+            (
+                PathBuf::new(),
+                String::new(),
+                TerminalConfig::default(),
+                Ok(hermes_config::egress_docker::DockerEgressPlan::Off),
+            )
+        });
+        let (profile, source, config, egress_plan) = loaded;
+        let egress_posture = match egress_plan {
+            Ok(hermes_config::egress_docker::DockerEgressPlan::Active(posture)) => Some(posture),
+            Ok(hermes_config::egress_docker::DockerEgressPlan::Degraded { warning }) => {
+                eprintln!("warning: {warning}");
+                None
+            }
+            Ok(hermes_config::egress_docker::DockerEgressPlan::Off) => None,
+            Err(error) => return Err(ExecError::Invalid(error)),
+        };
         let name = config.backend.trim();
         let name = if name.is_empty() { "local" } else { name };
         let mut runner_names: Vec<String> = self
@@ -912,12 +933,17 @@ impl Terminal {
             .map(|runners| runners.keys().cloned().collect())
             .unwrap_or_default();
         runner_names.sort();
+        let egress_label = egress_posture.as_ref().map_or_else(
+            || hermes_config::egress_docker::EGRESS_OFF.to_owned(),
+            hermes_config::egress_docker::DockerEgressPosture::fingerprint,
+        );
         let key = format!(
-            "{name}\0{}\0{}\0{}\0{}",
+            "{name}\0{}\0{}\0{}\0{}\0{}",
             profile.display(),
             cwd.display(),
             runner_names.join(","),
-            source
+            source,
+            egress_label
         );
         if let Some((cached_key, backend, cached_config)) =
             self.backend.lock().ok().and_then(|guard| {
@@ -961,6 +987,7 @@ impl Terminal {
                 memory_mb: config.container_memory,
                 disk_mb: config.container_disk,
                 persistent_filesystem: config.container_persistent,
+                egress: egress_posture,
                 ..DockerConfig::default()
             };
             if config.docker_mount_cwd_to_workspace

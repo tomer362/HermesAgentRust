@@ -216,3 +216,7 @@ or correctness sleeps).
   model-not-found notice; auto-resume scheduler/durable ledger and live transcript attribution
   remain unported. Auxiliary hook observer is an injected seam; CLI/gateway plugin runtimes are
   not yet adapted to forward it and the cache-warm replay path does not fire hooks.
+
+## Depth 3 extension
+
+See `AGENT_CORE_REMAINDER_DEPTH3_PARITY.md` for the proxy lifecycle/install/Docker egress posture, prompt-cache replay hooks/agentless flags/gateway host reuse, and checkpoint ticker/prune-clock/footprint/`/diff session`/container-refusal/gateway-rewind slice.

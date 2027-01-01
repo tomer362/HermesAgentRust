@@ -1146,11 +1146,17 @@ fn checkpoints_payload(root: &Path) -> Value {
             }));
         }
     }
+    let footprint_notice = fs::read_to_string(root.join("config.yaml"))
+        .ok()
+        .and_then(|source| {
+            hermes_tools::checkpoints::checkpoint_footprint_notice_from_config(root, &source)
+        });
     json!({
         "sessions": sessions,
         "total_bytes": total_bytes,
         "total_files": total_files,
         "bounded": true,
+        "footprint_notice": footprint_notice,
     })
 }
 

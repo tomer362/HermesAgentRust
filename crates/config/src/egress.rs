@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 
 use crate::credentials::ProfileEnv;
 use crate::document::{self as doc, mask_secret};
+use crate::egress_docker::{
+    DockerEgressConfig, DockerEgressPlan, DockerEgressStatus, build_docker_egress,
+};
 
 const DEFAULT_TUNNEL_PORT: u16 = 9090;
 const UNCOVERED_ENV: [&str; 3] = [
@@ -477,6 +480,34 @@ pub fn status_payload_with(root: &Path, probe: &dyn EgressProbe) -> Value {
     })
 }
 
+/// Build the Docker backend egress posture for a profile (upstream
+/// `terminal_backends.docker._egress_proxy_args_for_docker`).
+pub fn docker_egress_plan(root: &Path) -> Result<DockerEgressPlan, String> {
+    docker_egress_plan_with(root, &SystemEgressProbe)
+}
+
+pub fn docker_egress_plan_with(
+    root: &Path,
+    probe: &dyn EgressProbe,
+) -> Result<DockerEgressPlan, String> {
+    let state = root.join("proxy");
+    let proxy = load_proxy_config(root);
+    let status = status(&state, &proxy, probe);
+    let mappings = crate::proxy_sources::load_mappings(&state);
+    let config = DockerEgressConfig {
+        enabled: proxy.enabled,
+        enforce: proxy.enforce_on_docker,
+    };
+    let status_view = DockerEgressStatus {
+        configured: status.configured(),
+        pid: status.pid,
+        listening: status.listening,
+        tunnel_port: status.tunnel_port,
+        ca_cert_path: status.ca_cert_path.clone(),
+    };
+    build_docker_egress(&config, &status_view, &mappings)
+}
+
 /// `egress_status_lines`: blank line first, empty unless the proxy is enabled or set up.
 pub fn status_lines(root: &Path) -> Vec<String> {
     status_lines_with(root, &SystemEgressProbe)
@@ -599,5 +630,46 @@ mod tests {
         assert!(text.contains("Process: pid 4242"), "{text}");
         assert!(text.contains("Listening: yes"), "{text}");
         assert!(!text.contains("aws-secret"), "{text}");
+    }
+
+    #[test]
+    fn docker_egress_plan_uses_probe_status_and_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "proxy:\n  enabled: true\n").unwrap();
+        let proxy = dir.path().join("proxy");
+        std::fs::create_dir_all(&proxy).unwrap();
+        std::fs::write(
+            proxy.join("proxy.yaml"),
+            "proxy:\n  tunnel_listen: 127.0.0.1:9090\n",
+        )
+        .unwrap();
+        std::fs::write(proxy.join("ca.crt"), "ca").unwrap();
+        std::fs::write(proxy.join("iron-proxy.pid"), "4242\n").unwrap();
+        std::fs::write(
+            proxy.join("mappings.json"),
+            r#"{"tokens":[{"proxy_token":"tok","env_name":"OPENAI_API_KEY","upstream_hosts":["api.openai.com"]}]}"#,
+        )
+        .unwrap();
+        let probe = FakeProbe {
+            binary: None,
+            version: None,
+            alive: true,
+            listening: true,
+            secret: None,
+        };
+        let plan = docker_egress_plan_with(dir.path(), &probe).unwrap();
+        let DockerEgressPlan::Active(posture) = plan else {
+            panic!("expected active plan");
+        };
+        assert_eq!(posture.env_overrides["OPENAI_API_KEY"], "tok");
+        assert!(posture.volume_args[1].contains(":ro"));
+        let stopped = FakeProbe {
+            binary: None,
+            version: None,
+            alive: false,
+            listening: false,
+            secret: None,
+        };
+        assert!(docker_egress_plan_with(dir.path(), &stopped).is_err());
     }
 }

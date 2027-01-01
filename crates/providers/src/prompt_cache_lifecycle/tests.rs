@@ -658,6 +658,53 @@ fn two_real_misses_end_warming_and_a_new_turn_does_not_rearm() {
 }
 
 #[test]
+fn warming_disabled_for_session_matches_only_the_missed_route() {
+    let mut config = warm_config();
+    config.session_id = "miss-query-test".into();
+    let mut warmer = PromptCacheWarmer::new(config);
+    let payload = request(Some("1h"));
+    let t0 = 1000.0;
+    record(
+        &mut warmer,
+        &payload,
+        &usage(50, 30, 0, 119_950),
+        t0,
+        t0,
+        None,
+    );
+    warmer.start(&payload, &write_response(), t0).unwrap();
+    let miss = |_payload: &Value| {
+        Ok(WarmResponse {
+            usage: Some(usage(3, 1, 0, 119_950)),
+            upstream: None,
+        })
+    };
+    let now = warmer.run.as_ref().unwrap().next_warm_at;
+    warmer.fire(now, miss).unwrap();
+    let now = warmer.run.as_ref().unwrap().next_warm_at;
+    assert!(warmer.fire(now, miss).is_err());
+    assert!(warmer.warming_disabled());
+    assert!(warming_disabled_for_session(
+        "miss-query-test",
+        "anthropic",
+        "https://api.anthropic.com",
+        "claude-opus-4-7",
+    ));
+    assert!(!warming_disabled_for_session(
+        "miss-query-test",
+        "anthropic",
+        "https://api.anthropic.com",
+        "claude-sonnet-4-6",
+    ));
+    assert!(!warming_disabled_for_session(
+        "other-session",
+        "anthropic",
+        "https://api.anthropic.com",
+        "claude-opus-4-7",
+    ));
+}
+
+#[test]
 fn running_tool_keeps_warming_past_the_idle_budget_bounded_by_one_rewrite() {
     let mut config = warm_config();
     config.session_id = "tool-test".into();

@@ -269,6 +269,25 @@ pub fn prune_checkpoints(
     max_total_size_mb: usize,
     orphan_allowlist: Option<&BTreeSet<String>>,
 ) -> PruneReport {
+    prune_checkpoints_with_clock(
+        base,
+        retention_days,
+        delete_orphans,
+        max_total_size_mb,
+        orphan_allowlist,
+        &SystemClock,
+    )
+}
+
+/// [`prune_checkpoints`] with an injectable retention-cutoff clock.
+pub fn prune_checkpoints_with_clock(
+    base: &Path,
+    retention_days: i64,
+    delete_orphans: bool,
+    max_total_size_mb: usize,
+    orphan_allowlist: Option<&BTreeSet<String>>,
+    clock: &dyn Clock,
+) -> PruneReport {
     let base = normalize_path(base);
     let mut report = PruneReport::default();
     if !base.exists() {
@@ -283,7 +302,7 @@ pub fn prune_checkpoints(
     };
     let timeout = git_timeout();
     let size_before = dir_size(&base);
-    let now = SystemClock.now();
+    let now = clock.now();
     let cutoff = if retention_days > 0 {
         now - retention_days as f64 * 86_400.0
     } else {
@@ -502,12 +521,13 @@ pub fn maybe_auto_prune_checkpoints(
     // Claim the interval before pruning: a prune that dies mid-way costs one interval, not a
     // git gc on every startup tick.
     let _ = fs::write(&marker, format!("{now}"));
-    let result = prune_checkpoints(
+    let result = prune_checkpoints_with_clock(
         &base,
         retention_days,
         delete_orphans,
         max_total_size_mb,
         None,
+        clock,
     );
     AutoPruneOutcome {
         skipped: false,
@@ -711,6 +731,47 @@ mod tests {
             &clock,
         );
         assert!(!on.skipped);
+    }
+
+    #[test]
+    fn prune_retention_cutoff_uses_injected_clock() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("a.txt"), "a\n").unwrap();
+        let clock = Arc::new(FakeClock::new(SystemClock.now()));
+        let manager = CheckpointManager::from_profile(
+            &profile,
+            CheckpointSettings {
+                enabled: true,
+                ..CheckpointSettings::default()
+            },
+            Some("s-clock"),
+        )
+        .with_clock(clock.clone());
+        manager.begin_turn();
+        assert!(manager.ensure_checkpoint(&project.to_string_lossy(), "first"));
+        clock.set(100_000.0);
+        let base = profile.join("checkpoints");
+        let store = base.join("store");
+        let hash = super::super::manager::project_hash(&project);
+        let meta_path = store.join(format!("projects/{hash}.json"));
+        let mut meta: Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        // The system clock is far past this value: only the injected clock sees it as fresh.
+        meta["last_touch"] = json!(50_000.0);
+        fs::write(&meta_path, meta.to_string()).unwrap();
+        let fresh = prune_checkpoints_with_clock(&base, 1, false, 0, None, &*clock);
+        assert_eq!(fresh.deleted_stale, 0, "{fresh:?}");
+        assert!(meta_path.exists());
+        clock.set(200_000.0);
+        let stale = prune_checkpoints_with_clock(&base, 1, false, 0, None, &*clock);
+        assert_eq!(stale.deleted_stale, 1, "{stale:?}");
+        assert!(!meta_path.exists());
     }
 
     #[test]

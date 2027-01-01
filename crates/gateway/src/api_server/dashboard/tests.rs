@@ -78,6 +78,7 @@ pub(super) fn test_state(
         subagents: Arc::new(super::super::GatewaySubagents::new(root)),
         reviews: Arc::default(),
         memory_sessions: Arc::default(),
+        prompt_cache_sessions: Arc::default(),
         dashboard,
         metrics: Arc::new(super::super::ApiMetrics::default()),
         ws_chat: Arc::new(RpcServer::new(root.to_path_buf(), runner)),

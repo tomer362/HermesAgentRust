@@ -125,6 +125,35 @@ fn interactive_rollback_lists_and_restores_a_checkpoint() {
 }
 
 #[test]
+fn diff_session_shows_cumulative_checkpoint_diff_and_stat_mode() {
+    if !git_available() {
+        return;
+    }
+    let fixture = Fixture::new("checkpoints:\n  enabled: true\n");
+    fs::write(fixture.project.join("seed.txt"), "seed\n").unwrap();
+    let output = fixture.run_chat(
+        &[
+            write_call("c1", "app.txt", "v1\n"),
+            json!({"reply":{"type":"text","chunks":["done"]}}),
+        ],
+        "make it\no\n/diff session\n/diff session --stat\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = stdout(&output);
+    assert!(out.contains("app.txt"), "{out}");
+    assert!(out.contains("+v1"), "{out}");
+    assert!(
+        out.contains("file changed") || out.contains("insertion"),
+        "{out}"
+    );
+    assert!(!out.contains("is not supported by this port yet"), "{out}");
+}
+
+#[test]
 fn undo_names_changed_files_and_points_at_rollback() {
     if !git_available() {
         return;

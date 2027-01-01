@@ -533,6 +533,12 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
             &format!("session store: {error}"),
         ),
     }
+    if let Ok(source) = fs::read_to_string(root.join("config.yaml"))
+        && let Some(notice) =
+            hermes_tools::checkpoints::checkpoint_footprint_notice_from_config(root, &source)
+    {
+        findings.warn(&notice);
+    }
     let jobs = root.join("cron").join("jobs.json");
     if jobs.is_file() {
         match fs::read_to_string(&jobs)

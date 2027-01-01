@@ -132,3 +132,5 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
 ## Depth 2 extension
 
 See `AGENT_CORE_REMAINDER_DEPTH2_PARITY.md` for auto-prune maintenance (`maybe_auto_prune_checkpoints`, `auto_prune_from_config`), startup wiring, clear helpers and the footprint notice.
+
+See `AGENT_CORE_REMAINDER_DEPTH3_PARITY.md` for the depth 3 extension (injectable prune clock, cron/daemon ticker housekeeping, non-CLI footprint notices, CLI `/diff session`, container-backend refusal and gateway transcript rewind).

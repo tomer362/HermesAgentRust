@@ -56,6 +56,7 @@ mod idempotency;
 mod memory_sessions;
 mod messages;
 pub mod platform;
+mod prompt_cache_sessions;
 mod responses;
 mod review;
 mod rooms;
@@ -361,6 +362,8 @@ struct GatewayState {
     reviews: Arc<GatewayReviews>,
     /// Per-session external memory-provider managers parked across turns.
     memory_sessions: Arc<memory_sessions::ApiServerMemorySessions>,
+    /// Per-session prompt-cache hosts parked across gateway turns.
+    prompt_cache_sessions: Arc<prompt_cache_sessions::ApiServerPromptCacheSessions>,
     /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
     dashboard: Arc<dashboard::DashboardState>,
     /// Lightweight API-server metrics surfaced by `/health/detailed`.
@@ -441,6 +444,7 @@ impl GatewayState {
             subagents,
             reviews: Arc::default(),
             memory_sessions,
+            prompt_cache_sessions: Arc::default(),
             dashboard,
             metrics: Arc::new(ApiMetrics::default()),
             ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(
@@ -454,6 +458,7 @@ impl GatewayState {
         MemoryTurnContext {
             sessions: Some(Arc::clone(&self.memory_sessions)),
             registry: Some(self.dashboard.memory_registry()),
+            prompt_cache_sessions: Some(Arc::clone(&self.prompt_cache_sessions)),
         }
     }
 }
@@ -464,6 +469,7 @@ impl GatewayState {
 struct MemoryTurnContext {
     sessions: Option<Arc<memory_sessions::ApiServerMemorySessions>>,
     registry: Option<hermes_tools::memory_provider::MemoryProviderRegistry>,
+    prompt_cache_sessions: Option<Arc<prompt_cache_sessions::ApiServerPromptCacheSessions>>,
 }
 
 fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> String {
@@ -593,6 +599,7 @@ where
     let runs = Arc::clone(&state.runs);
     let processes = Arc::clone(&state.processes);
     let memory_sessions = Arc::clone(&state.memory_sessions);
+    let prompt_cache_sessions = Arc::clone(&state.prompt_cache_sessions);
     // Unfinished runs settle as `interrupted` (and persist so) before connections drain, and
     // background processes die with the gateway.
     let shutdown = async move {
@@ -600,6 +607,7 @@ where
         runs.interrupt_all().await;
         processes.kill_all();
         memory_sessions.close_all();
+        prompt_cache_sessions.clear();
     };
     let app = middleware::from_fn_with_state(state.clone(), profile_prefix).layer(router(state));
     axum::serve(
@@ -2169,10 +2177,6 @@ async fn prepare_gateway_turn_with_surfaces(
                 .clone()
                 .filter(|name| !name.eq_ignore_ascii_case("auto"))
         });
-    let clock_store = Arc::new(hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new());
-    if let Ok(Some(stored)) = session.prompt_cache_clock().await {
-        clock_store.save(&session_id, &stored);
-    }
     let cache_generation = session.prompt_cache_generation().await.ok();
     let mut warm_config = hermes_providers::prompt_cache_lifecycle::host_warm_config(
         provider_name.as_deref(),
@@ -2186,29 +2190,50 @@ async fn prepare_gateway_turn_with_surfaces(
     );
     warm_config.use_prompt_caching = config.cache_ttl != CacheTtl::Disabled;
     warm_config.cache_disabled = config.cache_ttl == CacheTtl::Disabled;
-    let replay = host_api_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .map(|key| {
-            Arc::new(
-                hermes_providers::prompt_cache_lifecycle::HttpWarmReplay::new(
-                    hermes_providers::prompt_cache_lifecycle::ReplayTarget::new(
-                        mode.wire_name(),
-                        &base_url,
-                        provider_name.as_deref().unwrap_or(""),
-                        &main_model_name,
-                    )
-                    .with_api_key(key),
-                    Arc::new(hermes_providers::prompt_cache_lifecycle::ReqwestReplayHttp),
-                ),
-            ) as Arc<dyn hermes_providers::prompt_cache_lifecycle::host::WarmReplay>
-        });
-    let prompt_cache_host = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
-        warm_config,
-        clock_store,
-        Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
-        replay,
+    let replay_key_fp = prompt_cache_sessions::ApiServerPromptCacheSessions::replay_key_fingerprint(
+        host_api_key.as_deref(),
     );
+    let cached_host = memory
+        .prompt_cache_sessions
+        .as_ref()
+        .and_then(|sessions| sessions.get(profile_root, &warm_config, &replay_key_fp));
+    let prompt_cache_host = if let Some(host) = cached_host {
+        host
+    } else {
+        let clock_store =
+            Arc::new(hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new());
+        if let Ok(Some(stored)) = session.prompt_cache_clock().await {
+            clock_store.save(&session_id, &stored);
+        }
+        let replay = host_api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| {
+                Arc::new(
+                    hermes_providers::prompt_cache_lifecycle::HttpWarmReplay::new(
+                        hermes_providers::prompt_cache_lifecycle::ReplayTarget::new(
+                            mode.wire_name(),
+                            &base_url,
+                            provider_name.as_deref().unwrap_or(""),
+                            &main_model_name,
+                        )
+                        .with_api_key(key),
+                        Arc::new(hermes_providers::prompt_cache_lifecycle::ReqwestReplayHttp),
+                    ),
+                )
+                    as Arc<dyn hermes_providers::prompt_cache_lifecycle::host::WarmReplay>
+            });
+        let host = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
+            warm_config.clone(),
+            clock_store,
+            Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
+            replay,
+        );
+        if let Some(sessions) = memory.prompt_cache_sessions.as_ref() {
+            sessions.insert(profile_root, &warm_config, &replay_key_fp, host.clone());
+        }
+        host
+    };
     let prompt_cache_trace = prompt_cache_host.request_trace();
     let model = providers::build(providers::Build {
         base_url: &base_url,
@@ -2500,6 +2525,7 @@ pub struct AgentTurnRunner {
     subagents: Arc<GatewaySubagents>,
     reviews: Arc<GatewayReviews>,
     memory_sessions: Arc<memory_sessions::ApiServerMemorySessions>,
+    prompt_cache_sessions: Arc<prompt_cache_sessions::ApiServerPromptCacheSessions>,
     memory_registry: hermes_tools::memory_provider::MemoryProviderRegistry,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     bot_mode: Arc<hermes_tools::messaging::BotModeRuntime>,
@@ -2520,6 +2546,7 @@ impl AgentTurnRunner {
             subagents,
             reviews: Arc::default(),
             memory_sessions,
+            prompt_cache_sessions: Arc::default(),
             memory_registry: Default::default(),
             messenger: None,
             bot_mode: Arc::new(hermes_tools::messaging::BotModeRuntime::system()),
@@ -2650,6 +2677,7 @@ impl AgentTurnRunner {
             MemoryTurnContext {
                 sessions: Some(Arc::clone(&self.memory_sessions)),
                 registry: Some(self.memory_registry.clone()),
+                prompt_cache_sessions: Some(Arc::clone(&self.prompt_cache_sessions)),
             },
             RequestedSession::Named(request.session_id),
             None,
@@ -3906,6 +3934,7 @@ def register(ctx):
         let memory = super::MemoryTurnContext {
             sessions: None,
             registry: None,
+            prompt_cache_sessions: None,
         };
         let turn = super::messages::ChatTurn {
             system_prompt: None,
@@ -3964,6 +3993,7 @@ def register(ctx):
         let memory = super::MemoryTurnContext {
             sessions: None,
             registry: None,
+            prompt_cache_sessions: None,
         };
         let turn = super::messages::ChatTurn {
             system_prompt: None,

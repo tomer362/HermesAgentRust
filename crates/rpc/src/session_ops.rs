@@ -875,12 +875,38 @@ pub(crate) async fn pinned_tool_definitions(root: &Path, session_id: &str) -> Ve
 }
 
 /// Stored prompt-cache window projected for agentless `session.context_breakdown`/stats.
+#[cfg(test)]
 pub(crate) fn stored_prompt_cache_payload(
     metadata: Option<&hermes_sqlite::SessionExportMetadata>,
     session_id: &str,
     provider: &str,
     base_url: &str,
     model: &str,
+) -> Value {
+    stored_prompt_cache_payload_with(
+        metadata,
+        session_id,
+        provider,
+        base_url,
+        model,
+        hermes_config::model::CacheTtl::FiveMinutes,
+        None,
+        None,
+    )
+}
+
+/// Agentless projection with profile cache-tier policy, route store and clock injectable so the
+/// `learned`/`tier_pending`/`warming_off` flags match a live agent's `/context` payload.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stored_prompt_cache_payload_with(
+    metadata: Option<&hermes_sqlite::SessionExportMetadata>,
+    session_id: &str,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cache_ttl: hermes_config::model::CacheTtl,
+    route_store: Option<&Path>,
+    now: Option<f64>,
 ) -> Value {
     let Some(metadata) = metadata else {
         return Value::Null;
@@ -905,13 +931,29 @@ pub(crate) fn stored_prompt_cache_payload(
         saved_url,
         saved_model,
     );
-    hermes_providers::prompt_cache_lifecycle::clock::stored_cache_window_payload(
+    let adaptive_auto = cache_ttl == hermes_config::model::CacheTtl::Auto
+        && !hermes_providers::prompt_cache::is_machine_paced_source(
+            metadata.source.as_deref().or(Some("cli")),
+        );
+    let warming_off =
+        hermes_providers::prompt_cache_lifecycle::warmer::warming_disabled_for_session(
+            session_id,
+            saved_provider,
+            saved_url,
+            saved_model,
+        );
+    hermes_providers::prompt_cache_lifecycle::clock::stored_cache_window_payload_with(
         metadata.prompt_cache_clock.as_deref(),
         session_id,
         Some(metadata.prompt_cache_generation),
         Some(&route),
-        None,
-        None,
+        hermes_providers::prompt_cache_lifecycle::clock::StoredWindowOptions {
+            learned: None,
+            adaptive_auto,
+            warming_off,
+            now,
+            route_store,
+        },
     )
     .unwrap_or(Value::Null)
 }
@@ -1009,8 +1051,17 @@ pub(crate) async fn context_breakdown(
         state.cwd.clone()
     };
     value["context_files"] = json!(session_context_file_sources(&root, &cwd, context_length));
-    value["prompt_cache"] =
-        stored_prompt_cache_payload(metadata.as_ref(), &session.id, &provider, &base_url, &model);
+    let route_store = root.join("cache").join("prompt_cache_routes.json");
+    value["prompt_cache"] = stored_prompt_cache_payload_with(
+        metadata.as_ref(),
+        &session.id,
+        &provider,
+        &base_url,
+        &model,
+        model_config.cache_ttl,
+        Some(route_store.as_path()),
+        None,
+    );
     Ok(value)
 }
 
@@ -1391,6 +1442,22 @@ pub(crate) async fn rollback_session_diff(
         })
         .unwrap_or_else(|_| json!({})));
     };
+    let config_source =
+        hermes_config::profile_config::read_config(server.profile_root()).unwrap_or_default();
+    if let Some(reason) =
+        hermes_tools::checkpoints::unsupported_backend_reason_from_config(&config_source)
+    {
+        return Ok(serde_json::to_value(DiffPayload {
+            enabled: true,
+            success: false,
+            stat: String::new(),
+            diff: String::new(),
+            diff_lines: 0,
+            empty: false,
+            error: Some(reason),
+        })
+        .unwrap_or_else(|_| json!({})));
+    }
     let result = tokio::task::spawn_blocking(move || manager.session_diff(&cwd))
         .await
         .map_err(|error| RpcError::new(5000, error.to_string()))?;
@@ -1970,6 +2037,140 @@ mod tests {
         assert_eq!(compacted["confidence"], "unknown");
         assert_eq!(compacted["reason"], "compacted");
         assert!(stored_prompt_cache_payload(None, "s1", "p", "", "m").is_null());
+    }
+
+    #[test]
+    fn agentless_projection_derives_tier_pending_warming_off_and_learned_flags() {
+        let event = hermes_providers::prompt_cache_lifecycle::CacheEvent {
+            route: (
+                "anthropic".into(),
+                "https://api.anthropic.com".into(),
+                "claude-opus-4-7".into(),
+            ),
+            destination: (
+                "anthropic".into(),
+                "https://api.anthropic.com".into(),
+                "claude-opus-4-7".into(),
+            ),
+            route_class: "anthropic_spec".into(),
+            requested_ttl: Some("5m".into()),
+            sent_at: 1_000.0,
+            read_tokens: 0,
+            write_tokens: 4_800,
+            tier: Some("5m".into()),
+            confidence: "declared".into(),
+            reason: "anthropic_requested".into(),
+            coverage: std::collections::BTreeMap::from([("5m".to_owned(), 1_300.0)]),
+            guaranteed_until: Some(1_300.0),
+            estimated_until: Some(1_300.0),
+            session_id: "agentless-flags".into(),
+            generation: Some(0),
+            upstream: None,
+        };
+        let mut metadata = hermes_sqlite::SessionExportMetadata {
+            provider: Some("anthropic".into()),
+            billing_base_url: Some("https://api.anthropic.com".into()),
+            model: Some("claude-opus-4-7".into()),
+            source: Some("cli".into()),
+            prompt_cache_clock: Some(
+                hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event),
+            ),
+            prompt_cache_generation: 0,
+            ..hermes_sqlite::SessionExportMetadata::default()
+        };
+        let auto = stored_prompt_cache_payload_with(
+            Some(&metadata),
+            "agentless-flags",
+            "anthropic",
+            "",
+            "claude-opus-4-7",
+            hermes_config::model::CacheTtl::Auto,
+            None,
+            Some(1_100.0),
+        );
+        assert_eq!(auto["tier_pending"], true);
+        assert_eq!(auto["warming_off"], false);
+        let pinned = stored_prompt_cache_payload_with(
+            Some(&metadata),
+            "agentless-flags",
+            "anthropic",
+            "",
+            "claude-opus-4-7",
+            hermes_config::model::CacheTtl::FiveMinutes,
+            None,
+            Some(1_100.0),
+        );
+        assert_eq!(pinned["tier_pending"], false);
+        metadata.source = Some("api_server".into());
+        // Machine-paced auto sessions never enter the adaptive start tier.
+        let machine = stored_prompt_cache_payload_with(
+            Some(&metadata),
+            "agentless-flags",
+            "anthropic",
+            "",
+            "claude-opus-4-7",
+            hermes_config::model::CacheTtl::Auto,
+            Some(Path::new("/definitely/missing/store.json")),
+            Some(1_100.0),
+        );
+        assert_eq!(machine["tier_pending"], false);
+        // Learned rule display from the route store.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("prompt_cache_routes.json");
+        hermes_providers::prompt_cache_lifecycle::routes::observe_at(
+            &store,
+            "anthropic",
+            "https://api.anthropic.com",
+            "claude-opus-4-7",
+            true,
+            100,
+            0,
+            Some(5.0),
+            Some(300.0),
+            900.0,
+            false,
+            "sess-hit",
+        );
+        hermes_providers::prompt_cache_lifecycle::routes::observe_at(
+            &store,
+            "anthropic",
+            "https://api.anthropic.com",
+            "claude-opus-4-7",
+            true,
+            0,
+            0,
+            Some(10.0),
+            Some(300.0),
+            1_000.0,
+            false,
+            "sess-miss-a",
+        );
+        hermes_providers::prompt_cache_lifecycle::routes::observe_at(
+            &store,
+            "anthropic",
+            "https://api.anthropic.com",
+            "claude-opus-4-7",
+            true,
+            0,
+            0,
+            Some(12.0),
+            Some(300.0),
+            1_001.0,
+            false,
+            "sess-miss-b",
+        );
+        metadata.source = Some("cli".into());
+        let learned = stored_prompt_cache_payload_with(
+            Some(&metadata),
+            "agentless-flags",
+            "anthropic",
+            "",
+            "claude-opus-4-7",
+            hermes_config::model::CacheTtl::Auto,
+            Some(&store),
+            Some(1_100.0),
+        );
+        assert_eq!(learned["learned"], "short-lived");
     }
 
     #[test]
