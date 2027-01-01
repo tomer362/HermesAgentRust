@@ -41,6 +41,7 @@ mod doctor_cmd;
 mod doctor_live;
 mod dump_cmd;
 mod egress;
+mod egress_cmd;
 mod eval_cmd;
 mod fallback_cmd;
 mod gateway_service;
@@ -871,6 +872,11 @@ enum Action {
     Checkpoints {
         #[command(subcommand)]
         action: Option<CheckpointsAction>,
+    },
+    /// Manage the iron-proxy egress credential-injection firewall.
+    Egress {
+        #[command(subcommand)]
+        action: Option<egress_cmd::EgressAction>,
     },
     /// Manage Language Server Protocol servers and managed installs.
     Lsp {
@@ -4161,6 +4167,9 @@ async fn run() -> Result<()> {
                         stale_code_gate: Some(Arc::new(|name: &str, home: &std::path::Path| {
                             hermes_gateway::cron_ticker::stale_code_yield_for_profile(name, home)
                         })),
+                        housekeeping: Some(Arc::new(|name: &str, home: &std::path::Path| {
+                            hermes_gateway::cron_ticker::checkpoint_housekeeping(name, home)
+                        })),
                     };
                     let ticker = hermes_gateway::cron_ticker::spawn_profiles_with_hooks(
                         state_root,
@@ -5365,6 +5374,19 @@ async fn run() -> Result<()> {
         Action::Lsp { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             std::process::exit(lsp_cmd::run(&root, action)?);
+        }
+        Action::Egress { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = egress_cmd::run(
+                &root,
+                action.unwrap_or(egress_cmd::EgressAction::Status {
+                    show_tokens: false,
+                    json: false,
+                }),
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Action::Checkpoints { action } => {
             let root = profiles.select(cli.profile.as_deref())?;

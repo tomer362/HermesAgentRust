@@ -2884,12 +2884,24 @@ impl RpcServer {
             &cwd,
             policy.context_length,
         );
-        let prompt_cache = crate::session_ops::stored_prompt_cache_payload(
+        let route_store = self
+            .inner
+            .profile_root
+            .join("cache")
+            .join("prompt_cache_routes.json");
+        let prompt_cache = crate::session_ops::stored_prompt_cache_payload_with(
             metadata.as_ref(),
             &session.id,
             &provider,
             "",
             &model,
+            config
+                .as_ref()
+                .map_or(hermes_config::model::CacheTtl::Auto, |config| {
+                    config.cache_ttl
+                }),
+            Some(&route_store),
+            None,
         );
         drop(definitions);
         Ok(json!({
@@ -2987,6 +2999,10 @@ impl RpcServer {
         let Some(manager) = self.checkpoint_manager_for(&session_id) else {
             return Ok(json!({"enabled": false, "checkpoints": []}));
         };
+        let source = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        let backend_refusal =
+            hermes_tools::checkpoints::unsupported_backend_reason_from_config(&source);
         let checkpoints = manager
             .list_checkpoints(&cwd)
             .into_iter()
@@ -2999,7 +3015,11 @@ impl RpcServer {
             })
             .collect::<Vec<_>>();
         let mut result = json!({"enabled": true, "checkpoints": checkpoints});
-        if let Some(since) = params.get("undo_since").and_then(Value::as_f64)
+        if let Some(reason) = &backend_refusal {
+            result["reason"] = json!(reason);
+        }
+        if backend_refusal.is_none()
+            && let Some(since) = params.get("undo_since").and_then(Value::as_f64)
             && let Some(hint) =
                 hermes_tools::checkpoints::undo_hint_payload(Some(&manager), &cwd, Some(since))
         {
@@ -3020,6 +3040,13 @@ impl RpcServer {
                 json!({"success": false, "stat": "", "diff": "", "error": "Checkpoints are not enabled."}),
             );
         };
+        let source = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        if let Some(reason) =
+            hermes_tools::checkpoints::unsupported_backend_reason_from_config(&source)
+        {
+            return Ok(json!({"success": false, "stat": "", "diff": "", "error": reason}));
+        }
         let resolved = hermes_tools::checkpoints::resolve_checkpoint_ref(
             &manager.list_checkpoints(&cwd),
             &target,
@@ -3066,6 +3093,13 @@ impl RpcServer {
         let Some(manager) = self.checkpoint_manager_for(&session_id) else {
             return Ok(json!({"success": false, "error": "Checkpoints are not enabled."}));
         };
+        let source = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        if let Some(reason) =
+            hermes_tools::checkpoints::unsupported_backend_reason_from_config(&source)
+        {
+            return Ok(json!({"success": false, "error": reason}));
+        }
         let resolved = hermes_tools::checkpoints::resolve_checkpoint_ref(
             &manager.list_checkpoints(&cwd),
             &target,
@@ -4248,6 +4282,22 @@ impl RpcServer {
                         !matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
                     })
                     .collect();
+                let source = hermes_config::profile_config::read_config(&self.inner.profile_root)
+                    .unwrap_or_default();
+                if let Some(reason) =
+                    hermes_tools::checkpoints::unsupported_backend_reason_from_config(&source)
+                {
+                    if args.is_empty() {
+                        return exec(format!(
+                            "{reason}\n{}",
+                            hermes_tools::checkpoints::format_checkpoint_list(
+                                &manager.list_checkpoints(&cwd),
+                                &cwd
+                            )
+                        ));
+                    }
+                    return exec(reason);
+                }
                 if args.is_empty() {
                     return exec(hermes_tools::checkpoints::format_checkpoint_list(
                         &manager.list_checkpoints(&cwd),

@@ -275,6 +275,20 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
             &config_source,
             &hermes_runtime::clock::SystemClock,
         );
+        if let Some(notice) = hermes_tools::checkpoints::checkpoint_footprint_notice_from_config(
+            &profile_root,
+            &config_source,
+        ) {
+            let _ = crate::logging::append(
+                &profile_root,
+                "gateway.log",
+                "WARNING",
+                "gateway.run",
+                "",
+                &notice,
+            );
+            eprintln!("{notice}");
+        }
     }
     let roster = served_profile_roster(&profile_root, profile_name);
     let _ = crate::continuity::publish_served_profiles(&profile_root, &roster);

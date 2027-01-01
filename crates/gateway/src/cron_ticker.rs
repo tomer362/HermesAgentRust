@@ -63,6 +63,9 @@ pub type DrainSpawner = Arc<dyn Fn(&Path) -> Result<u32, String> + Send + Sync>;
 /// Per-profile stale-code yield probe: `(boot_rev, disk_rev)` when this tick must yield to a
 /// fresher live gateway, else `None`. Injectable for deterministic ticker tests.
 pub type StaleCodeGate = Arc<dyn Fn(&str, &Path) -> Option<(String, String)> + Send + Sync>;
+/// Per-profile housekeeping hook run once per ticker cycle (checkpoint auto-prune etc.).
+/// Returns display lines; panics are isolated per profile.
+pub type HousekeepingHook = Arc<dyn Fn(&str, &Path) -> Vec<String> + Send + Sync>;
 
 /// Optional ticker extensions. Defaults preserve the in-process drain and no stale-code hook.
 #[derive(Clone, Default)]
@@ -71,6 +74,61 @@ pub struct TickerHooks {
     pub drain_spawner: Option<DrainSpawner>,
     /// Yield a profile's tick when another fresh gateway owns it after a checkout update.
     pub stale_code_gate: Option<StaleCodeGate>,
+    /// Periodic per-profile housekeeping sweep (e.g. checkpoint auto-prune).
+    pub housekeeping: Option<HousekeepingHook>,
+}
+
+/// Built-in housekeeping sweep: checkpoint auto-prune (the 24h `.last_prune` marker keeps
+/// repeated ticker cycles cheap; footprint notices are surfaced at startup/doctor/dashboard).
+pub fn checkpoint_housekeeping(_profile_name: &str, home: &Path) -> Vec<String> {
+    let Ok(source) = hermes_config::profile_config::read_config(home) else {
+        return Vec::new();
+    };
+    let outcome = hermes_tools::checkpoints::auto_prune_from_config(
+        home,
+        &source,
+        &hermes_runtime::clock::SystemClock,
+    );
+    let mut lines = Vec::new();
+    if let Some(error) = outcome.error {
+        lines.push(format!("checkpoint auto-prune failed: {error}"));
+    }
+    if let Some(result) = outcome.result
+        && (result.deleted_orphan > 0 || result.deleted_stale > 0 || result.errors > 0)
+    {
+        lines.push(format!(
+            "checkpoint auto-prune: scanned={} deleted_stale={} deleted_orphan={} errors={}",
+            result.scanned, result.deleted_stale, result.deleted_orphan, result.errors
+        ));
+    }
+    lines
+}
+
+/// Run the optional housekeeping hook for every accepted profile this cycle; a panicking hook
+/// is recorded in that profile's agent log and never cancels sibling profiles.
+pub fn run_housekeeping_cycle(
+    hook: Option<&HousekeepingHook>,
+    homes: &[(String, PathBuf)],
+) -> Vec<(String, Vec<String>)> {
+    let Some(hook) = hook else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for (name, home) in homes {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(name, home)));
+        let lines = match outcome {
+            Ok(lines) => lines,
+            Err(_) => {
+                log_agent(home, "ERROR", "Housekeeping hook panicked");
+                vec!["housekeeping hook panicked".to_owned()]
+            }
+        };
+        for line in &lines {
+            eprintln!("[gateway] housekeeping ({name}): {line}");
+        }
+        results.push((name.clone(), lines));
+    }
+    results
 }
 
 /// Whether `root` is a root profile dir or a named profile dir, returning its `(name, root)`.
@@ -897,6 +955,7 @@ pub fn spawn_profiles_with_hooks(
                 }
             }
             queue_watch.refresh_roots(cycle_homes.iter().map(|(_, home)| home.clone()));
+            let _ = run_housekeeping_cycle(hooks.housekeeping.as_ref(), &cycle_homes);
             let mut cycle_fd_exhaustion = false;
             for (name, home) in &cycle_homes {
                 if shutdown.is_cancelled() {
@@ -1706,6 +1765,7 @@ mod tests {
         let hooks = TickerHooks {
             drain_spawner: None,
             stale_code_gate: Some(stale_gate),
+            housekeeping: None,
         };
         let shutdown = CancellationToken::new();
         let handle = spawn_profiles_with_hooks(
@@ -1796,5 +1856,48 @@ mod tests {
             "a held profile lock must yield the drain spawn"
         );
         drop(lock);
+    }
+    #[test]
+    fn housekeeping_cycle_runs_hook_isolates_panics_and_prunes_checkpoint_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("checkpoints")).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "checkpoints:\n  enabled: true\n  auto_prune: true\n  retention_days: 7\n  min_interval_hours: 24\n",
+        )
+        .unwrap();
+        let lines = checkpoint_housekeeping("default", &root);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(root.join("checkpoints/.last_prune").is_file());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hook: HousekeepingHook = Arc::new(move |name, home| {
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), home.to_path_buf()));
+            if name == "boom" {
+                panic!("boom");
+            }
+            vec![format!("swept {name}")]
+        });
+        let other = tempfile::tempdir().unwrap();
+        let homes = vec![
+            ("default".to_owned(), root.clone()),
+            ("boom".to_owned(), other.path().to_path_buf()),
+        ];
+        let results = run_housekeeping_cycle(Some(&hook), &homes);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].1, ["swept default"]);
+        assert_eq!(results[1].1, ["housekeeping hook panicked"]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(
+            fs::read_to_string(other.path().join("logs/agent.log"))
+                .unwrap_or_default()
+                .contains("Housekeeping hook panicked")
+        );
+        assert!(run_housekeeping_cycle(None, &homes).is_empty());
     }
 }

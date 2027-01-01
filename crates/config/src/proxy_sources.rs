@@ -655,6 +655,19 @@ impl CommandOutput {
 
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String], timeout: Duration) -> CommandOutput;
+
+    /// Run with an explicit child environment (cleared host env) when supported. The default
+    /// delegates to [`Self::run`] so existing test runners keep compiling.
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> CommandOutput {
+        let _ = env;
+        self.run(program, args, timeout)
+    }
 }
 
 #[derive(Default)]
@@ -662,6 +675,16 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[String], timeout: Duration) -> CommandOutput {
+        self.run_with_env(program, args, timeout, None)
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> CommandOutput {
         use std::process::{Command, Stdio};
         use std::time::Instant;
         let mut command = Command::new(program);
@@ -670,6 +693,9 @@ impl CommandRunner for SystemCommandRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(env) = env {
+            command.env_clear().envs(env);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -830,7 +856,12 @@ pub fn build_proxy_subprocess_env_with(
     }
     if let Some((refresher, allow_env_fallback)) = refresh.as_mut() {
         let refreshed = refresher(&needed)?;
-        env.extend(refreshed.clone());
+        // Only mapped names cross into the daemon env; unrelated vault secrets must not leak.
+        for (name, value) in &refreshed {
+            if needed.contains(name) {
+                env.insert(name.clone(), value.clone());
+            }
+        }
         let missing: Vec<&String> = needed
             .iter()
             .filter(|name| !refreshed.contains_key(*name))
@@ -951,19 +982,60 @@ impl ProxyHttpClient for LoopbackHttpClient {
             .take(64 * 1024)
             .read_to_end(&mut buf)
             .map_err(|error| format!("could not read management response ({error})"))?;
-        let text = String::from_utf8_lossy(&buf);
-        let (head, rest) = text
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| "malformed management response".to_owned())?;
-        let status = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| "malformed management response".to_owned())?;
-        let body = rest.to_owned();
-        Ok(HttpResponse { status, body })
+        decode_loopback_response(&buf)
     }
+}
+
+fn decode_chunked_body(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|window| window == b"\r\n")?;
+        let line = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size.saturating_add(2) || &data[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Some(out)
+}
+
+/// Decode one bounded HTTP/1.1 response, including `Transfer-Encoding: chunked` bodies.
+pub fn decode_loopback_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("malformed management response".to_owned());
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let body_bytes = &raw[head_end + 4..];
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "malformed management response".to_owned())?;
+    let chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    let decoded = if chunked {
+        decode_chunked_body(body_bytes)
+            .ok_or_else(|| "malformed chunked management response".to_owned())?
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok(HttpResponse {
+        status,
+        body: String::from_utf8_lossy(&decoded).into_owned(),
+    })
 }
 
 fn reload_error(status: u16, body: &str) -> String {
@@ -1330,10 +1402,12 @@ mod tests {
                 .unwrap_err();
         assert!(err.contains("GEMINI_API_KEY"), "{err}");
         let mut ok = |needed: &BTreeSet<String>| -> Result<BTreeMap<String, String>, String> {
-            Ok(needed
+            let mut out: BTreeMap<String, String> = needed
                 .iter()
                 .map(|name| (name.clone(), format!("fresh-{name}")))
-                .collect())
+                .collect();
+            out.insert("UNRELATED_VAULT_SECRET".to_owned(), "leak".to_owned());
+            Ok(out)
         };
         let refreshed =
             build_proxy_subprocess_env_with(&mappings, &secrets, None, Some((&mut ok, false)))
@@ -1342,6 +1416,7 @@ mod tests {
             refreshed.get("OPENAI_API_KEY").map(String::as_str),
             Some("fresh-OPENAI_API_KEY")
         );
+        assert!(!refreshed.contains_key("UNRELATED_VAULT_SECRET"));
     }
 
     struct FakeHttp {
@@ -1451,5 +1526,40 @@ mod tests {
         server.join().unwrap();
         assert_eq!(response.status, 422);
         assert_eq!(response.body, "nope");
+    }
+
+    #[test]
+    fn loopback_http_client_decodes_chunked_responses() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6;ext=1\r\n{\"ok\":\r\n2\r\n1}\r\n0\r\nX-Trailer: 1\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let response = LoopbackHttpClient
+            .send(&HttpRequest {
+                method: "POST".to_owned(),
+                url: format!("http://127.0.0.1:{}/v1/reload", addr.port()),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout: Duration::from_secs(2),
+            })
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"ok\":1}");
+        assert!(
+            decode_loopback_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n"
+            )
+            .is_err()
+        );
     }
 }

@@ -1128,17 +1128,19 @@ impl GatewayRouter {
 
     async fn rollback_reply(&self, key: &str, arg: &str) -> String {
         let profile_root = self.profile_root.clone();
+        let rewind_profile = profile_root.clone();
         let session_id = self
             .routes
             .get(key)
             .map(|id| id.to_string())
             .unwrap_or_else(|| key.to_owned());
+        let rewind_session = session_id.clone();
         let cwd = std::env::var_os("TERMINAL_CWD")
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let arg = arg.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let (mut output, rewind_taken) = tokio::task::spawn_blocking(move || {
             let source = hermes_config::profile_config::read_config(&profile_root)
                 .unwrap_or_default();
             let Some(manager) =
@@ -1148,7 +1150,10 @@ impl GatewayRouter {
                     Some(&session_id),
                 )
             else {
-                return "Checkpoints are not enabled.\nEnable in config.yaml:\n```\ncheckpoints:\n  enabled: true\n```".to_owned();
+                return (
+                    "Checkpoints are not enabled.\nEnable in config.yaml:\n```\ncheckpoints:\n  enabled: true\n```".to_owned(),
+                    None,
+                );
             };
             let cwd = cwd.to_string_lossy().into_owned();
             let tokens: Vec<&str> = arg.split_whitespace().collect();
@@ -1161,36 +1166,59 @@ impl GatewayRouter {
                     !matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
                 })
                 .collect();
+            if let Some(reason) =
+                hermes_tools::checkpoints::unsupported_backend_reason_from_config(&source)
+            {
+                if args.is_empty() {
+                    return (
+                        format!(
+                            "{reason}\n{}",
+                            hermes_tools::checkpoints::format_checkpoint_list(
+                                &manager.list_checkpoints(&cwd),
+                                &cwd
+                            )
+                        ),
+                        None,
+                    );
+                }
+                return (reason, None);
+            }
             if args.is_empty() {
-                return hermes_tools::checkpoints::format_checkpoint_list(
-                    &manager.list_checkpoints(&cwd),
-                    &cwd,
+                return (
+                    hermes_tools::checkpoints::format_checkpoint_list(
+                        &manager.list_checkpoints(&cwd),
+                        &cwd,
+                    ),
+                    None,
                 );
             }
             if args[0].eq_ignore_ascii_case("diff") {
                 if args.len() < 2 {
-                    return "Usage: /rollback diff <N>".to_owned();
+                    return ("Usage: /rollback diff <N>".to_owned(), None);
                 }
                 let checkpoints = manager.list_checkpoints(&cwd);
                 if checkpoints.is_empty() {
-                    return format!("No checkpoints found for {cwd}");
+                    return (format!("No checkpoints found for {cwd}"), None);
                 }
                 let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
                     &checkpoints,
                     args[1],
                 ) {
                     Ok(hash) => hash,
-                    Err(error) => return error,
+                    Err(error) => return (error, None),
                 };
                 let result = manager.diff(&cwd, &hash);
                 if !result.success {
-                    return format!(
-                        "\u{274c} {}",
-                        result.error.unwrap_or_else(|| "Could not generate diff".into())
+                    return (
+                        format!(
+                            "\u{274c} {}",
+                            result.error.unwrap_or_else(|| "Could not generate diff".into())
+                        ),
+                        None,
                     );
                 }
                 if result.stat.is_empty() && result.diff.is_empty() {
-                    return "No changes since this checkpoint.".to_owned();
+                    return ("No changes since this checkpoint.".to_owned(), None);
                 }
                 let mut output = String::new();
                 if !result.stat.is_empty() {
@@ -1201,26 +1229,34 @@ impl GatewayRouter {
                     let lines: Vec<&str> = result.diff.lines().collect();
                     output.push_str(&lines[..lines.len().min(80)].join("\n"));
                 }
-                return output.trim().to_owned();
+                return (output.trim().to_owned(), None);
             }
             let checkpoints = manager.list_checkpoints(&cwd);
             if checkpoints.is_empty() {
-                return format!("No checkpoints found for {cwd}");
+                return (format!("No checkpoints found for {cwd}"), None);
             }
             let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
                 &checkpoints,
                 args[0],
             ) {
                 Ok(hash) => hash,
-                Err(error) => return error,
+                Err(error) => return (error, None),
             };
             let file_path = args.get(1).copied();
             let safe = !restore_all && file_path.is_none();
+            let taken = if file_path.is_none() {
+                hermes_tools::checkpoints::checkpoint_taken_at(&manager, &cwd, &hash)
+            } else {
+                None
+            };
             let result = manager.restore(&cwd, &hash, file_path, safe);
             if !result.success {
-                return format!(
-                    "\u{274c} {}",
-                    result.error.unwrap_or_else(|| "Restore failed".into())
+                return (
+                    format!(
+                        "\u{274c} {}",
+                        result.error.unwrap_or_else(|| "Restore failed".into())
+                    ),
+                    None,
                 );
             }
             let restored_to = result.restored_to.unwrap_or_default();
@@ -1257,10 +1293,21 @@ impl GatewayRouter {
                     }
                 }
             }
-            output
+            let rewind_taken = file_path.is_none().then_some(taken);
+            (output, rewind_taken)
         })
         .await
-        .unwrap_or_else(|_| TURN_ERROR_REPLY.to_owned())
+        .unwrap_or_else(|_| (TURN_ERROR_REPLY.to_owned(), None));
+        if let Some(taken) = rewind_taken
+            && let Some(removed) =
+                rewind_after_rollback(&rewind_profile, &rewind_session, taken).await
+            && removed > 0
+        {
+            output.push_str(&format!(
+                "\nChat turn undone to match restored file state ({removed} message(s))."
+            ));
+        }
+        output
     }
 
     async fn send_reply(&self, platform: &Arc<dyn Platform>, event: &MessageEvent, text: &str) {
@@ -2242,5 +2289,46 @@ impl GatewayRouter {
 
 #[cfg(test)]
 mod plugin_hooks_tests;
+
+/// Whole-tree `/rollback` chat rewind for a messaging session: drop the newest user turn and
+/// everything after it when the checkpoint was taken at/after that turn started.
+async fn rewind_after_rollback(
+    profile_root: &Path,
+    session_id: &str,
+    taken: Option<(f64, bool)>,
+) -> Option<usize> {
+    let Ok(id) = session_id.parse::<SessionId>() else {
+        return None;
+    };
+    let rows = hermes_sqlite::session_export_messages(profile_root.to_path_buf(), id.clone())
+        .await
+        .ok()?;
+    let mut stamps = Vec::with_capacity(rows.len());
+    let mut user_indices = Vec::new();
+    for row in &rows {
+        let Ok(message) = serde_json::from_str::<hermes_contracts::Message>(&row.payload) else {
+            continue;
+        };
+        if matches!(message, hermes_contracts::Message::User { .. }) {
+            user_indices.push(stamps.len());
+        }
+        stamps.push(hermes_tools::checkpoints::UndoMessageStamp {
+            timestamp: row.timestamp,
+            compaction_summary: false,
+        });
+    }
+    if !hermes_tools::checkpoints::rollback_rewinds_newest_turn(&stamps, &user_indices, taken) {
+        return Some(0);
+    }
+    let mut sqlite = hermes_sqlite::SqliteSession::open(profile_root.to_path_buf(), id, true)
+        .await
+        .ok()?;
+    sqlite
+        .rewind_user_turns(1)
+        .await
+        .ok()
+        .map(|rewound| rewound.removed.len())
+}
+
 #[cfg(test)]
 mod tests;

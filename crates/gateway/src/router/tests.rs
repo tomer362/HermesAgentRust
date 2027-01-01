@@ -1499,3 +1499,50 @@ async fn completion_notices_drain_on_idle_polls_and_wait_for_busy_sessions() {
             .any(|(_, text)| text.contains("proc_busy"))
     );
 }
+
+#[tokio::test]
+async fn rollback_rewind_helper_removes_newest_turn_after_restore() {
+    use hermes_contracts::{Message, SessionId};
+    use hermes_runtime::Session as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id: SessionId = "rollback-rewind-session".parse().unwrap();
+    let mut session = hermes_sqlite::SqliteSession::open(root.to_path_buf(), id.clone(), false)
+        .await
+        .unwrap();
+    session
+        .append(&[
+            Message::User {
+                content: "first".into(),
+            },
+            Message::Assistant {
+                content: "reply".into(),
+                reasoning: Vec::new(),
+            },
+            Message::User {
+                content: "second".into(),
+            },
+            Message::Assistant {
+                content: "second reply".into(),
+                reasoning: Vec::new(),
+            },
+        ])
+        .await
+        .unwrap();
+    drop(session);
+    let removed = rewind_after_rollback(root, id.as_str(), Some((0.0, true)))
+        .await
+        .unwrap();
+    assert_eq!(removed, 2);
+    let session = hermes_sqlite::SqliteSession::open(root.to_path_buf(), id.clone(), true)
+        .await
+        .unwrap();
+    let remaining = session.load().await.unwrap();
+    assert_eq!(remaining.len(), 2);
+    drop(session);
+    // A checkpoint taken after the newest turn started keeps the newer turn.
+    let removed = rewind_after_rollback(root, id.as_str(), Some((f64::MAX, true)))
+        .await
+        .unwrap();
+    assert_eq!(removed, 0);
+}

@@ -104,6 +104,7 @@ def register(ctx):
     let memory = super::MemoryTurnContext {
         sessions: None,
         registry: None,
+        prompt_cache_sessions: None,
     };
     let turn = super::messages::ChatTurn {
         system_prompt: None,
