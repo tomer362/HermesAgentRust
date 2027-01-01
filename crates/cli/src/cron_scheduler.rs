@@ -4180,6 +4180,10 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
             Some(now) => now,
             None => Utc::now(),
         };
+        for line in hermes_gateway::cron_ticker::checkpoint_housekeeping("", &config.root) {
+            println!("{line}");
+            report.lines.push(line);
+        }
         let pass = tick(&config, now, &shutdown).await?;
         for line in &pass.lines {
             println!("{line}");

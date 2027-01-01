@@ -70,10 +70,12 @@ fn base_ambient() -> BTreeMap<String, String> {
 fn default_options(profile: &Path, config: &Value) -> PluginRuntimeOptions {
     let mut options = PluginRuntimeOptions::from_config(profile, config);
     options.ambient_env = Some(base_ambient());
-    options.start_timeout = Duration::from_secs(3);
-    options.load_timeout = Duration::from_secs(3);
-    options.hook_timeout = Duration::from_secs(3);
-    options.tool_timeout = Duration::from_secs(3);
+    // Generous defaults so cold Python worker starts do not flake on loaded CI runners;
+    // timeout-specific tests override these with short values.
+    options.start_timeout = Duration::from_secs(15);
+    options.load_timeout = Duration::from_secs(15);
+    options.hook_timeout = Duration::from_secs(15);
+    options.tool_timeout = Duration::from_secs(15);
     options
 }
 

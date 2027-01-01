@@ -605,3 +605,25 @@ fn dispatcher_hooks_take_pre_tool_checkpoints_and_record_writes() {
         "seed\n"
     );
 }
+
+#[test]
+fn container_backend_refusal_matches_upstream_wording_and_non_containers_pass() {
+    for backend in ["docker", "MODAL", "daytona", "vercel_sandbox"] {
+        let reason = super::unsupported_backend_reason(backend).expect("container refusal");
+        assert!(
+            reason.contains("belong to the container, not this host"),
+            "{reason}"
+        );
+        assert!(reason.contains(&backend.to_ascii_lowercase()), "{reason}");
+    }
+    for backend in ["local", "ssh", ""] {
+        assert!(super::unsupported_backend_reason(backend).is_none());
+    }
+    assert!(
+        super::unsupported_backend_reason_from_config("terminal:\n  backend: docker\n").is_some()
+    );
+    assert!(
+        super::unsupported_backend_reason_from_config("terminal:\n  backend: local\n").is_none()
+    );
+    assert!(super::unsupported_backend_reason_from_config("").is_none());
+}

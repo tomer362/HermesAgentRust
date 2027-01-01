@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::{CommandSpec, ExecBackend, ExecError, RawOutcome, Signal, Spawned};
 use crate::capture::Collector;
+use hermes_config::egress_docker::{
+    DockerEgressPosture, EGRESS_LABEL_KEY, EGRESS_OFF, check_docker_env_collisions,
+    check_extra_args_collisions, check_forward_env_collisions, merge_egress_env,
+};
 
 /// Upstream `DEFAULT_SANDBOX_IMAGE`.
 pub const DEFAULT_IMAGE: &str = "nousresearch/hermes-sandbox:desktop";
@@ -32,8 +36,6 @@ const DOCKER_SEARCH_PATHS: [&str; 3] = [
 ];
 const WORKSPACE_LABEL_KEY: &str = "hermes-workspace";
 const ENVIRONMENT_LABEL_KEY: &str = "hermes-environment";
-const EGRESS_LABEL_KEY: &str = "hermes-egress";
-const EGRESS_OFF: &str = "off";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -79,6 +81,8 @@ pub struct DockerConfig {
     /// Optional host env overlay consulted before the process environment when resolving
     /// `forward_env` values (tests / embedded callers).
     pub host_env: BTreeMap<String, String>,
+    /// Active iron-proxy egress posture; `None` keeps the container off the proxy (`hermes-egress=off`).
+    pub egress: Option<DockerEgressPosture>,
 }
 
 impl Default for DockerConfig {
@@ -110,6 +114,7 @@ impl Default for DockerConfig {
             hermes_home: None,
             docker_binary: None,
             host_env: BTreeMap::new(),
+            egress: None,
         }
     }
 }
@@ -782,6 +787,43 @@ impl DockerBackend {
         self.hermes_home().join("sandboxes")
     }
 
+    fn egress_posture(&self) -> Option<&DockerEgressPosture> {
+        self.config
+            .egress
+            .as_ref()
+            .filter(|posture| posture.is_active())
+    }
+
+    fn egress_label(&self) -> String {
+        self.egress_posture()
+            .map_or_else(|| EGRESS_OFF.to_owned(), DockerEgressPosture::fingerprint)
+    }
+
+    fn egress_collision_warnings(&self) -> Result<Vec<String>, ExecError> {
+        let Some(posture) = self.egress_posture() else {
+            return Ok(Vec::new());
+        };
+        let critical = posture.critical_names();
+        let mut warnings = Vec::new();
+        for checked in [
+            check_forward_env_collisions(&self.config.forward_env, &critical, posture.enforce),
+            check_docker_env_collisions(
+                &self.config.env,
+                &posture.env_overrides,
+                &posture.provider_keys,
+                posture.enforce,
+            ),
+            check_extra_args_collisions(&self.config.extra_args, &critical, posture.enforce),
+        ] {
+            match checked {
+                Ok(Some(warning)) => warnings.push(warning),
+                Ok(None) => {}
+                Err(error) => return Err(ExecError::Invalid(error)),
+            }
+        }
+        Ok(warnings)
+    }
+
     fn resolved_env(&self, spec_env: &[(String, String)]) -> BTreeMap<String, String> {
         let mut env = normalize_env(&self.config.env);
         for name in normalize_forward(&self.config.forward_env) {
@@ -796,6 +838,14 @@ impl DockerBackend {
             {
                 env.insert(name, value);
             }
+        }
+        if let Some(posture) = self.egress_posture() {
+            let (merged, warnings) =
+                merge_egress_env(&env, &posture.env_overrides, posture.enforce);
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            env = merged;
         }
         for (key, value) in spec_env {
             let key = key.trim();
@@ -970,6 +1020,9 @@ impl DockerBackend {
 
     fn build_start_plan(&self, docker: &Path) -> Result<StartPlan, ExecError> {
         self.validate()?;
+        for warning in self.egress_collision_warnings()? {
+            eprintln!("warning: {warning}");
+        }
         let mut volume_args: Vec<String> = Vec::new();
         for volume in &self.config.volumes {
             let volume = volume.trim();
@@ -978,6 +1031,9 @@ impl DockerBackend {
             }
             volume_args.push("-v".to_owned());
             volume_args.push(volume.to_owned());
+        }
+        if let Some(posture) = self.egress_posture() {
+            volume_args.extend(posture.volume_args.iter().cloned());
         }
         let volumes_snapshot = volume_args.clone();
         let (mount, bind_target, mount_workspace) = self.resolve_mount(&volumes_snapshot);
@@ -1130,6 +1186,9 @@ impl DockerBackend {
         run_args.extend(writable_args);
         run_args.extend(resource_args);
         run_args.extend(volume_args);
+        if let Some(posture) = self.egress_posture() {
+            run_args.extend(posture.host_args.iter().cloned());
+        }
         run_args.extend(env_args);
         for arg in &self.config.extra_args {
             run_args.push(arg.clone());
@@ -1159,7 +1218,7 @@ impl DockerBackend {
             sanitize_label_value(&self.config.task_id),
         );
         labels.insert("hermes-profile".to_owned(), profile);
-        labels.insert(EGRESS_LABEL_KEY.to_owned(), EGRESS_OFF.to_owned());
+        labels.insert(EGRESS_LABEL_KEY.to_owned(), self.egress_label());
         if let Some(digest) = workspace_digest(&self.config.task_id) {
             labels.insert(WORKSPACE_LABEL_KEY.to_owned(), digest);
         }
@@ -1198,7 +1257,13 @@ impl DockerBackend {
                 )
             ),
             "--filter".to_owned(),
-            format!("label={EGRESS_LABEL_KEY}={EGRESS_OFF}"),
+            format!(
+                "label={EGRESS_LABEL_KEY}={}",
+                plan.labels
+                    .iter()
+                    .find(|(key, _)| key == EGRESS_LABEL_KEY)
+                    .map_or_else(|| self.egress_label(), |(_, value)| value.clone())
+            ),
         ];
         if let Some(fingerprint) = plan
             .labels
@@ -1960,6 +2025,7 @@ fn is_idle_workspace_container(docker: &Path, cid: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::fs;
 
     #[derive(Clone)]
@@ -2373,6 +2439,110 @@ esac
         let source = root_spec.rsplit_once(":/root").unwrap().0;
         assert!(!source.contains(':'), "{root_spec}");
         assert!(Path::new(source).starts_with(sandbox.path().join("docker")));
+    }
+
+    fn egress_posture(
+        ca: &Path,
+        enforce: bool,
+    ) -> hermes_config::egress_docker::DockerEgressPosture {
+        use hermes_config::egress_docker::{
+            CONTAINER_CA_PATH, NODE_OPTIONS_SENTINEL, PROXY_CONTROL_ENV,
+        };
+        let mut env_overrides = BTreeMap::new();
+        for name in PROXY_CONTROL_ENV {
+            env_overrides.insert(
+                (*name).to_owned(),
+                "http://host.docker.internal:9090".to_owned(),
+            );
+        }
+        env_overrides.insert("OPENAI_API_KEY".to_owned(), "proxy-token".to_owned());
+        env_overrides.insert(
+            NODE_OPTIONS_SENTINEL.to_owned(),
+            "--use-openssl-ca".to_owned(),
+        );
+        hermes_config::egress_docker::DockerEgressPosture {
+            volume_args: vec![
+                "-v".to_owned(),
+                format!("{}:{CONTAINER_CA_PATH}:ro", ca.display()),
+            ],
+            env_overrides,
+            host_args: vec![
+                "--add-host".to_owned(),
+                "host.docker.internal:host-gateway".to_owned(),
+            ],
+            enforce,
+            provider_keys: BTreeSet::from(["OPENAI_API_KEY".to_owned()]),
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_posture_injects_mounts_env_label_and_rejects_bypasses() {
+        let fake = fake_docker(FakeOptions::default());
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca = ca_dir.path().join("ca.crt");
+        fs::write(&ca, "cert").unwrap();
+        let posture = egress_posture(&ca, true);
+        let fingerprint = posture.fingerprint();
+        let mut config = temp_config(&fake);
+        config.env = BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]);
+        config.egress = Some(posture);
+        let backend = DockerBackend::new(config);
+        let resolved = backend.resolved_env(&[]);
+        assert_eq!(
+            resolved.get("OPENAI_API_KEY").map(String::as_str),
+            Some("proxy-token")
+        );
+        assert_eq!(
+            resolved.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://host.docker.internal:9090")
+        );
+        assert_eq!(
+            resolved.get("NODE_OPTIONS").map(String::as_str),
+            Some("--use-openssl-ca")
+        );
+        backend.ensure_container().unwrap();
+        let all = calls(&fake);
+        let run = run_call(&all);
+        let joined = run.join(" ");
+        assert!(
+            joined.contains(&format!(
+                "{}:/etc/ssl/certs/hermes-egress-ca.crt:ro",
+                ca.display()
+            )),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--add-host host.docker.internal:host-gateway"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(&format!("--label hermes-egress={fingerprint}")),
+            "{joined}"
+        );
+        assert!(run.iter().any(|arg| arg == "OPENAI_API_KEY"));
+        assert!(run.iter().any(|arg| arg == "HTTPS_PROXY"));
+
+        let fake = fake_docker(FakeOptions::default());
+        let mut config = temp_config(&fake);
+        config.extra_args = vec!["-eOPENAI_API_KEY=sk".into()];
+        config.egress = Some(egress_posture(&ca, true));
+        let backend = DockerBackend::new(config);
+        let error = match backend.build_start_plan(&fake.path) {
+            Err(error) => error,
+            Ok(_) => panic!("expected extra-arg collision"),
+        };
+        assert!(error.to_string().contains("docker_extra_args"), "{error}");
+
+        let fake = fake_docker(FakeOptions::default());
+        let mut config = temp_config(&fake);
+        config.env = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-real".to_owned())]);
+        config.egress = Some(egress_posture(&ca, true));
+        let backend = DockerBackend::new(config);
+        let error = match backend.build_start_plan(&fake.path) {
+            Err(error) => error,
+            Ok(_) => panic!("expected docker_env collision"),
+        };
+        assert!(error.to_string().contains("docker_env"), "{error}");
     }
 
     #[tokio::test]

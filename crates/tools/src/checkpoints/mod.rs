@@ -27,7 +27,7 @@ use hermes_runtime::clock::Clock;
 pub use maintenance::{
     AutoPruneOutcome, PruneReport, auto_prune_from_config, checkpoint_base,
     checkpoint_footprint_notice, checkpoint_footprint_notice_from_config, clear_all, clear_legacy,
-    maybe_auto_prune_checkpoints, prune_checkpoints,
+    maybe_auto_prune_checkpoints, prune_checkpoints, prune_checkpoints_with_clock,
 };
 pub use manager::{
     CheckpointEntry, CheckpointManager, DEFAULT_EXCLUDES, DiffResult, META_REFS_PREFIX,
@@ -100,6 +100,35 @@ impl CheckpointSettings {
             }
         }
     }
+}
+
+/// Backends whose file paths belong to a container, not this host (`_CONTAINER_BACKENDS`).
+const CONTAINER_BACKENDS: [&str; 4] = ["docker", "modal", "daytona", "vercel_sandbox"];
+
+/// `CheckpointManager.unsupported_backend_reason`: host checkpoints are off limits for a
+/// container-backed session whose file paths live in the sandbox.
+pub fn unsupported_backend_reason(terminal_backend: &str) -> Option<String> {
+    let backend = terminal_backend.trim().to_ascii_lowercase();
+    CONTAINER_BACKENDS.contains(&backend.as_str()).then(|| {
+        format!(
+            "Checkpoints are not taken for terminal.backend={backend}: file paths belong to the container, not this host."
+        )
+    })
+}
+
+/// Read `terminal.backend` from raw config source and return its container refusal, if any.
+pub fn unsupported_backend_reason_from_config(config_source: &str) -> Option<String> {
+    let backend = hermes_config::document::parse_document(config_source)
+        .ok()
+        .and_then(|document| {
+            document
+                .get("terminal")
+                .and_then(|terminal| terminal.get("backend"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "local".to_owned());
+    unsupported_backend_reason(&backend)
 }
 
 /// Upstream `_is_destructive_command`: heuristic for terminal commands that modify/delete files,

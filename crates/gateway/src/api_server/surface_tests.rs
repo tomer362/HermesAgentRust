@@ -53,6 +53,7 @@ fn test_state() -> (TempDir, GatewayState) {
         subagents: Arc::new(super::GatewaySubagents::new(&root)),
         reviews: Arc::default(),
         memory_sessions: Arc::default(),
+        prompt_cache_sessions: Arc::default(),
         dashboard: Arc::new(
             super::dashboard::DashboardState::from_environment(&root)
                 .expect("test dashboard state"),

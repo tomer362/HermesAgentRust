@@ -11,6 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_contracts::TokenUsage;
+use hermes_runtime::auxiliary_hooks::{
+    AuxCallBase, AuxCallOutcome, AuxCallRequest, AuxiliaryCallObserver, POST_AUXILIARY_CALL,
+    PRE_AUXILIARY_CALL, build_post_auxiliary_payload, build_pre_auxiliary_payload,
+    invoke_observer_fail_open,
+};
 use serde_json::{Value, json};
 
 use crate::model::{UsageMode, normalize_usage};
@@ -175,19 +180,146 @@ impl ReplayHttp for ReqwestReplayHttp {
 }
 
 /// [`WarmReplay`] implementation for a route: bounded payload preparation, HTTP POST,
-/// usage parsing.
+/// usage parsing, and fail-open `pre_auxiliary_call` / `post_auxiliary_call` hooks with
+/// `aux_task = "cache_warm"` bracketing each physical replay.
 pub struct HttpWarmReplay {
     target: ReplayTarget,
     http: Arc<dyn ReplayHttp>,
+    observer: Option<Arc<dyn AuxiliaryCallObserver>>,
+    clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
 }
 
 impl HttpWarmReplay {
     pub fn new(target: ReplayTarget, http: Arc<dyn ReplayHttp>) -> Self {
-        Self { target, http }
+        Self {
+            target,
+            http,
+            observer: None,
+            clock: None,
+        }
     }
 
     pub fn target(&self) -> &ReplayTarget {
         &self.target
+    }
+
+    /// Attach the plugin auxiliary-call observer; cache warm replays emit the same event pair as
+    /// other auxiliary LLM calls (`aux_task="cache_warm"`).
+    pub fn with_aux_hooks(mut self, observer: Arc<dyn AuxiliaryCallObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Deterministic clock injection for tests (seconds).
+    pub fn with_aux_clock(mut self, clock: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now(&self) -> f64 {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => super::host::now_seconds(),
+        }
+    }
+
+    fn hook_request(body: &Value) -> AuxCallRequest {
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let system_prompt = match body.get("system") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ),
+            _ => String::new(),
+        };
+        AuxCallRequest {
+            messages,
+            system_prompt,
+            tool_count: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            max_tokens: body.get("max_tokens").and_then(Value::as_u64),
+            body: Some(body.clone()),
+        }
+    }
+
+    fn hook_outcome(&self, parsed: &Value, usage: &TokenUsage) -> AuxCallOutcome {
+        let choice = parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first());
+        let finish_reason = choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .or_else(|| parsed.get("stop_reason").and_then(Value::as_str))
+            .map(str::to_owned);
+        let message = choice
+            .and_then(|choice| choice.get("message"))
+            .cloned()
+            .or_else(|| {
+                parsed.get("content").map(|content| {
+                    json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": parsed.get("tool_calls").cloned().unwrap_or_else(|| json!([])),
+                    })
+                })
+            })
+            .unwrap_or_else(|| json!({"role": "assistant", "content": Value::Null, "tool_calls": []}));
+        let content = message.get("content");
+        let assistant_content_chars = match content {
+            Some(Value::String(text)) => text.chars().count(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("text").and_then(Value::as_str))
+                })
+                .map(|text| text.chars().count())
+                .sum(),
+            _ => 0,
+        };
+        let assistant_tool_call_count = message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        AuxCallOutcome {
+            finish_reason,
+            response_model: parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            usage: Some(*usage),
+            response: Some(message),
+            assistant_content_chars,
+            assistant_tool_call_count,
+            ..AuxCallOutcome::default()
+        }
+    }
+
+    fn emit_pre(&self, base: &AuxCallBase, body: &Value) {
+        if let Some(observer) = &self.observer {
+            let request = Self::hook_request(body);
+            let payload = build_pre_auxiliary_payload(base, &request);
+            invoke_observer_fail_open(observer, PRE_AUXILIARY_CALL, payload);
+        }
+    }
+
+    fn emit_post(&self, base: &AuxCallBase, ended_at: f64, outcome: &AuxCallOutcome) {
+        if let Some(observer) = &self.observer {
+            let payload = build_post_auxiliary_payload(base, ended_at, outcome);
+            invoke_observer_fail_open(observer, POST_AUXILIARY_CALL, payload);
+        }
     }
 
     /// Prepare the wire body: flatten `extra_body` into the top-level body and drop
@@ -225,22 +357,73 @@ impl HttpWarmReplay {
 
 impl super::host::WarmReplay for HttpWarmReplay {
     fn send(&self, payload: &Value) -> Result<WarmResponse, String> {
+        let started_at = self.now();
         let url = self.target.endpoint()?;
         let body = self.wire_body(payload);
         let headers = self.target.request_headers(payload);
-        let response = self.http.post(&url, &headers, &body, self.target.timeout)?;
+        let base = AuxCallBase::new(
+            "cache_warm",
+            &self.target.model,
+            &self.target.provider,
+            &self.target.api_mode,
+        )
+        .with_request_id(format!("cache-warm-{}", uuid::Uuid::new_v4().simple()))
+        .with_base_url(&self.target.base_url)
+        .with_started_at(started_at)
+        .with_message_count(
+            body.get("messages")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+        );
+        self.emit_pre(&base, &body);
+        let response = match self.http.post(&url, &headers, &body, self.target.timeout) {
+            Ok(response) => response,
+            Err(error) => {
+                self.emit_post(
+                    &base,
+                    self.now(),
+                    &AuxCallOutcome::error("ReplayError", &error),
+                );
+                return Err(error);
+            }
+        };
         if !(200..300).contains(&response.status) {
-            return Err(format!("replay failed (HTTP {})", response.status));
+            let error = format!("replay failed (HTTP {})", response.status);
+            self.emit_post(
+                &base,
+                self.now(),
+                &AuxCallOutcome::error("ReplayError", &error),
+            );
+            return Err(error);
         }
-        let parsed: Value = serde_json::from_str(&response.body)
-            .map_err(|error| format!("replay response was not JSON: {error}"))?;
+        let parsed: Value = match serde_json::from_str(&response.body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let message = format!("replay response was not JSON: {error}");
+                self.emit_post(
+                    &base,
+                    self.now(),
+                    &AuxCallOutcome::error("ReplayError", &message),
+                );
+                return Err(message);
+            }
+        };
         let mode = match self.target.api_mode.as_str() {
             "anthropic_messages" => UsageMode::Anthropic,
             _ => UsageMode::Chat,
         };
-        let usage = normalize_usage(parsed.get("usage"), mode)
-            .ok_or_else(|| "replay response carried no usage".to_owned())?;
+        let Some(usage) = normalize_usage(parsed.get("usage"), mode) else {
+            let message = "replay response carried no usage".to_owned();
+            self.emit_post(
+                &base,
+                self.now(),
+                &AuxCallOutcome::error("ReplayError", &message),
+            );
+            return Err(message);
+        };
         let upstream = super::clock::response_upstream(&parsed);
+        let outcome = self.hook_outcome(&parsed, &usage);
+        self.emit_post(&base, self.now(), &outcome);
         Ok(WarmResponse {
             usage: Some(usage),
             upstream,
@@ -430,5 +613,111 @@ mod tests {
         assert_eq!(error, "replay failed (HTTP 500)");
         assert!(!error.contains("sk-never-print"));
         assert!(parse_replay_usage("chat_completions", "{}").is_err());
+    }
+
+    #[test]
+    fn cache_warm_replay_fires_matching_pre_and_post_auxiliary_hook_events() {
+        let http = FakeHttp::ok(json!({
+            "id": "gen-1",
+            "model": "openai/gpt-5.4",
+            "provider": "openrouter",
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "ok", "tool_calls": []}
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 1,
+                "prompt_tokens_details": {"cached_tokens": 60}
+            }
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let observer: Arc<dyn AuxiliaryCallObserver> =
+            Arc::new(move |event: &str, payload: Value| {
+                captured.lock().unwrap().push((event.to_owned(), payload));
+            });
+        let clock = Arc::new(|| 100.0_f64);
+        let target = ReplayTarget::new(
+            "chat_completions",
+            "https://openrouter.ai/api/v1",
+            "openrouter",
+            "openai/gpt-5.4",
+        );
+        let replay = HttpWarmReplay::new(target, http)
+            .with_aux_hooks(observer)
+            .with_aux_clock(clock);
+        let payload = json!({
+            "model": "openai/gpt-5.4",
+            "max_tokens": 4096,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "t"}}]
+        });
+        let response = super::super::host::WarmReplay::send(&replay, &payload).unwrap();
+        assert_eq!(response.usage.unwrap().cache_read_tokens, 60);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, PRE_AUXILIARY_CALL);
+        assert_eq!(events[1].0, POST_AUXILIARY_CALL);
+        let pre = &events[0].1;
+        let post = &events[1].1;
+        assert_eq!(pre["aux_task"], "cache_warm");
+        assert_eq!(post["aux_task"], "cache_warm");
+        assert_eq!(pre["api_request_id"], post["api_request_id"]);
+        assert!(
+            pre["api_request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("cache-warm-")
+        );
+        assert_eq!(pre["request"]["body"]["max_tokens"], 16);
+        assert_eq!(pre["max_tokens"], 16);
+        assert_eq!(pre["message_count"], 2);
+        assert_eq!(pre["tool_count"], 1);
+        assert!(post["error"].is_null());
+        assert_eq!(post["finish_reason"], "length");
+        assert_eq!(post["response_model"], "openai/gpt-5.4");
+        assert_eq!(post["usage"]["cache_read_tokens"], 60);
+        assert_eq!(post["assistant_content_chars"], 2);
+        assert_eq!(post["api_duration"], 0.0);
+    }
+
+    #[test]
+    fn failed_cache_warm_replay_still_brackets_with_error_post_and_isolates_panics() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let observer: Arc<dyn AuxiliaryCallObserver> =
+            Arc::new(move |event: &str, payload: Value| {
+                captured.lock().unwrap().push((event.to_owned(), payload));
+            });
+        let replay = HttpWarmReplay::new(
+            ReplayTarget::new("chat_completions", "https://api.example/v1", "p", "m"),
+            FakeHttp::status(500),
+        )
+        .with_aux_hooks(observer);
+        let error =
+            super::super::host::WarmReplay::send(&replay, &json!({"messages": []})).unwrap_err();
+        assert_eq!(error, "replay failed (HTTP 500)");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let post = &events[1].1;
+        assert!(post["error"].as_str().unwrap().contains("HTTP 500"));
+        assert!(post["usage"].is_null());
+
+        let panicking: Arc<dyn AuxiliaryCallObserver> =
+            Arc::new(|_: &str, _: Value| panic!("observer boom"));
+        let ok = FakeHttp::ok(json!({
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        }));
+        let replay = HttpWarmReplay::new(
+            ReplayTarget::new("chat_completions", "https://api.example/v1", "p", "m"),
+            ok,
+        )
+        .with_aux_hooks(panicking);
+        super::super::host::WarmReplay::send(&replay, &json!({"messages": []})).unwrap();
     }
 }

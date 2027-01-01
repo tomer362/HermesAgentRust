@@ -667,6 +667,18 @@ pub fn cache_window_payload(
     Some(value)
 }
 
+/// Optional agentless display context for [`stored_cache_window_payload_with`].
+#[derive(Clone, Debug, Default)]
+pub struct StoredWindowOptions<'a> {
+    pub learned: Option<&'a str>,
+    /// `cache_ttl: auto` on a human-paced source (adaptive tier state).
+    pub adaptive_auto: bool,
+    /// Keep-alive warming is disabled for this session's route (`warming_off` suffix).
+    pub warming_off: bool,
+    pub now: Option<f64>,
+    pub route_store: Option<&'a Path>,
+}
+
 /// `stored_cache_window` / `cache_window_payload` for a session with no live agent, from its
 /// saved column, checked against the session's persisted `(provider, base_url, model)` route.
 pub fn stored_cache_window_payload(
@@ -677,24 +689,58 @@ pub fn stored_cache_window_payload(
     learned: Option<&str>,
     now: Option<f64>,
 ) -> Option<Value> {
+    stored_cache_window_payload_with(
+        raw_clock,
+        session_id,
+        generation,
+        saved_route,
+        StoredWindowOptions {
+            learned,
+            now,
+            ..StoredWindowOptions::default()
+        },
+    )
+}
+
+/// Agentless projection with `learned`/`tier_pending`/`warming_off` flags reconstructed from the
+/// session route store, profile cache tier policy and current warming state.
+pub fn stored_cache_window_payload_with(
+    raw_clock: Option<&str>,
+    session_id: &str,
+    generation: Option<u64>,
+    saved_route: Option<&Route>,
+    options: StoredWindowOptions<'_>,
+) -> Option<Value> {
     let raw_clock = raw_clock?;
     let event = event_from_json(raw_clock)?;
     let window = cache_window(Some(&event), saved_route, session_id, generation)?;
     let tier_s = window.tier.as_deref().and_then(ttl_seconds);
-    let learned = learned.map(str::to_owned).or_else(|| {
+    let learned = options.learned.map(str::to_owned).or_else(|| {
         let route = &event.route;
+        let store = options
+            .route_store
+            .map(Path::to_path_buf)
+            .or_else(routes::default_path)?;
         let rule = routes::rule_for_at(
-            &routes::default_path()?,
+            &store,
             &route.0,
             &route.1,
             &route.2,
             event.route_class == "anthropic_spec",
             tier_s,
-            now.unwrap_or_else(routes::now_seconds),
+            options.now.unwrap_or_else(routes::now_seconds),
         );
         routes::display_rule(rule.as_deref())
     });
-    cache_window_payload(Some(&window), learned.as_deref(), false, false)
+    let tier_pending = options.adaptive_auto
+        && event.requested_ttl.as_deref() == Some("5m")
+        && !super::tier::session_upgraded(Some(session_id), Some(&event));
+    cache_window_payload(
+        Some(&window),
+        learned.as_deref(),
+        tier_pending,
+        options.warming_off,
+    )
 }
 
 fn poetry_duration(seconds: f64) -> String {
