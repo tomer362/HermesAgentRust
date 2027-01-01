@@ -1,4 +1,4 @@
-# Release tooling, docs, evals and batch/trajectory compression parity (depth 2)
+# Release tooling, docs, evals and batch/trajectory compression parity (depth 3)
 
 Upstream baseline: `NousResearch/Hermes Agent` at
 `403e21026342e4fb5856fee10926213e10b9e678` (read-only checkout at
@@ -215,36 +215,104 @@ compares 35 task-oracle gradings, exact session-search report text, compaction s
 table/markdown and gateway receipt verification. `compare_release_docs_installer.py` compares
 `install.sh --manifest` output, exact llms index/full files and doc link check/fix behavior.
 
+## Depth 3 additions
+
+This slice closes additional bounded seams on the same surfaces; all remain offline and injectable:
+
+- **Batch runner** (`crates/runtime/src/batch_runner.rs`, `crates/cli/src/eval_cmd.rs`):
+  - `ContainerImageProbe` seam (`NoContainerImageProbe`, `DockerCliImageProbe`, test scripted probe)
+    and `prepare_container_image`/`task_env_overrides` port `_prepare_container_image`: Docker
+    cache inspect, pull on miss, failure result text (500-char stderr slice), and per-task
+    `{docker,modal,daytona,<env>}_image` + optional `cwd` overrides forwarded on `PromptRequest`
+    (`env_overrides`).
+  - `BatchScheduler` seam with `SequentialBatchScheduler`, bounded `ThreadBatchScheduler` (scoped
+    native worker threads, first-error cancellation, deterministic input-order results, joined
+    worker teardown) and `BatchRunner::with_scheduler`; scheduled results are sorted by batch_num
+    before incremental checkpointing/merging regardless of simulated completion order.
+  - `BatchApiKey` (`None`/`Static`/`Deferred`) and `BatchWorkerConfig`/`worker_config` mirror
+    `_worker_config` deferred-provider credential dropping plus `platform` attribution
+    (`"batch"` default, overridable); `platform`, `api_key` and task overrides are on
+    `PromptRequest`.
+  - `hermes eval batch-run --seed <u64>` routes toolset distribution sampling through
+    `SystemRng::from_seed` (injectable deterministic RNG; unseeded keeps process RNG).
+- **Trajectory compressor** (`crates/runtime/src/trajectory_compressor.rs`):
+  - `TokenizerLoader`/`ApproxTokenizerLoader` (`from_loader`) and `EncodingTokenizer`
+    (`with_encoder`, `encode_text`/`decode_tokens`; encoder token counts when configured).
+  - Provider routing seams: `openai_compatible_base_url` host rewrites, `resolve_summary_route`
+    (CallLlm vs OpenAiCompatible), `summary_http_request` (CallLlm omits `temperature` from create
+    kwargs; custom endpoints include it and Bearer auth), `ProviderCredentials`,
+    `SummaryProviderTransport` and `ProviderRoutedSummarizer` (configured-provider vs
+    `api_key_env` fail-closed policy).
+  - `TrajectoryScheduler` seam (`SequentialTrajectoryScheduler`, `ThreadTrajectoryScheduler`,
+    test scripted scheduler) with concurrent directory processing, deterministic task/outcome
+    ordering, per-trajectory timeout outcomes (dropped + failed + `AggregateMetrics.timeouts`),
+    error preservation, and `python_json_dumps` spacing/escaping used by directory and JSONL output.
+- **Evals**:
+  - New `crates/runtime/src/eval_readtool.rs`: full-size deterministic hostile workspace builder
+    (`build_hostile_workspace`/`build_hostile_workspace_with`, fixed-seed xorshift; injectable
+    `FifoCreator` with `CommandFifoCreator`/`SkipFifoCreator`) and `render_readtool_label_report`
+    (per-model headings, task tables, `t=`, `tk=`, MEAN rows, first-label deltas, `—` cells,
+    error rows score 0 excluded from efficiency metrics, model filter, missing-label error).
+  - New `crates/runtime/src/eval_ab.rs`: `AB_TASKS`, `build_ab_sandbox` (lightweight venv layout),
+    `score_atof`, `score_ab_success`, `AbRunner` with injectable `ArmClient`/`AbSandbox` seams,
+    resume-safe `meta.jsonl`, infra-crash skip, `render_ab_report` table/TOTAL, and
+    `FixtureArmClient` (`files` materialization hook) for offline CLI runs.
+  - New `hermes eval` actions: `readtool-report`, `readtool-workspace [--skip-fifo]`, `ab-run
+    --fixture`, `ab-report`.
+- **Release verification and docs**:
+  - New `crates/cli/src/release_r2.rs`: pure SigV4 (`rfc3986_encode`, `canonical_query`,
+    `canonical_request`, `string_to_sign`, HMAC-SHA256 `signature`, `auth_header`), content-type
+    table, `r2_headers`, injectable `HttpTransport`/`R2Sleeper` `signed_request` retry
+    policy and `R2Client` object URL/request helpers; vectors pinned to upstream `r2.py`.
+  - New `crates/cli/src/release_channel.rs`: channel canonical JSON/duplicate-key decoder,
+    identity/request/record/head/manifest validators, ETag `ChannelStore` trait +
+    `MemoryChannelStore`, and preview `ChannelPublisher` create/allocate/promote state machine with
+    authorization/qualification seams (`ChannelAuthorize`, `verify_build`).
+  - New `crates/cli/src/release_waiver.rs`: waiver refs, record/validation, `caller_of`/`leg_of`,
+    `excuse` (aggregator/coverage rules), `plan`, `apply`, `waived_green`, `release_note` and
+    GitHub tag reads via injectable `GhRunner`/`WorkflowGraph` seams.
+  - Bundled reviewed `windows_vm_proofs.json` (copied to `crates/cli/tests/fixtures/`) parsed by
+    `bundled_windows_vm_proofs` and used as the `downloads-page` default when `--proofs` is absent.
+  - Doc link checker auto-detects the sibling `i18n/zh-Hans/docusaurus-plugin-content-docs/current`
+    mirror (`check_doc_links_with_mirror`, `default_zh_mirror`), falls back to EN routes with
+    virtual relative-link rewriting, reports mirror-relative paths, and `release docs-links` adds
+    `--mirror <DIR>` and `--en-only`.
+
 ## Remaining gaps / not ported
 
-- **Batch runner**: live agent/model turn execution, multiprocessing pool parallelism/worker
-  process teardown, container image probing/pull, callable API-key worker handling and platform
-  attribution are not wired. `num_workers` is accepted for config parity but execution is
-  sequential. `hermes eval batch-run` requires `--results-fixture` and fails prompt results absent
-  from the fixture. Toolset sampling in that CLI uses the process RNG (deterministic unit/harness
-  seams are available as `DistributionRng`). Tool extraction uses JSON values rather than Python
-  dicts.
-- **Trajectory compressor**: HuggingFace tokenizer loading/encoding, live provider client
-  routing (including Entra/Azure async-client behavior), asynchronous concurrent directory
-  processing, per-trajectory timeout/error cancellation, Python-random seeded sampling sequence
-  and exact Python `json.dumps` whitespace formatting are not replicated. Sampling output order
-  differs for the same seed (count semantics retained). `effective_temperature_for_model` covers
-  the bounded family rules (Kimi, OpenAI reasoning families, Gemini 3.6+ heuristic, Arcee) but not
-  provider-specific runtime-rejection caches.
-- **Evals**: live A/B runners, real workspace/DB fixture generators and hosted sandbox isolation
-  are not executed; only deterministic fixture/scoring/report/receipt edges are ported. Readtool
-  report's per-model label printing and upstream `readtool/fixtures.py` hostile workspace builder
-  are not ported; synthetic transcript content matches the fact-planting shape but not Python's
-  exact Mersenne Twister codes/bytes.
+- **Batch runner**: live agent/model turn execution is still host-owned. The `num_workers` pool is
+  an injectable native-thread `BatchScheduler` seam (not Python multiprocessing processes) and
+  worker teardown is scoped-thread join/stop-on-first-error; `docker pull`/image inspection is
+  exposed through `ContainerImageProbe` (`DockerCliImageProbe` exists but the CLI wires only the
+  no-op probe). `hermes eval batch-run` still requires `--results-fixture` and fails prompt results
+  absent from the fixture; `--seed` makes toolset sampling deterministic. Tool extraction uses JSON
+  values rather than Python dicts.
+- **Trajectory compressor**: the HuggingFace `AutoTokenizer` itself, live provider HTTP/async
+  clients and Entra/Azure client behavior are not executed; only injectable
+  `TokenizerLoader`/`EncodingTokenizer`, `ProviderCredentials`, `SummaryProviderTransport` and
+  `ProviderRoutedSummarizer` request-shaping seams are ported. Directory concurrency uses bounded
+  native threads with deterministic output ordering and cooperative per-trajectory timeout
+  (a stuck sync summarizer worker is detached, not force-killed); Python's `random.sample` MT
+  sequence is still not replicated (count semantics retained), and `effective_temperature_for_model`
+  does not model provider-specific runtime-rejection caches.
+- **Evals**: live A/B `hermes chat` execution, real workspace/DB fixture generators and hosted
+  sandbox isolation are not executed; only injectable `ArmClient`/`AbSandbox` scaffolds, offline
+  fixture CLI, deterministic hostile-workspace builder (fixed-seed xorshift, not Python's exact
+  Mersenne Twister bytes; lightweight venv layout instead of a full interpreter copy), readtool
+  per-model label report and scoring/report/receipt edges are ported. Synthetic transcript content
+  matches the fact-planting shape but not Python's exact Mersenne Twister codes/bytes.
 - **Release verification**: candidate assembly is local-handoff/metadata based and does not upload
-  to R2 or build/publish feeds; Windows App Installer/Appx manifest parsing is bounded attribute
-  parsing (no full XML namespace/DTD/OPC edge handling), no MSIX hashing/signing verification, no
-  Termux deb extraction, no R2 SigV4 transport, channel record/channel publish state or
-  `stable.py` claim/waiver/controller orchestration. `downloads_page` VM proof verification takes
-  an explicit proofs path (no bundled `windows_vm_proofs.json` copied into this port).
-- **Docs generation**: doc link checker supports a single docs root (no `i18n/zh-Hans` mirror
-  scan); llms generation does not execute the website prebuild Node orchestration, skill/plugin
-  extraction or catalog generators.
+  to R2 or build/publish feeds; bounded R2 SigV4 signing/transport and preview channel
+  create/allocate/promote state machine are ported but not wired into an upload CLI. Protected
+  stable/canary release lanes, channel retire/bootstrap, `stable.py` claim/final/controller
+  orchestration and MSIX hashing/signing verification, Termux deb extraction remain unported. The
+  waiver state machine is ported over injectable workflow-graph/`gh` seams, not a YAML workflow
+  parser. Windows App Installer/Appx manifest parsing remains bounded attribute parsing (no full
+  XML namespace/DTD/OPC edge handling). `downloads-page` now defaults to the bundled reviewed
+  `windows_vm_proofs.json` registry.
+- **Docs generation**: doc link checker now scans the sibling `i18n/zh-Hans` mirror (and accepts
+  `--mirror`/`--en-only`); llms generation still does not execute the website prebuild Node
+  orchestration, skill/plugin extraction or catalog generators.
 - **Installer/launchers**: `install.sh`/`install.ps1`/`setup-hermes.sh` shell/PowerShell stages
   themselves are not executed; only manifest/argument/activation/launcher contract helpers are
   ported. Python distlib/Windows launcher minting, PATH/user-environment UAC and local launcher

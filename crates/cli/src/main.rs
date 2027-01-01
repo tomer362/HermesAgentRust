@@ -94,11 +94,14 @@ mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
 mod release_candidate;
+mod release_channel;
 mod release_cli;
 mod release_cmd;
 mod release_docs;
 mod release_metadata;
+mod release_r2;
 mod release_verify;
+mod release_waiver;
 mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
@@ -1441,6 +1444,12 @@ enum ReleaseAction {
         fix: bool,
         #[arg(long)]
         include_generated: bool,
+        /// Explicit translated docs mirror root (default: sibling i18n/zh-Hans/... tree).
+        #[arg(long)]
+        mirror: Option<PathBuf>,
+        /// Skip the zh-Hans mirror scan.
+        #[arg(long)]
+        en_only: bool,
         #[arg(long)]
         json: bool,
     },
@@ -6020,8 +6029,17 @@ async fn run() -> Result<()> {
                     docs_dir,
                     fix,
                     include_generated,
+                    mirror,
+                    en_only,
                     json,
-                } => release_cli::docs_links(&docs_dir, fix, include_generated, json)?,
+                } => release_cli::docs_links_with_options(
+                    &docs_dir,
+                    mirror.as_deref(),
+                    en_only,
+                    fix,
+                    include_generated,
+                    json,
+                )?,
                 ReleaseAction::DownloadsPage {
                     manifest,
                     base_url,
@@ -6082,6 +6100,7 @@ async fn run() -> Result<()> {
                     max_samples,
                     output_dir,
                     results_fixture,
+                    seed,
                 } => eval_cmd::batch_run(
                     dataset_file,
                     batch_size,
@@ -6095,6 +6114,7 @@ async fn run() -> Result<()> {
                     max_samples,
                     output_dir,
                     results_fixture,
+                    seed,
                 )?,
                 eval_cmd::EvalAction::SessionSearchReport { files } => {
                     eval_cmd::session_search_report(&files)?
@@ -6120,6 +6140,25 @@ async fn run() -> Result<()> {
                     &expected_sha,
                     &expected_os,
                 )?,
+                eval_cmd::EvalAction::ReadtoolReport {
+                    results_dir,
+                    labels,
+                    model,
+                } => eval_cmd::readtool_report(&results_dir, &labels, model.as_deref())?,
+                eval_cmd::EvalAction::ReadtoolWorkspace { dest, skip_fifo } => {
+                    eval_cmd::readtool_workspace(&dest, skip_fifo)?
+                }
+                eval_cmd::EvalAction::AbRun {
+                    root,
+                    arm,
+                    model,
+                    reps,
+                    only,
+                    fixture,
+                } => eval_cmd::ab_run(&root, &arm, &model, reps, only.as_deref(), &fixture)?,
+                eval_cmd::EvalAction::AbReport { root, models } => {
+                    eval_cmd::ab_report(&root, &models)?
+                }
             };
             if code != 0 {
                 std::process::exit(code);

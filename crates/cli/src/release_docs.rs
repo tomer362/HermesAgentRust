@@ -694,29 +694,43 @@ fn relative_path(from: &Path, to: &Path) -> String {
     parts.join("/")
 }
 
-/// Check (and optionally fix) site-route-style links under `docs_root`.
-pub fn check_doc_links(
+fn process_doc_tree(
+    tree: &Path,
     docs_root: &Path,
+    website_root: Option<&Path>,
+    en_routes: &BTreeMap<String, PathBuf>,
     fix: bool,
     include_generated: bool,
-) -> Result<LinkCheckReport> {
-    let routes = route_map(docs_root)?;
+    report: &mut LinkCheckReport,
+) -> Result<()> {
+    let local_routes = if tree == docs_root {
+        en_routes.clone()
+    } else {
+        route_map(tree)?
+    };
     let link_re = regex(r"\]\((/[^)\s]*)\)");
     let fence_re = regex(r"^\s*(```|~~~)");
-    let mut report = LinkCheckReport::default();
-    for path in collect_doc_paths(docs_root)? {
+    let mut tree_unresolved: Vec<String> = Vec::new();
+    for path in collect_doc_paths(tree)? {
         let relative = path
-            .strip_prefix(docs_root)
+            .strip_prefix(tree)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
         if is_generated(&relative) && !include_generated {
             continue;
         }
+        let shown_path = if tree == docs_root {
+            relative.clone()
+        } else {
+            path.strip_prefix(website_root.unwrap_or(tree))
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
         let text = fs::read_to_string(&path)?;
         let mut in_fence = false;
         let mut replacements: BTreeMap<String, String> = BTreeMap::new();
-        let mut unresolved_here = Vec::new();
         for (line_index, line) in text.lines().enumerate() {
             if fence_re.is_match(line) {
                 in_fence = !in_fence;
@@ -739,15 +753,20 @@ pub fn check_doc_links(
                 {
                     continue;
                 }
-                let where_text = format!("{relative}:{}: {target}", line_index + 1);
-                let Some(hit) = routes.get(&route) else {
+                let where_text = format!("{shown_path}:{}: {target}", line_index + 1);
+                let Some(hit) = local_routes.get(&route).or_else(|| en_routes.get(&route)) else {
                     report.unresolved.push(where_text.clone());
-                    unresolved_here.push(where_text);
+                    tree_unresolved.push(where_text);
                     continue;
                 };
                 report.route_style.push(where_text);
                 if fix {
-                    let relative_target = relative_link(&path, docs_root, hit, docs_root);
+                    let target_root = if hit.starts_with(tree) {
+                        tree
+                    } else {
+                        docs_root
+                    };
+                    let relative_target = relative_link(&path, tree, hit, target_root);
                     replacements.insert(
                         whole.as_str().to_owned(),
                         format!("]({relative_target}{suffix})"),
@@ -755,7 +774,7 @@ pub fn check_doc_links(
                 }
             }
         }
-        if fix && !replacements.is_empty() && report.unresolved.is_empty() {
+        if fix && !replacements.is_empty() && tree_unresolved.is_empty() {
             let mut new_text = text;
             for (old, new) in replacements {
                 new_text = new_text.replace(&old, &new);
@@ -763,6 +782,60 @@ pub fn check_doc_links(
             fs::write(&path, new_text)?;
             report.rewritten_files += 1;
         }
+    }
+    Ok(())
+}
+
+/// Default zh-Hans mirror tree beside a website `docs` root (only when present).
+pub fn default_zh_mirror(docs_root: &Path) -> Option<PathBuf> {
+    let mirror = docs_root
+        .parent()?
+        .join("i18n")
+        .join("zh-Hans")
+        .join("docusaurus-plugin-content-docs/current");
+    mirror.is_dir().then_some(mirror)
+}
+
+/// Check (and optionally fix) site-route-style links under `docs_root`, automatically including
+/// the sibling `i18n/zh-Hans/.../current` mirror when present (upstream `check_doc_links.py`).
+pub fn check_doc_links(
+    docs_root: &Path,
+    fix: bool,
+    include_generated: bool,
+) -> Result<LinkCheckReport> {
+    let mirror = default_zh_mirror(docs_root);
+    check_doc_links_with_mirror(docs_root, mirror.as_deref(), fix, include_generated)
+}
+
+/// Check/fix route-style links across the EN docs tree and an optional translated mirror tree.
+pub fn check_doc_links_with_mirror(
+    docs_root: &Path,
+    mirror_root: Option<&Path>,
+    fix: bool,
+    include_generated: bool,
+) -> Result<LinkCheckReport> {
+    let en_routes = route_map(docs_root)?;
+    let website_root = docs_root.parent();
+    let mut report = LinkCheckReport::default();
+    process_doc_tree(
+        docs_root,
+        docs_root,
+        website_root,
+        &en_routes,
+        fix,
+        include_generated,
+        &mut report,
+    )?;
+    if let Some(mirror) = mirror_root.filter(|mirror| mirror.is_dir()) {
+        process_doc_tree(
+            mirror,
+            docs_root,
+            website_root,
+            &en_routes,
+            fix,
+            include_generated,
+            &mut report,
+        )?;
     }
     Ok(report)
 }
@@ -1245,6 +1318,18 @@ pub fn render_page(
     Ok(render_page_shell(&title, tag, &body))
 }
 
+/// Reviewed Windows VM proof registry bundled with the port (upstream
+/// `scripts/bundles/windows_vm_proofs.json`).
+pub const BUNDLED_WINDOWS_VM_PROOFS: &str =
+    include_str!("../tests/fixtures/windows_vm_proofs.json");
+
+/// Parse the bundled Windows VM proof registry; invalid JSON fails closed as `None`.
+pub fn bundled_windows_vm_proofs() -> Option<Value> {
+    serde_json::from_str::<Value>(BUNDLED_WINDOWS_VM_PROOFS.trim_start_matches('\u{feff}'))
+        .ok()
+        .filter(Value::is_object)
+}
+
 fn is_sha256(value: &str) -> bool {
     regex(r"^[a-f0-9]{64}$").is_match(value)
 }
@@ -1654,6 +1739,86 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn doc_link_checker_scans_zh_mirror_and_rewrites_virtual_relative_links() {
+        let temporary = tempdir().unwrap();
+        let website = temporary.path().join("website");
+        let docs = website.join("docs");
+        write_doc(&docs, "getting-started/install.md", "# Install\n");
+        let mirror = website
+            .join("i18n")
+            .join("zh-Hans")
+            .join("docusaurus-plugin-content-docs")
+            .join("current");
+        write_doc(
+            &mirror,
+            "guides/start.md",
+            "参见 [安装](/docs/getting-started/install#anchor)。\n",
+        );
+        assert_eq!(default_zh_mirror(&docs).unwrap(), mirror);
+        let report = check_doc_links(&docs, false, false).unwrap();
+        assert_eq!(report.route_style.len(), 1, "{report:?}");
+        assert!(report.unresolved.is_empty());
+        assert!(
+            report.route_style[0].starts_with("i18n/zh-Hans/"),
+            "{report:?}"
+        );
+        // EN-only scan ignores the mirror tree.
+        let en_only = check_doc_links_with_mirror(&docs, None, false, false).unwrap();
+        assert!(en_only.route_style.is_empty());
+        // Fix rewrites the mirror link as if the EN target sat in the mirror tree.
+        let fixed = check_doc_links(&docs, true, false).unwrap();
+        assert_eq!(fixed.rewritten_files, 1);
+        let text = fs::read_to_string(mirror.join("guides/start.md")).unwrap();
+        assert!(
+            text.contains("[安装](../getting-started/install.md#anchor)"),
+            "{text}"
+        );
+        assert!(
+            check_doc_links(&docs, false, false)
+                .unwrap()
+                .route_style
+                .is_empty()
+        );
+        // Explicit mirror path with unresolved target reports mirror-relative location.
+        write_doc(&mirror, "guides/bad.md", "see [gone](/no/such/page)\n");
+        let unresolved = check_doc_links(&docs, false, false).unwrap();
+        assert_eq!(unresolved.unresolved.len(), 1);
+        assert!(unresolved.unresolved[0].contains("i18n/zh-Hans/"));
+    }
+
+    #[test]
+    fn bundled_windows_vm_proofs_match_registry_shape_and_validation() {
+        let proofs = bundled_windows_vm_proofs().expect("bundled proofs parse");
+        assert_eq!(proofs["schema"], 1);
+        assert_eq!(proofs["proofs"].as_array().unwrap().len(), 2);
+        assert_eq!(proofs["proofs"][0]["version"], "26.1130.23.2922");
+        let manifest = json!({
+            "tag": "canary.20261201T000000Z-v1.0.0",
+            "files": [
+                {"path": "Hermes-26.1130.23.2922-win-x64.msixbundle", "sha256": "644d6ebe869413580b0a9647068a2b29f4d0691dd967431d36ed2ffc9b1cf374"},
+                {"path": "Hermes-26.1130.23.2922-win-arm64.msixbundle", "sha256": "6898d0cfe854ec5920d5b12473c619309e4a02a27492c3765e16217d304fa180"}
+            ],
+            "packages": [
+                {"platform": "windows", "arch": "x64", "version": "26.1130.23.2922"},
+                {"platform": "windows", "arch": "arm64", "version": "26.1130.23.2922"}
+            ],
+            "windowsAutoUpdate": {
+                "channel": "canary",
+                "version": "26.1130.23.2922",
+                "digests": {
+                    "x64": "644d6ebe869413580b0a9647068a2b29f4d0691dd967431d36ed2ffc9b1cf374",
+                    "arm64": "6898d0cfe854ec5920d5b12473c619309e4a02a27492c3765e16217d304fa180"
+                }
+            }
+        });
+        assert!(has_verified_windows_autoupdate(&manifest, Some(&proofs)));
+        let mut wrong = manifest.clone();
+        wrong["files"][0]["sha256"] = json!("c".repeat(64));
+        assert!(!has_verified_windows_autoupdate(&wrong, Some(&proofs)));
+        assert!(!has_verified_windows_autoupdate(&manifest, None));
     }
 
     #[test]

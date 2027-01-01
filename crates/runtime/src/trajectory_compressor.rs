@@ -11,7 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -425,6 +429,9 @@ pub struct AggregateMetrics {
     pub total_turns_removed: usize,
     pub total_summarization_calls: usize,
     pub total_summarization_errors: usize,
+    /// Number of entries dropped by the per-trajectory timeout seam (also counted in
+    /// `trajectories_failed`; not serialized to keep upstream metric shapes).
+    pub timeouts: usize,
     pub compression_ratios: Vec<f64>,
     pub tokens_saved_list: Vec<usize>,
     pub turns_removed_list: Vec<usize>,
@@ -574,6 +581,221 @@ impl Sleeper for ThreadSleeper {
         if seconds > 0.0 {
             std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
         }
+    }
+}
+
+/// Encoding/decoding tokenizer seam (HuggingFace `AutoTokenizer.encode/decode` stand-in).
+pub trait EncodingTokenizer: Tokenizer {
+    fn encode(&self, text: &str) -> Vec<u32>;
+    fn decode(&self, tokens: &[u32]) -> String;
+}
+
+/// Named-tokenizer loading seam (`AutoTokenizer.from_pretrained` stand-in).
+pub trait TokenizerLoader: Send + Sync {
+    fn load(&self, name: &str, trust_remote_code: bool) -> Result<Arc<dyn Tokenizer>>;
+}
+
+/// Loads the deterministic `len(text) // 4` fallback tokenizer for any non-empty name.
+#[derive(Clone, Debug, Default)]
+pub struct ApproxTokenizerLoader;
+
+impl TokenizerLoader for ApproxTokenizerLoader {
+    fn load(&self, name: &str, _trust_remote_code: bool) -> Result<Arc<dyn Tokenizer>> {
+        if name.trim().is_empty() {
+            return Err(err("tokenizer name must not be empty"));
+        }
+        Ok(Arc::new(ApproxTokenizer))
+    }
+}
+
+/// Summarization transport selected by provider routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryRouteKind {
+    /// Known provider routed through `call_llm` / provider client resolution.
+    CallLlm,
+    /// Custom OpenAI-compatible endpoint using `base_url` + `api_key_env`.
+    OpenAiCompatible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryProviderRoute {
+    pub provider: String,
+    pub kind: SummaryRouteKind,
+    pub use_call_llm: bool,
+    pub base_url: String,
+    pub chat_completions_url: String,
+    pub api_key_env: String,
+}
+
+/// Normalize dual-surface Anthropic base URLs to their OpenAI-compatible sibling
+/// (`agent/auxiliary_openai_url.py::_to_openai_base_url` bounded host set).
+pub fn openai_compatible_base_url(base_url: &str) -> String {
+    let url = base_url.trim().trim_end_matches('/').to_owned();
+    if let Some(stripped) = url.strip_suffix("/anthropic") {
+        if base_url_host_matches(&url, "open.bigmodel.cn")
+            || base_url_host_matches(&url, "api.z.ai")
+        {
+            return format!("{stripped}/coding/paas/v4");
+        }
+        if base_url_host_matches(&url, "minimaxi.com")
+            || base_url_host_matches(&url, "minimax.io")
+            || base_url_host_matches(&url, "minimax.chat")
+        {
+            return format!("{stripped}/v1");
+        }
+        return url;
+    }
+    if base_url_host_matches(&url, "api.kimi.com") && url.ends_with("/coding") {
+        return format!("{url}/v1");
+    }
+    url
+}
+
+/// Resolve the summarization route for a config (`_init_summarizer` / `_summary_request`).
+pub fn resolve_summary_route(config: &CompressionConfig) -> SummaryProviderRoute {
+    let provider = detect_provider(&config.base_url);
+    let use_call_llm = !provider.is_empty();
+    let (kind, base_url) = if use_call_llm {
+        (
+            SummaryRouteKind::CallLlm,
+            config.base_url.trim().trim_end_matches('/').to_owned(),
+        )
+    } else {
+        (
+            SummaryRouteKind::OpenAiCompatible,
+            openai_compatible_base_url(&config.base_url),
+        )
+    };
+    let chat_completions_url = if kind == SummaryRouteKind::OpenAiCompatible {
+        format!("{}/chat/completions", base_url.trim_end_matches('/'))
+    } else {
+        base_url.clone()
+    };
+    SummaryProviderRoute {
+        provider: provider.to_owned(),
+        kind,
+        use_call_llm,
+        base_url,
+        chat_completions_url,
+        api_key_env: config.api_key_env.clone(),
+    }
+}
+
+/// Request handed to an injectable provider transport (`chat.completions.create` or call_llm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummaryHttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+}
+
+/// Build the provider request body/headers. CallLlm routes omit `temperature` from the create
+/// kwargs like upstream (`_summary_request`); custom endpoints include the effective temperature.
+pub fn summary_http_request(
+    route: &SummaryProviderRoute,
+    request: &SummaryRequest,
+    api_key: Option<&str>,
+) -> Result<SummaryHttpRequest> {
+    let mut body = Map::new();
+    body.insert("model".into(), Value::String(request.model.clone()));
+    body.insert(
+        "messages".into(),
+        Value::Array(
+            request
+                .messages
+                .iter()
+                .map(|message| json!({"role": message.role, "content": message.content}))
+                .collect(),
+        ),
+    );
+    body.insert("max_tokens".into(), json!(request.max_tokens));
+    if route.kind == SummaryRouteKind::OpenAiCompatible
+        && let Some(temperature) = request.temperature
+    {
+        body.insert("temperature".into(), json!(temperature));
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        headers.insert("authorization".to_owned(), format!("Bearer {key}"));
+    }
+    Ok(SummaryHttpRequest {
+        method: "POST".to_owned(),
+        url: route.chat_completions_url.clone(),
+        headers,
+        body: Value::Object(body),
+    })
+}
+
+/// Injectable provider transport seam (no network in tests).
+pub trait SummaryProviderTransport: Send + Sync {
+    fn send(
+        &self,
+        route: &SummaryProviderRoute,
+        request: &SummaryHttpRequest,
+    ) -> Result<SummaryOutput>;
+}
+
+/// Credential/configuration lookup seam for provider routing.
+pub trait ProviderCredentials: Send + Sync {
+    fn is_configured(&self, provider: &str, model: &str) -> bool;
+    fn env(&self, name: &str) -> Option<String>;
+}
+
+/// Readiness policy mirrored from `_init_summarizer`: known providers require a configured
+/// client, custom endpoints require `api_key_env`.
+pub fn resolve_provider_api_key(
+    config: &CompressionConfig,
+    route: &SummaryProviderRoute,
+    credentials: &dyn ProviderCredentials,
+) -> Result<Option<String>> {
+    if route.use_call_llm {
+        if !credentials.is_configured(&route.provider, &config.summarization_model) {
+            return Err(err(format!(
+                "Provider '{}' is not configured. Check your API key or run: hermes setup",
+                route.provider
+            )));
+        }
+        return Ok(None);
+    }
+    let value = credentials.env(&config.api_key_env).unwrap_or_default();
+    if value.is_empty() {
+        return Err(err(format!(
+            "Missing API key. Set {} environment variable.",
+            config.api_key_env
+        )));
+    }
+    Ok(Some(value))
+}
+
+/// Summarizer backed by provider routing and an injectable transport.
+pub struct ProviderRoutedSummarizer {
+    pub route: SummaryProviderRoute,
+    pub transport: Arc<dyn SummaryProviderTransport>,
+    pub api_key: Option<String>,
+}
+
+impl ProviderRoutedSummarizer {
+    pub fn new(
+        config: &CompressionConfig,
+        credentials: &dyn ProviderCredentials,
+        transport: Arc<dyn SummaryProviderTransport>,
+    ) -> Result<Self> {
+        let route = resolve_summary_route(config);
+        let api_key = resolve_provider_api_key(config, &route, credentials)?;
+        Ok(Self {
+            route,
+            transport,
+            api_key,
+        })
+    }
+}
+
+impl Summarizer for ProviderRoutedSummarizer {
+    fn summarize(&self, request: &SummaryRequest) -> Result<SummaryOutput> {
+        let http = summary_http_request(&self.route, request, self.api_key.as_deref())?;
+        self.transport.send(&self.route, &http)
     }
 }
 
@@ -864,6 +1086,319 @@ pub fn snap_boundary(
     backward
 }
 
+/// Format a JSON value like Python `json.dumps(value, ensure_ascii=False)` (default separators
+/// `", "` / `": "`, raw non-ASCII text, Python control-character escapes). Object key order follows
+/// the `serde_json` map ordering in this build.
+pub fn python_json_dumps(value: &Value) -> String {
+    fn write_string(out: &mut String, text: &str) {
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{08}' => out.push_str("\\b"),
+                '\u{09}' => out.push_str("\\t"),
+                '\u{0a}' => out.push_str("\\n"),
+                '\u{0c}' => out.push_str("\\f"),
+                '\u{0d}' => out.push_str("\\r"),
+                ch if (ch as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", ch as u32));
+                }
+                ch => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+    fn write(out: &mut String, value: &Value) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(true) => out.push_str("true"),
+            Value::Bool(false) => out.push_str("false"),
+            Value::Number(number) => out.push_str(&number.to_string()),
+            Value::String(text) => write_string(out, text),
+            Value::Array(values) => {
+                out.push('[');
+                for (index, item) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write(out, item);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                for (index, (key, item)) in map.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write_string(out, key);
+                    out.push_str(": ");
+                    write(out, item);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write(&mut out, value);
+    out
+}
+
+/// One entry to compress in a directory run.
+#[derive(Clone, Debug)]
+pub struct TrajectoryTask {
+    pub file_path: PathBuf,
+    pub entry_index: usize,
+    pub entry: Value,
+}
+
+/// Deterministic per-trajectory result produced by a scheduler.
+#[derive(Clone, Debug)]
+pub enum TrajectoryOutcome {
+    Processed {
+        entry: Value,
+        metrics: TrajectoryMetrics,
+    },
+    /// Processing raised an error; the original entry is kept and counted as failed.
+    Failed { entry: Value, error: Option<String> },
+    /// Per-trajectory timeout; the entry is dropped and counted as failed + timed out.
+    TimedOut,
+}
+
+/// Injectable concurrent-directory processing seam.
+///
+/// Implementations may run tasks in parallel, but must return one outcome per input task in input
+/// order; callers aggregate metrics and write outputs deterministically in that order.
+pub trait TrajectoryScheduler: Send + Sync {
+    fn run_tasks(
+        &self,
+        tasks: &[TrajectoryTask],
+        timeout_seconds: u64,
+        worker: &TrajectoryWorker,
+    ) -> Vec<TrajectoryOutcome>;
+}
+
+pub type TrajectoryWorker =
+    Arc<dyn Fn(&TrajectoryTask) -> Result<(Value, TrajectoryMetrics)> + Send + Sync>;
+
+/// Sequential scheduler (no timeout enforcement; useful for deterministic hosts).
+#[derive(Clone, Debug, Default)]
+pub struct SequentialTrajectoryScheduler;
+
+impl TrajectoryScheduler for SequentialTrajectoryScheduler {
+    fn run_tasks(
+        &self,
+        tasks: &[TrajectoryTask],
+        _timeout_seconds: u64,
+        worker: &TrajectoryWorker,
+    ) -> Vec<TrajectoryOutcome> {
+        tasks
+            .iter()
+            .map(|task| match worker(task) {
+                Ok((entry, metrics)) => TrajectoryOutcome::Processed { entry, metrics },
+                Err(error) => TrajectoryOutcome::Failed {
+                    entry: task.entry.clone(),
+                    error: Some(error.to_string()),
+                },
+            })
+            .collect()
+    }
+}
+
+struct ConcurrencyGate {
+    max: usize,
+    active: Mutex<usize>,
+    wake: Condvar,
+}
+
+impl ConcurrencyGate {
+    fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            active: Mutex::new(0),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> ConcurrencyPermit {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= self.max {
+            active = self
+                .wake
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+        ConcurrencyPermit {
+            gate: self.clone(),
+            released: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct ConcurrencyPermit {
+    gate: Arc<ConcurrencyGate>,
+    released: Arc<AtomicBool>,
+}
+
+impl ConcurrencyPermit {
+    fn release(&self) {
+        if self
+            .released
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let mut active = self
+                .gate
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = active.saturating_sub(1);
+            self.gate.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+enum SchedulerEvent {
+    Started(usize),
+    Finished(usize, TrajectoryOutcome),
+}
+
+/// Bounded concurrent scheduler using native threads and a concurrency gate.
+///
+/// `timeout_seconds > 0` enforces `per_trajectory_timeout`: a started task that does not finish in
+/// time is marked [`TrajectoryOutcome::TimedOut`], its gate permit is released so queued tasks can
+/// start, and its worker result is ignored. Completed workers are joined; a timed-out worker is
+/// detached (cooperative timeout; the sync [`Summarizer`] seam cannot be forcibly killed).
+#[derive(Clone, Debug)]
+pub struct ThreadTrajectoryScheduler {
+    pub max_workers: usize,
+}
+
+impl ThreadTrajectoryScheduler {
+    pub fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+        }
+    }
+}
+
+impl TrajectoryScheduler for ThreadTrajectoryScheduler {
+    fn run_tasks(
+        &self,
+        tasks: &[TrajectoryTask],
+        timeout_seconds: u64,
+        worker: &TrajectoryWorker,
+    ) -> Vec<TrajectoryOutcome> {
+        if tasks.is_empty() {
+            return Vec::new();
+        }
+        let gate = Arc::new(ConcurrencyGate::new(self.max_workers.min(tasks.len())));
+        let (sender, receiver) = mpsc::channel::<SchedulerEvent>();
+        let mut handles = Vec::with_capacity(tasks.len());
+        for (index, task) in tasks.iter().cloned().enumerate() {
+            let gate = gate.clone();
+            let worker = worker.clone();
+            let sender = sender.clone();
+            handles.push(thread::spawn(move || {
+                let permit = gate.acquire();
+                if sender.send(SchedulerEvent::Started(index)).is_err() {
+                    permit.release();
+                    return;
+                }
+                let outcome = match worker(&task) {
+                    Ok((entry, metrics)) => TrajectoryOutcome::Processed { entry, metrics },
+                    Err(error) => TrajectoryOutcome::Failed {
+                        entry: task.entry.clone(),
+                        error: Some(error.to_string()),
+                    },
+                };
+                let _ = sender.send(SchedulerEvent::Finished(index, outcome));
+                permit.release();
+            }));
+        }
+        drop(sender);
+        let mut outcomes: Vec<Option<TrajectoryOutcome>> = (0..tasks.len()).map(|_| None).collect();
+        let mut started_at: Vec<Option<Instant>> = vec![None; tasks.len()];
+        let mut resolved = 0usize;
+        let timeout = (timeout_seconds > 0).then(|| Duration::from_secs(timeout_seconds));
+        while resolved < tasks.len() {
+            let now = Instant::now();
+            let next_deadline = timeout.and_then(|timeout| {
+                started_at
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| outcomes[*index].is_none())
+                    .filter_map(|(_, started)| started.map(|at| at + timeout))
+                    .min()
+            });
+            let wait = next_deadline.map(|deadline| deadline.saturating_duration_since(now));
+            let event = match wait {
+                Some(wait) => receiver.recv_timeout(wait),
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match event {
+                Ok(SchedulerEvent::Started(index)) => {
+                    started_at[index] = Some(Instant::now());
+                }
+                Ok(SchedulerEvent::Finished(index, outcome)) => {
+                    if outcomes[index].is_none() {
+                        outcomes[index] = Some(outcome);
+                        resolved += 1;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(timeout) = timeout {
+                        let now = Instant::now();
+                        for index in 0..tasks.len() {
+                            if outcomes[index].is_none()
+                                && let Some(started) = started_at[index]
+                                && now.duration_since(started) >= timeout
+                            {
+                                outcomes[index] = Some(TrajectoryOutcome::TimedOut);
+                                resolved += 1;
+                            }
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    for (index, slot) in outcomes.iter_mut().enumerate() {
+                        if slot.is_none() {
+                            *slot = Some(TrajectoryOutcome::Failed {
+                                entry: tasks[index].entry.clone(),
+                                error: Some("trajectory worker channel closed".to_owned()),
+                            });
+                            resolved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (index, handle) in handles.into_iter().enumerate() {
+            if matches!(outcomes[index], Some(TrajectoryOutcome::TimedOut)) {
+                // Cooperative cancellation: detach the stuck worker; its result is ignored.
+                drop(handle);
+            } else {
+                let _ = handle.join();
+            }
+        }
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(TrajectoryOutcome::TimedOut))
+            .collect()
+    }
+}
+
 /// One compressor instance with injectable tokenizer/summarizer/sleeper/clock seams.
 pub struct TrajectoryCompressor {
     pub config: CompressionConfig,
@@ -871,6 +1406,8 @@ pub struct TrajectoryCompressor {
     pub summarizer: Arc<dyn Summarizer>,
     pub sleeper: Arc<dyn Sleeper>,
     pub clock: Arc<dyn Clock>,
+    pub encoder: Option<Arc<dyn EncodingTokenizer>>,
+    pub scheduler: Arc<dyn TrajectoryScheduler>,
     pub aggregate_metrics: AggregateMetrics,
 }
 
@@ -880,14 +1417,29 @@ impl TrajectoryCompressor {
         tokenizer: Arc<dyn Tokenizer>,
         summarizer: Arc<dyn Summarizer>,
     ) -> Self {
+        let scheduler: Arc<dyn TrajectoryScheduler> = Arc::new(ThreadTrajectoryScheduler::new(
+            config.max_concurrent_requests.max(1),
+        ));
         Self {
             config,
             tokenizer,
             summarizer,
             sleeper: Arc::new(NoopSleeper),
             clock: Arc::new(SystemClock),
+            encoder: None,
+            scheduler,
             aggregate_metrics: AggregateMetrics::default(),
         }
+    }
+
+    /// Load the configured tokenizer through an injectable loader before constructing.
+    pub fn from_loader(
+        config: CompressionConfig,
+        loader: &dyn TokenizerLoader,
+        summarizer: Arc<dyn Summarizer>,
+    ) -> Result<Self> {
+        let tokenizer = loader.load(&config.tokenizer_name, config.trust_remote_code)?;
+        Ok(Self::new(config, tokenizer, summarizer))
     }
 
     pub fn with_sleeper(mut self, sleeper: Arc<dyn Sleeper>) -> Self {
@@ -900,9 +1452,51 @@ impl TrajectoryCompressor {
         self
     }
 
+    pub fn with_encoder(mut self, encoder: Arc<dyn EncodingTokenizer>) -> Self {
+        self.encoder = Some(encoder);
+        self
+    }
+
+    pub fn with_scheduler(mut self, scheduler: Arc<dyn TrajectoryScheduler>) -> Self {
+        self.scheduler = scheduler;
+        self
+    }
+
+    pub fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+        let encoder = self
+            .encoder
+            .as_ref()
+            .ok_or_else(|| err("no encoding tokenizer configured"))?;
+        Ok(encoder.encode(text))
+    }
+
+    pub fn decode_tokens(&self, tokens: &[u32]) -> Result<String> {
+        let encoder = self
+            .encoder
+            .as_ref()
+            .ok_or_else(|| err("no encoding tokenizer configured"))?;
+        Ok(encoder.decode(tokens))
+    }
+
+    fn processing_clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            tokenizer: self.tokenizer.clone(),
+            summarizer: self.summarizer.clone(),
+            sleeper: self.sleeper.clone(),
+            clock: self.clock.clone(),
+            encoder: self.encoder.clone(),
+            scheduler: self.scheduler.clone(),
+            aggregate_metrics: AggregateMetrics::default(),
+        }
+    }
+
     pub fn count_tokens(&self, text: &str) -> usize {
         if text.is_empty() {
             return 0;
+        }
+        if let Some(encoder) = &self.encoder {
+            return encoder.encode(text).len();
         }
         self.tokenizer.count_tokens(text)
     }
@@ -1144,15 +1738,23 @@ impl TrajectoryCompressor {
             eprintln!("No JSONL files found in {}", input_dir.display());
             return Ok(self.aggregate_metrics.clone());
         }
-        let mut entries: Vec<(PathBuf, Value)> = Vec::new();
+        let mut tasks: Vec<TrajectoryTask> = Vec::new();
         for file_path in &files {
             let text = fs::read_to_string(file_path)?;
+            let mut entry_index = 0usize;
             for (line_number, line) in text.lines().enumerate() {
                 if line.trim().is_empty() {
                     continue;
                 }
                 match serde_json::from_str::<Value>(line) {
-                    Ok(value) => entries.push((file_path.clone(), value)),
+                    Ok(entry) => {
+                        tasks.push(TrajectoryTask {
+                            file_path: file_path.clone(),
+                            entry_index,
+                            entry,
+                        });
+                        entry_index += 1;
+                    }
                     Err(error) => eprintln!(
                         "Skipping invalid JSON at {}:{}: {error}",
                         file_path.display(),
@@ -1165,34 +1767,50 @@ impl TrajectoryCompressor {
         for file_path in &files {
             results.entry(file_path.clone()).or_default();
         }
-        for (file_path, entry) in &entries {
-            let original = entry.clone();
-            // Explicit scalar/no-conversation entries still count as processed trajectories.
-            let is_plain = !entry.is_object()
-                || entry
-                    .as_object()
-                    .is_some_and(|object| !object.contains_key("conversations"));
-            if is_plain {
-                self.aggregate_metrics
-                    .add_trajectory_metrics(&TrajectoryMetrics::default());
-                results.entry(file_path.clone()).or_default().push(original);
-                continue;
-            }
-            match self.process_entry(entry) {
-                Ok((processed, metrics)) => {
+        let processor = Arc::new(self.processing_clone());
+        let worker: TrajectoryWorker =
+            Arc::new(move |task: &TrajectoryTask| processor.process_entry(&task.entry));
+        let outcomes =
+            self.scheduler
+                .run_tasks(&tasks, self.config.per_trajectory_timeout, &worker);
+        if outcomes.len() != tasks.len() {
+            return Err(err(format!(
+                "trajectory scheduler returned {} outcome(s) for {} task(s)",
+                outcomes.len(),
+                tasks.len()
+            )));
+        }
+        for (task, outcome) in tasks.iter().zip(outcomes) {
+            match outcome {
+                TrajectoryOutcome::Processed { entry, metrics } => {
                     self.aggregate_metrics.add_trajectory_metrics(&metrics);
                     results
-                        .entry(file_path.clone())
+                        .entry(task.file_path.clone())
                         .or_default()
-                        .push(processed);
+                        .push(entry);
                 }
-                Err(error) => {
+                TrajectoryOutcome::Failed { entry, error } => {
+                    if let Some(error) = error {
+                        eprintln!(
+                            "Error processing entry from {}: {error}",
+                            task.file_path.display()
+                        );
+                    }
+                    self.aggregate_metrics.trajectories_failed += 1;
+                    results
+                        .entry(task.file_path.clone())
+                        .or_default()
+                        .push(entry);
+                }
+                TrajectoryOutcome::TimedOut => {
                     eprintln!(
-                        "Error processing entry from {}: {error}",
-                        file_path.display()
+                        "Timeout processing entry from {}:{} (>{}s)",
+                        task.file_path.display(),
+                        task.entry_index,
+                        self.config.per_trajectory_timeout
                     );
                     self.aggregate_metrics.trajectories_failed += 1;
-                    results.entry(file_path.clone()).or_default().push(original);
+                    self.aggregate_metrics.timeouts += 1;
                 }
             }
         }
@@ -1204,7 +1822,7 @@ impl TrajectoryCompressor {
             let target = output_dir.join(name);
             let mut text = String::new();
             for entry in results.get(file_path).into_iter().flatten() {
-                text.push_str(&serde_json::to_string(entry)?);
+                text.push_str(&python_json_dumps(entry));
                 text.push('\n');
             }
             fs::write(target, text)?;
@@ -1280,11 +1898,11 @@ pub fn load_jsonl(path: &Path) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
-/// Write JSONL entries compactly (one JSON object per line).
+/// Write JSONL entries one per line using Python-compatible `json.dumps` spacing.
 pub fn write_jsonl(path: &Path, entries: &[Value]) -> Result<()> {
     let mut text = String::new();
     for entry in entries {
-        text.push_str(&serde_json::to_string(entry)?);
+        text.push_str(&python_json_dumps(entry));
         text.push('\n');
     }
     fs::write(path, text)?;
@@ -1782,5 +2400,358 @@ mod tests {
         assert!(sample_entries(&entries, 101.0, 42).is_err());
         assert_eq!(sample_entries(&entries, 1.0, 42).unwrap().len(), 1);
         assert!(sample_entries(&[], 50.0, 42).unwrap().is_empty());
+    }
+
+    struct CharCodeTokenizer;
+
+    impl Tokenizer for CharCodeTokenizer {
+        fn count_tokens(&self, text: &str) -> usize {
+            text.chars().count()
+        }
+    }
+
+    impl EncodingTokenizer for CharCodeTokenizer {
+        fn encode(&self, text: &str) -> Vec<u32> {
+            text.chars().map(|ch| ch as u32).collect()
+        }
+        fn decode(&self, tokens: &[u32]) -> String {
+            tokens
+                .iter()
+                .filter_map(|code| char::from_u32(*code))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn tokenizer_loader_encoding_seam_and_python_json_formatting() {
+        let loader = ApproxTokenizerLoader;
+        assert!(loader.load("", true).is_err());
+        let loaded = loader.load("moonshotai/Kimi-K2-Thinking", true).unwrap();
+        assert_eq!(loaded.count_tokens("abcd"), 1);
+        let (recorder, _, _) = Recorder::new(vec![]);
+        let mut config = CompressionConfig::default();
+        config.tokenizer_name = "custom/tokenizer".to_owned();
+        let compressor =
+            TrajectoryCompressor::from_loader(config, &loader, Arc::new(recorder)).unwrap();
+        assert_eq!(compressor.count_tokens("abcdefgh"), 2);
+        assert!(compressor.encode_text("abc").is_err());
+        let (recorder, _, _) = Recorder::new(vec![]);
+        let compressor = TrajectoryCompressor::new(
+            CompressionConfig::default(),
+            Arc::new(ApproxTokenizer),
+            Arc::new(recorder),
+        )
+        .with_encoder(Arc::new(CharCodeTokenizer));
+        let tokens = compressor.encode_text("aé").unwrap();
+        assert_eq!(tokens, vec![u32::from('a'), u32::from('é')]);
+        assert_eq!(compressor.decode_tokens(&tokens).unwrap(), "aé");
+        assert_eq!(compressor.count_tokens("abc"), 3);
+
+        let value = json!({
+            "a": 1,
+            "b": "line\n\u{1}é",
+            "c": [true, null, 2.5]
+        });
+        assert_eq!(
+            python_json_dumps(&value),
+            "{\"a\": 1, \"b\": \"line\\n\\u0001é\", \"c\": [true, null, 2.5]}"
+        );
+        assert_eq!(python_json_dumps(&json!("\\\"")), "\"\\\\\\\"\"");
+    }
+
+    struct FakeCredentials {
+        configured: bool,
+        env: std::collections::BTreeMap<String, String>,
+    }
+
+    impl ProviderCredentials for FakeCredentials {
+        fn is_configured(&self, _provider: &str, _model: &str) -> bool {
+            self.configured
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            self.env.get(name).cloned()
+        }
+    }
+
+    struct RecordingTransport {
+        seen: Arc<Mutex<Vec<(SummaryProviderRoute, SummaryHttpRequest)>>>,
+    }
+
+    impl SummaryProviderTransport for RecordingTransport {
+        fn send(
+            &self,
+            route: &SummaryProviderRoute,
+            request: &SummaryHttpRequest,
+        ) -> Result<SummaryOutput> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((route.clone(), request.clone()));
+            Ok(SummaryOutput {
+                content: "[CONTEXT SUMMARY]: routed".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        }
+    }
+
+    #[test]
+    fn provider_routing_rewrites_request_shapes_and_credential_policy() {
+        assert_eq!(
+            openai_compatible_base_url("https://api.z.ai/anthropic"),
+            "https://api.z.ai/coding/paas/v4"
+        );
+        assert_eq!(
+            openai_compatible_base_url("https://api.minimaxi.com/anthropic/"),
+            "https://api.minimaxi.com/v1"
+        );
+        assert_eq!(
+            openai_compatible_base_url("https://api.kimi.com/coding"),
+            "https://api.kimi.com/coding/v1"
+        );
+        assert_eq!(
+            openai_compatible_base_url("https://anthropic.example/anthropic"),
+            "https://anthropic.example/anthropic"
+        );
+        let mut config = CompressionConfig::default();
+        let route = resolve_summary_route(&config);
+        assert_eq!(route.provider, "openrouter");
+        assert_eq!(route.kind, SummaryRouteKind::CallLlm);
+        assert!(route.use_call_llm);
+        assert_eq!(route.chat_completions_url, DEFAULT_OPENROUTER_BASE_URL);
+        config.base_url = "https://gateway.example/api".to_owned();
+        config.api_key_env = "CUSTOM_API_KEY".to_owned();
+        let route = resolve_summary_route(&config);
+        assert_eq!(route.provider, "");
+        assert_eq!(route.kind, SummaryRouteKind::OpenAiCompatible);
+        assert!(!route.use_call_llm);
+        assert_eq!(
+            route.chat_completions_url,
+            "https://gateway.example/api/chat/completions"
+        );
+
+        let request = SummaryRequest {
+            model: "m".to_owned(),
+            messages: vec![SummaryMessage {
+                role: "user".to_owned(),
+                content: "prompt".to_owned(),
+            }],
+            max_tokens: 20,
+            temperature: Some(0.7),
+            provider: "openrouter".to_owned(),
+            use_call_llm: true,
+        };
+        let call_llm_route = resolve_summary_route(&CompressionConfig::default());
+        let http = summary_http_request(&call_llm_route, &request, None).unwrap();
+        assert_eq!(http.method, "POST");
+        assert_eq!(http.url, DEFAULT_OPENROUTER_BASE_URL);
+        assert!(http.body.get("temperature").is_none());
+        assert!(!http.headers.contains_key("authorization"));
+        let custom_route = resolve_summary_route(&config);
+        let http = summary_http_request(&custom_route, &request, Some("sk-custom")).unwrap();
+        assert_eq!(http.url, "https://gateway.example/api/chat/completions");
+        assert_eq!(http.body["temperature"], 0.7);
+        assert_eq!(http.headers["authorization"], "Bearer sk-custom");
+
+        // Known providers require a resolved client; custom endpoints require api_key_env.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport { seen: seen.clone() });
+        let missing = FakeCredentials {
+            configured: false,
+            env: std::collections::BTreeMap::new(),
+        };
+        let err = ProviderRoutedSummarizer::new(
+            &CompressionConfig::default(),
+            &missing,
+            transport.clone(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string()
+                .contains("Provider 'openrouter' is not configured")
+        );
+        let err = ProviderRoutedSummarizer::new(&config, &missing, transport.clone())
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("Missing API key. Set CUSTOM_API_KEY")
+        );
+        let creds = FakeCredentials {
+            configured: false,
+            env: std::collections::BTreeMap::from([(
+                "CUSTOM_API_KEY".to_owned(),
+                "sk-resolved".to_owned(),
+            )]),
+        };
+        let summarizer = ProviderRoutedSummarizer::new(&config, &creds, transport.clone()).unwrap();
+        let output = summarizer.summarize(&request).unwrap();
+        assert_eq!(output.content, "[CONTEXT SUMMARY]: routed");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.kind, SummaryRouteKind::OpenAiCompatible);
+        assert_eq!(seen[0].1.headers["authorization"], "Bearer sk-resolved");
+        assert_eq!(seen[0].1.body["temperature"], 0.7);
+        drop(seen);
+        let configured_known = FakeCredentials {
+            configured: true,
+            env: std::collections::BTreeMap::new(),
+        };
+        let summarizer = ProviderRoutedSummarizer::new(
+            &CompressionConfig::default(),
+            &configured_known,
+            transport,
+        )
+        .unwrap();
+        assert_eq!(summarizer.route.kind, SummaryRouteKind::CallLlm);
+        assert_eq!(summarizer.api_key, None);
+    }
+
+    struct ScriptedTrajectoryScheduler {
+        seen_tasks: Mutex<Vec<(String, usize)>>,
+        seen_timeout: Mutex<Option<u64>>,
+    }
+
+    impl TrajectoryScheduler for ScriptedTrajectoryScheduler {
+        fn run_tasks(
+            &self,
+            tasks: &[TrajectoryTask],
+            timeout_seconds: u64,
+            worker: &TrajectoryWorker,
+        ) -> Vec<TrajectoryOutcome> {
+            *self.seen_timeout.lock().unwrap() = Some(timeout_seconds);
+            for task in tasks {
+                self.seen_tasks.lock().unwrap().push((
+                    task.file_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    task.entry_index,
+                ));
+            }
+            // Simulate out-of-order completion while returning outcomes in input order.
+            let mut outcomes: Vec<Option<TrajectoryOutcome>> = vec![None; tasks.len()];
+            for (index, task) in tasks.iter().enumerate().rev() {
+                let id = task.entry.get("id").and_then(Value::as_u64).unwrap_or(99);
+                outcomes[index] = Some(match id {
+                    0 => match worker(task) {
+                        Ok((entry, metrics)) => TrajectoryOutcome::Processed { entry, metrics },
+                        Err(error) => TrajectoryOutcome::Failed {
+                            entry: task.entry.clone(),
+                            error: Some(error.to_string()),
+                        },
+                    },
+                    1 => TrajectoryOutcome::TimedOut,
+                    2 => TrajectoryOutcome::Failed {
+                        entry: task.entry.clone(),
+                        error: Some("bad entry".to_owned()),
+                    },
+                    _ => match worker(task) {
+                        Ok((entry, metrics)) => TrajectoryOutcome::Processed { entry, metrics },
+                        Err(error) => TrajectoryOutcome::Failed {
+                            entry: task.entry.clone(),
+                            error: Some(error.to_string()),
+                        },
+                    },
+                });
+            }
+            outcomes.into_iter().flatten().collect()
+        }
+    }
+
+    #[test]
+    fn concurrent_directory_scheduler_orders_drops_timeouts_and_preserves_errors() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = temporary.path().join("in");
+        let output = temporary.path().join("out");
+        fs::create_dir_all(&input).unwrap();
+        let lines: Vec<String> = (0..4).map(|id| json!({"id": id}).to_string()).collect();
+        fs::write(input.join("data.jsonl"), lines.join("\n") + "\n").unwrap();
+        let (recorder, _, _) = Recorder::new(vec![]);
+        let scheduler = Arc::new(ScriptedTrajectoryScheduler {
+            seen_tasks: Mutex::new(Vec::new()),
+            seen_timeout: Mutex::new(None),
+        });
+        let mut config = CompressionConfig::default();
+        config.per_trajectory_timeout = 17;
+        let mut compressor =
+            TrajectoryCompressor::new(config, Arc::new(ApproxTokenizer), Arc::new(recorder))
+                .with_scheduler(scheduler.clone())
+                .with_clock(Arc::new(FakeClock::new(1_700_000_000.0)));
+        let aggregate = compressor.process_directory(&input, &output).unwrap();
+        assert_eq!(*scheduler.seen_timeout.lock().unwrap(), Some(17));
+        assert_eq!(
+            scheduler.seen_tasks.lock().unwrap().clone(),
+            vec![
+                ("data.jsonl".to_owned(), 0),
+                ("data.jsonl".to_owned(), 1),
+                ("data.jsonl".to_owned(), 2),
+                ("data.jsonl".to_owned(), 3),
+            ]
+        );
+        assert_eq!(aggregate.total_trajectories, 2);
+        assert_eq!(aggregate.trajectories_failed, 2);
+        assert_eq!(aggregate.timeouts, 1);
+        let text = fs::read_to_string(output.join("data.jsonl")).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|row| row["id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3]
+        );
+        assert!(text.contains("{\"id\": 0}\n"), "{text}");
+        let metrics: Value = serde_json::from_str(
+            &fs::read_to_string(output.join("compression_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics["summary"]["trajectories_failed"], 2);
+        assert!(metrics["summary"].get("timeouts").is_none());
+    }
+
+    #[test]
+    fn thread_trajectory_scheduler_orders_outcomes_and_preserves_failed_entries() {
+        let tasks: Vec<TrajectoryTask> = (0..4)
+            .map(|id| TrajectoryTask {
+                file_path: PathBuf::from("a.jsonl"),
+                entry_index: id,
+                entry: json!({"id": id}),
+            })
+            .collect();
+        let worker: TrajectoryWorker = Arc::new(|task: &TrajectoryTask| {
+            if task.entry["id"] == 2 {
+                return Err(err("cannot process"));
+            }
+            let mut metrics = TrajectoryMetrics::default();
+            metrics.original_tokens = task.entry["id"].as_u64().unwrap_or(0) as usize;
+            Ok((task.entry.clone(), metrics))
+        });
+        let scheduler = ThreadTrajectoryScheduler::new(2);
+        let outcomes = scheduler.run_tasks(&tasks, 0, &worker);
+        assert_eq!(outcomes.len(), 4);
+        let ids: Vec<u64> = outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                TrajectoryOutcome::Processed { entry, .. } => entry["id"].as_u64().unwrap(),
+                TrajectoryOutcome::Failed { entry, .. } => entry["id"].as_u64().unwrap(),
+                TrajectoryOutcome::TimedOut => 999,
+            })
+            .collect();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        assert!(matches!(
+            &outcomes[2],
+            TrajectoryOutcome::Failed { error: Some(error), .. } if error.contains("cannot process")
+        ));
+        assert!(matches!(outcomes[0], TrajectoryOutcome::Processed { .. }));
+        assert!(
+            ThreadTrajectoryScheduler::new(2)
+                .run_tasks(&[], 0, &worker)
+                .is_empty()
+        );
     }
 }
