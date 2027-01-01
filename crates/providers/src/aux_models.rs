@@ -184,31 +184,62 @@ pub fn aux_model_for_provider(
     live_catalog: Option<&[String]>,
     prefer_fast: bool,
 ) -> Option<String> {
+    aux_model_for_provider_with_policy(provider, live_catalog, prefer_fast, None)
+}
+
+/// [`aux_model_for_provider`] with an optional Nous org-policy allowlist. Mirrors upstream: the
+/// live-catalog fast rung is narrowed before matching, and a static/default pick the org may not
+/// reach is dropped so the caller keeps the main model.
+pub fn aux_model_for_provider_with_policy(
+    provider: &str,
+    live_catalog: Option<&[String]>,
+    prefer_fast: bool,
+    nous_allowed: Option<&std::collections::BTreeSet<String>>,
+) -> Option<String> {
     let raw = provider.trim();
     let lower = raw.to_ascii_lowercase();
-    if prefer_fast
-        && let Some(models) = live_catalog
+    let is_nous = crate::catalog::normalize_provider(raw) == "nous";
+    let allowed = if is_nous { nous_allowed } else { None };
+    let filtered_catalog: Option<Vec<String>> = match (live_catalog, allowed) {
+        (Some(models), Some(allowed)) => Some(crate::live_pricing::restrict_to_nous_policy(
+            models,
+            Some(allowed),
+            false,
+        )),
+        (Some(models), None) => Some(models.to_vec()),
+        (None, _) => None,
+    };
+    let picked = if prefer_fast
+        && let Some(models) = filtered_catalog.as_deref()
         && let Some(picked) = fast_model_from_catalog(models)
         && !picked.is_empty()
     {
-        return Some(picked);
-    }
-    if let Some(rows) = resolve_provider_data(&lower)
+        Some(picked)
+    } else if let Some(rows) = resolve_provider_data(&lower)
         && let Some(picked) = rows.default_aux_model
         && !picked.is_empty()
     {
-        return Some(picked.to_owned());
-    }
-    let fallback = API_KEY_PROVIDER_AUX_MODELS_FALLBACK
-        .iter()
-        .find(|(name, _)| *name == lower || *name == raw)
-        .map(|(_, model)| (*model).to_owned())
-        .unwrap_or_default();
-    if fallback.is_empty() {
-        None
+        Some(picked.to_owned())
     } else {
-        Some(fallback)
+        let fallback = API_KEY_PROVIDER_AUX_MODELS_FALLBACK
+            .iter()
+            .find(|(name, _)| *name == lower || *name == raw)
+            .map(|(_, model)| (*model).to_owned())
+            .unwrap_or_default();
+        (!fallback.is_empty()).then_some(fallback)
+    };
+    let picked = picked?;
+    if allowed.is_some()
+        && crate::live_pricing::restrict_to_nous_policy(
+            std::slice::from_ref(&picked),
+            allowed,
+            false,
+        )
+        .is_empty()
+    {
+        return None;
     }
+    Some(picked)
 }
 
 /// Static vision default for a provider (`_resolve_provider_vision_default` static table).

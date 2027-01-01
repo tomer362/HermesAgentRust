@@ -5,9 +5,13 @@
 //! Anthropic and OpenRouter fetchers): the configured (or `--provider`) account's quota windows,
 //! `--json`, one stderr line and exit 1 when nothing could be fetched.
 //!
-//! Gaps: the 401 refresh retries (Codex runtime resolver, Anthropic pool refresh), the Claude Code
-//! Keychain/file login and the plugin `fetch_account_usage` hooks are not ported; credentials come
-//! from the environment/profile `.env`, the Codex singleton store and the credential pool.
+//! Credentials come from the environment/profile `.env`, the Codex singleton store and the
+//! credential pool. Providers without a built-in fetcher fall back to the plugin host's
+//! `fetch_account_usage` hook through an injectable runner seam (errors isolated by the host and
+//! bounded aggregation in `usage_windows::hooks`).
+//!
+//! Gaps: the 401 refresh retries (Codex runtime resolver, Anthropic pool refresh) and the Claude Code
+//! Keychain/file login remain unported.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,6 +21,7 @@ use chrono::{DateTime, FixedOffset, Local, SecondsFormat, TimeZone, Utc};
 use hermes_config::credentials;
 use hermes_config::model::ModelConfig;
 use hermes_providers::pool::{self, Pool, Strategy};
+use hermes_providers::usage_windows::hooks::AccountUsageHookRunner;
 use reqwest::Client;
 use serde_json::{Value, json};
 
@@ -38,7 +43,7 @@ struct Window {
 #[derive(Clone, Debug)]
 struct Snapshot {
     provider: String,
-    source: &'static str,
+    source: String,
     title: String,
     plan: Option<String>,
     fetched_at: DateTime<Utc>,
@@ -67,7 +72,7 @@ fn snapshot(
 ) -> Snapshot {
     Snapshot {
         provider: provider.to_owned(),
-        source,
+        source: source.to_owned(),
         title: "Account limits".to_owned(),
         plan: None,
         fetched_at: Utc::now(),
@@ -88,7 +93,7 @@ fn remember_snapshot(root: &Path, snapshot: &Snapshot) {
     }
     let cached = hermes_providers::usage_windows::UsageSnapshot {
         provider: snapshot.provider.clone(),
-        source: snapshot.source.to_owned(),
+        source: snapshot.source.clone(),
         title: snapshot.title.clone(),
         plan: snapshot.plan.clone(),
         fetched_at: Some(snapshot.fetched_at.timestamp_millis() as f64 / 1000.0),
@@ -142,6 +147,17 @@ fn has_account_usage(provider: &str) -> bool {
 
 /// Fetch and print the account view. Returns the process exit code (0 success, 1 unavailable).
 pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Result<i32> {
+    run_with_hook_runner(root, requested, json_output, None).await
+}
+
+/// [`run`] with an injectable plugin usage-hook runner seam (tests pass a deterministic fake;
+/// production loads the profile plugin host on demand).
+pub(crate) async fn run_with_hook_runner(
+    root: &Path,
+    requested: Option<&str>,
+    json_output: bool,
+    hook_runner: Option<&dyn hermes_providers::usage_windows::hooks::AccountUsageHookRunner>,
+) -> Result<i32> {
     let config = ModelConfig::parse_for_profile(root, &profiles::read_config(root)?)
         .context("read profile model settings")?;
     let provider = resolve_requested_provider(requested, &config);
@@ -151,7 +167,7 @@ pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Res
         "openrouter" => fetch_openrouter(root, &config).await,
         "nous" => fetch_nous(root).await,
         "opencode-go" => fetch_opencode_go(root, &config).await,
-        _ => Ok(None),
+        _ => fetch_plugin_usage(root, &provider, hook_runner).await,
     };
     let snapshot = match fetched {
         Ok(Some(snapshot)) => snapshot,
@@ -710,13 +726,10 @@ fn from_provider_snapshot(snapshot: hermes_providers::usage_windows::UsageSnapsh
         .fetched_at
         .and_then(|epoch| Utc.timestamp_opt(epoch as i64, 0).single())
         .unwrap_or_else(Utc::now);
-    let source = match snapshot.source.as_str() {
-        "portal-account" => "portal-account",
-        "go_usage_api" => "go_usage_api",
-        "credits_api" => "credits_api",
-        "usage_api" => "usage_api",
-        "oauth_usage_api" => "oauth_usage_api",
-        _ => "portal-account",
+    let source = if snapshot.source.trim().is_empty() {
+        "portal-account".to_owned()
+    } else {
+        snapshot.source.clone()
     };
     let usage_window = hermes_providers::usage_windows::nous::snapshot_is_usage_window(&snapshot);
     Snapshot {
@@ -856,6 +869,88 @@ async fn fetch_opencode_go(root: &Path, config: &ModelConfig) -> Result<Option<S
     let snapshot =
         hermes_providers::usage_windows::fetch::parse_opencode_go_usage_payload(&payload, now);
     Ok(Some(from_provider_snapshot(snapshot)))
+}
+
+fn plugin_route_credentials(root: &Path, provider: &str) -> (Option<String>, Option<String>) {
+    let (base_url, key, _) = hermes_providers::live_catalog::catalog_credentials(root, provider);
+    let mut base =
+        (!base_url.trim().is_empty()).then(|| base_url.trim().trim_end_matches('/').to_owned());
+    let mut key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
+    if let Some(profile) = hermes_providers::registry::plugin_profile(provider) {
+        if base.is_none() {
+            base = Some(profile.base_url.clone());
+        }
+        if key.is_none()
+            && let Some(env) = profile.key_env.as_deref()
+        {
+            let env_loader = hermes_config::credentials::ProfileEnv::load(root);
+            key = env_loader
+                .resolve(env, |variable| std::env::var(variable).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+        }
+    }
+    (base, key)
+}
+
+fn plugin_error_name(text: &str) -> String {
+    let head = text.trim().split(':').next().unwrap_or("").trim();
+    if head.is_empty() {
+        "PluginUsageHookError".to_owned()
+    } else {
+        head.chars().take(80).collect()
+    }
+}
+
+struct PluginHostUsageHooks {
+    host: std::sync::Arc<hermes_tools::plugins::PluginHost>,
+}
+
+#[async_trait::async_trait]
+impl hermes_providers::usage_windows::hooks::AccountUsageHookRunner for PluginHostUsageHooks {
+    async fn fetch_account_usage(
+        &self,
+        provider: &str,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        Ok(self
+            .host
+            .fetch_account_usage_hook(provider, base_url, api_key)
+            .await)
+    }
+}
+
+async fn fetch_plugin_usage(
+    root: &Path,
+    provider: &str,
+    hook_runner: Option<&dyn hermes_providers::usage_windows::hooks::AccountUsageHookRunner>,
+) -> Result<Option<Snapshot>, Failure> {
+    let (base_url, api_key) = plugin_route_credentials(root, provider);
+    let results = if let Some(runner) = hook_runner {
+        runner
+            .fetch_account_usage(provider, base_url.as_deref(), api_key.as_deref())
+            .await
+            .map_err(|error| Failure::Fetch(plugin_error_name(&error)))?
+    } else {
+        let Ok(host) = hermes_tools::plugins::PluginHost::load_profile(root).await else {
+            return Ok(None);
+        };
+        let host = std::sync::Arc::new(host);
+        let runner = PluginHostUsageHooks {
+            host: std::sync::Arc::clone(&host),
+        };
+        let results = runner
+            .fetch_account_usage(provider, base_url.as_deref(), api_key.as_deref())
+            .await
+            .map_err(Failure::Fetch)?;
+        host.shutdown().await;
+        results
+    };
+    let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+    let snapshot =
+        hermes_providers::usage_windows::hooks::aggregate_hook_results(&results, provider, now);
+    Ok(snapshot.map(from_provider_snapshot))
 }
 
 /// `_is_oauth_token`.
@@ -1099,5 +1194,75 @@ mod tests {
     fn percentages_round_half_even() {
         assert_eq!(round_half_even(12.5), 12.0);
         assert_eq!(round_half_even(13.5), 14.0);
+    }
+
+    struct FakeUsageHookRunner;
+
+    #[async_trait::async_trait]
+    impl hermes_providers::usage_windows::hooks::AccountUsageHookRunner for FakeUsageHookRunner {
+        async fn fetch_account_usage(
+            &self,
+            provider: &str,
+            _base_url: Option<&str>,
+            _api_key: Option<&str>,
+        ) -> Result<Vec<Value>, String> {
+            Ok(vec![
+                json!({"windows": [{"label": "", "used_percent": 50}]}),
+                json!({
+                    "provider": provider,
+                    "source": "plugin_usage_api",
+                    "title": "Plugin limits",
+                    "plan": "Pro",
+                    "windows": [{
+                        "label": "Weekly",
+                        "used_percent": 42.0,
+                        "resets_at": "2030-01-01T00:00:00Z",
+                        "scope": "account"
+                    }],
+                    "details": ["Plugin detail"]
+                }),
+            ])
+        }
+    }
+
+    struct FailingUsageHookRunner;
+
+    #[async_trait::async_trait]
+    impl hermes_providers::usage_windows::hooks::AccountUsageHookRunner for FailingUsageHookRunner {
+        async fn fetch_account_usage(
+            &self,
+            _provider: &str,
+            _base_url: Option<&str>,
+            _api_key: Option<&str>,
+        ) -> Result<Vec<Value>, String> {
+            Err("RuntimeError: secret-token-free-cause".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_usage_hook_fallback_aggregates_snapshot_through_injected_runner() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = FakeUsageHookRunner;
+        let snapshot = fetch_plugin_usage(temp.path(), "plugin-usage", Some(&runner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.provider, "plugin-usage");
+        assert_eq!(snapshot.source, "plugin_usage_api");
+        assert_eq!(snapshot.plan.as_deref(), Some("Pro"));
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].label, "Weekly");
+        assert_eq!(snapshot.windows[0].used_percent, Some(42.0));
+        assert!(snapshot.windows[0].reset_at.is_some());
+        assert_eq!(snapshot.details, ["Plugin detail"]);
+
+        let failing = FailingUsageHookRunner;
+        let error = fetch_plugin_usage(temp.path(), "plugin-usage", Some(&failing))
+            .await
+            .unwrap_err();
+        match error {
+            Failure::Fetch(text) => assert_eq!(text, "RuntimeError"),
+            Failure::CredentialUnavailable => panic!("expected fetch failure"),
+        }
     }
 }

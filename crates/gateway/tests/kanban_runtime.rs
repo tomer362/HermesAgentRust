@@ -8,10 +8,12 @@ use hermes_gateway::kanban_dispatch::{
     DispatchSettings, KanbanWorkerRunner, WorkerSpawnOutcome, WorkerSpawnRequest,
     dispatch_lock_path, dispatch_tick,
 };
-use hermes_gateway::kanban_notify::{NotifySettings, NotifyState, notifier_tick};
+use hermes_gateway::kanban_notify::{
+    NotifySettings, NotifyState, notifier_tick, notifier_tick_multi, safe_review_reason,
+};
 use hermes_sqlite::{CompleteInput, KanbanActor, KanbanStore, NewNotifySub, NewTask};
 use hermes_tools::messaging::{
-    AgentDelivery, ArtifactDelivery, PlatformMessenger, ReactionReceipt,
+    AgentDelivery, ArtifactDelivery, KanbanWakeRequest, PlatformMessenger, ReactionReceipt,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -286,8 +288,11 @@ type SentNotification = (String, String, Option<String>, String, Option<Value>);
 struct FakeMessenger {
     sent: Mutex<Vec<SentNotification>>,
     uploads: Mutex<Vec<(String, String, String)>>,
+    wakes: Mutex<Vec<KanbanWakeRequest>>,
     fail: AtomicBool,
     fail_uploads: AtomicBool,
+    fail_wakes: AtomicBool,
+    push: AtomicBool,
     attempts: AtomicUsize,
 }
 
@@ -296,8 +301,11 @@ impl FakeMessenger {
         Self {
             sent: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            wakes: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             fail_uploads: AtomicBool::new(false),
+            fail_wakes: AtomicBool::new(false),
+            push: AtomicBool::new(true),
             attempts: AtomicUsize::new(0),
         }
     }
@@ -385,6 +393,18 @@ impl PlatformMessenger for FakeMessenger {
             path: path.to_string_lossy().into_owned(),
             message_id: Some("a-1".to_owned()),
         })
+    }
+
+    fn supports_push(&self, _platform: &str) -> bool {
+        self.push.load(Ordering::SeqCst)
+    }
+
+    async fn wake_session(&self, request: KanbanWakeRequest) -> Result<(), String> {
+        if self.fail_wakes.load(Ordering::SeqCst) {
+            return Err("wake queue busy".to_owned());
+        }
+        self.wakes.lock().unwrap().push(request);
+        Ok(())
     }
 }
 
@@ -654,4 +674,558 @@ async fn gateway_messenger_routes_notifications_and_artifact_uploads_to_platform
             fs::canonicalize(&artifact).unwrap().to_string_lossy()
         );
     }
+    // Image artifacts take the batch path; other files upload individually.
+    let image_one = temp.path().join("one.png");
+    let image_two = temp.path().join("two.png");
+    fs::write(&image_one, b"png-one").unwrap();
+    fs::write(&image_two, b"png-two").unwrap();
+    let batch = messenger
+        .upload_artifacts(
+            "telegram",
+            "chat-1",
+            Some("topic-7"),
+            &[image_one.clone(), artifact.clone(), image_two.clone()],
+            Some(&json!({"thread_id": "topic-7"})),
+        )
+        .await;
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(Result::is_ok), "{batch:?}");
+    {
+        let media = platform.media.lock().unwrap();
+        assert_eq!(media.len(), 4, "two batch images plus one document");
+        assert!(media.iter().skip(1).any(|(_, location)| {
+            location == &fs::canonicalize(&image_one).unwrap().to_string_lossy()
+        }));
+    }
+    // Production wake fallback delivers the synthetic wake through the chat route.
+    let before = platform.sent.lock().unwrap().len();
+    messenger
+        .wake_session(KanbanWakeRequest {
+            platform: "telegram".to_owned(),
+            chat_id: "chat-1".to_owned(),
+            thread_id: Some("topic-7".to_owned()),
+            session_key: "sess".to_owned(),
+            text: "synthetic wake".to_owned(),
+            task_id: "t-1".to_owned(),
+            board: "default".to_owned(),
+            ..KanbanWakeRequest::default()
+        })
+        .await
+        .unwrap();
+    let sent = platform.sent.lock().unwrap();
+    assert_eq!(sent.len(), before + 1);
+    assert_eq!(sent.last().unwrap().1, "synthetic wake");
+}
+
+#[tokio::test]
+async fn notifier_wakes_sessions_splits_diagnostics_and_checkpoints_pings() {
+    let (_dir, store) = open_store();
+    let actor = KanbanActor::operator("operator");
+    let created = store
+        .create_task(
+            "default",
+            &actor,
+            NewTask {
+                title: "wake me".to_owned(),
+                assignee: "worker".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: created.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-1".to_owned(),
+            thread_id: Some("topic-2".to_owned()),
+            delivery_mode: Some("notify+wake".to_owned()),
+            delivery_metadata: Some(json!({"chat_type": "dm", "parent_chat_id": "parent-1"})),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &created.id,
+            None,
+            "completed",
+            Some(json!({"summary": "finished cleanly", "status": "done"})),
+        )
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &created.id,
+            None,
+            "crashed",
+            Some(json!({"pid": 9})),
+        )
+        .unwrap();
+    let messenger = FakeMessenger::new();
+    let mut state = NotifyState::default();
+    let settings = NotifySettings {
+        suppressed_warning_platforms: vec!["telegram".to_owned()],
+        ..NotifySettings::default()
+    };
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 50)
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, 1, "completed ping delivered");
+    assert_eq!(
+        report.suppressed_warnings, 1,
+        "crashed diagnostic ping suppressed"
+    );
+    assert_eq!(report.wakes, 2, "diagnostic and normal wakes split");
+    {
+        let wakes = messenger.wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 2);
+        assert_eq!(wakes[0].session_key, "sess-1");
+        assert_eq!(wakes[0].task_id, created.id);
+        assert_eq!(wakes[0].thread_id.as_deref(), Some("topic-2"));
+        assert_eq!(wakes[0].chat_type.as_deref(), Some("dm"));
+        assert_eq!(wakes[0].parent_chat_id.as_deref(), Some("parent-1"));
+        assert!(
+            wakes
+                .iter()
+                .any(|wake| wake.diagnostic && wake.text.contains("crashed"))
+        );
+        assert!(wakes.iter().any(|wake| {
+            !wake.diagnostic
+                && wake.text.contains("Worker handoff: finished cleanly")
+                && wake.text.contains(&created.id)
+        }));
+    }
+    assert_eq!(
+        store
+            .unseen_events_for_sub(
+                &created.id,
+                "telegram",
+                "chat-1",
+                Some("topic-2"),
+                Some(&["completed", "crashed"])
+            )
+            .unwrap()
+            .1
+            .len(),
+        0
+    );
+
+    // Wake failure rewinds the claim, while already-delivered pings are checkpointed and not resent.
+    let retry = store
+        .create_task(
+            "default",
+            &actor,
+            NewTask {
+                title: "retry wake".to_owned(),
+                assignee: "worker".to_owned(),
+                session_id: Some("sess-2".to_owned()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: retry.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-2".to_owned(),
+            delivery_mode: Some("notify+wake".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &retry.id,
+            None,
+            "completed",
+            Some(json!({"summary": "done once"})),
+        )
+        .unwrap();
+    messenger.fail_wakes.store(true, Ordering::SeqCst);
+    let failed = notifier_tick(&store, &messenger, &settings, &mut state, 51)
+        .await
+        .unwrap();
+    assert_eq!(failed.delivered, 1);
+    assert_eq!(failed.wake_failed, 1);
+    assert_eq!(
+        store
+            .unseen_events_for_sub(&retry.id, "telegram", "chat-2", None, Some(&["completed"]))
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "failed wake rewinds cursor"
+    );
+    messenger.fail_wakes.store(false, Ordering::SeqCst);
+    let retried = notifier_tick(&store, &messenger, &settings, &mut state, 52)
+        .await
+        .unwrap();
+    assert_eq!(retried.delivered, 0, "checkpointed ping is not resent");
+    assert_eq!(retried.wakes, 1);
+    assert_eq!(
+        store
+            .unseen_events_for_sub(&retry.id, "telegram", "chat-2", None, Some(&["completed"]))
+            .unwrap()
+            .1
+            .len(),
+        0
+    );
+
+    // Non-push adapters use the raw chat/session key and skip doomed passive pings.
+    let nonpush = store
+        .create_task("default", &actor, task("non push", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: nonpush.id.clone(),
+            platform: "api_server".to_owned(),
+            chat_id: "raw-session".to_owned(),
+            delivery_mode: Some("notify+wake".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &nonpush.id,
+            None,
+            "review_requested",
+            Some(json!({"summary": "ready for review"})),
+        )
+        .unwrap();
+    messenger.push.store(false, Ordering::SeqCst);
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 53)
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.wakes, 1);
+    let wake = messenger.wakes.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(wake.session_key, "raw-session");
+    assert!(wake.text.contains("ready for review"));
+
+    // Wake-only mode skips passive pings for push adapters too.
+    messenger.push.store(true, Ordering::SeqCst);
+    let wake_only = store
+        .create_task("default", &actor, task("wake only", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: wake_only.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-3".to_owned(),
+            delivery_mode: Some("wake".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &wake_only.id,
+            None,
+            "completed",
+            Some(json!({"summary": "done"})),
+        )
+        .unwrap();
+    let before_sent = messenger.sent.lock().unwrap().len();
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 54)
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.wakes, 1);
+    assert_eq!(messenger.sent.lock().unwrap().len(), before_sent);
+}
+
+#[tokio::test]
+async fn notifier_authorizes_multiplex_routes_and_dedupes_multi_board_stores() {
+    use hermes_gateway::profile_routing::parse_profile_routes;
+    let (_dir, store) = open_store();
+    let actor = KanbanActor::operator("operator");
+    store.create_board("beta", Some("Beta")).unwrap();
+    let routes = parse_profile_routes(&json!({
+        "gateway": {
+            "profile_routes": [
+                {"platform": "telegram", "chat_id": "chat-ops", "profile": "ops"}
+            ]
+        }
+    }));
+    let settings = NotifySettings {
+        all_boards: true,
+        multiplex_profiles: true,
+        primary_profile: Some("default".to_owned()),
+        served_profiles: vec!["default".to_owned(), "ops".to_owned(), "solo".to_owned()],
+        profile_platforms: std::collections::BTreeMap::from([(
+            "solo".to_owned(),
+            vec!["telegram".to_owned()],
+        )]),
+        routes,
+        active_platforms: vec!["telegram".to_owned()],
+        ..NotifySettings::default()
+    };
+
+    // Authorized: routed ops profile, default owner, and a profile with its own platform adapter.
+    let ok = store
+        .create_task("beta", &actor, task("ops task", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: ok.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-ops".to_owned(),
+            notifier_profile: Some("ops".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "beta",
+            &ok.id,
+            None,
+            "completed",
+            Some(json!({"summary": "ops done"})),
+        )
+        .unwrap();
+    let solo = store
+        .create_task("default", &actor, task("solo task", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: solo.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-solo".to_owned(),
+            notifier_profile: Some("solo".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &solo.id,
+            None,
+            "completed",
+            Some(json!({"summary": "solo done"})),
+        )
+        .unwrap();
+
+    // Unauthorized: route pins chat-ops to ops, default profile does not own it.
+    let wrong = store
+        .create_task("default", &actor, task("wrong route", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: wrong.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-ops".to_owned(),
+            notifier_profile: Some("default".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &wrong.id,
+            None,
+            "completed",
+            Some(json!({"summary": "x"})),
+        )
+        .unwrap();
+    // Unauthorized: unserved profile with no route and no own adapter.
+    let ghost = store
+        .create_task("default", &actor, task("ghost", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: ghost.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-ghost".to_owned(),
+            notifier_profile: Some("ghost".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &ghost.id,
+            None,
+            "completed",
+            Some(json!({"summary": "x"})),
+        )
+        .unwrap();
+
+    let messenger = FakeMessenger::new();
+    let mut state = NotifyState::default();
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 60)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_unauthorized, 2);
+    assert_eq!(report.delivered, 2, "ops beta task + solo default task");
+    let bodies: Vec<String> = messenger
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|sent| sent.3.clone())
+        .collect();
+    assert!(bodies.iter().any(|body| body.contains("ops done")));
+    assert!(bodies.iter().any(|body| body.contains("solo done")));
+    assert!(!bodies.iter().any(|body| body.contains("wrong route")));
+
+    // Same DB pinned under two slugs is polled once by the multi-board ticker.
+    let dedup = store
+        .create_task("beta", &actor, task("dedupe me", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: dedup.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-ops".to_owned(),
+            notifier_profile: Some("ops".to_owned()),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "beta",
+            &dedup.id,
+            None,
+            "completed",
+            Some(json!({"summary": "only once"})),
+        )
+        .unwrap();
+    let report = notifier_tick_multi(
+        &[("default", &store), ("beta", &store)],
+        &messenger,
+        &settings,
+        &mut state,
+        61,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.delivered, 1, "duplicate DB paths are deduped");
+}
+
+#[tokio::test]
+async fn notifier_redacts_review_reasons_prefilters_media_and_discovers_prose_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let allowed_dir = dir.path().join("allowed");
+    let denied_dir = dir.path().join("denied");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&denied_dir).unwrap();
+    let allowed = allowed_dir.join("allowed.txt");
+    let denied = denied_dir.join("denied.txt");
+    fs::write(&allowed, b"allowed").unwrap();
+    fs::write(&denied, b"denied").unwrap();
+    let policy = hermes_gateway::media::MediaPolicy::from_config(
+        &format!(
+            "gateway:\n  strict: true\n  trust_recent_files: false\n  media_delivery_allow_dirs: [{}]\n",
+            json!(allowed_dir)
+        ),
+        &profile,
+    );
+    assert!(policy.validate(&allowed.to_string_lossy(), 0.0).is_some());
+    assert!(policy.validate(&denied.to_string_lossy(), 0.0).is_none());
+
+    let scrubbed = safe_review_reason(
+        Some(
+            "Token sk-1234567890abcdef1234567890abcdef at /home/alice/secret.txt and /Users/bob/private",
+        ),
+        160,
+    );
+    assert!(!scrubbed.contains("sk-1234567890abcdef"), "{scrubbed}");
+    assert!(!scrubbed.contains("/home/alice"), "{scrubbed}");
+    assert!(scrubbed.contains("[local path]"), "{scrubbed}");
+    assert!(scrubbed.matches("[local path]").count() == 2, "{scrubbed}");
+
+    let store = KanbanStore::open_at(&dir.path().join("kanban.db")).unwrap();
+    let actor = KanbanActor::operator("operator");
+    let created = store
+        .create_task("default", &actor, task("review", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: created.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-1".to_owned(),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &created.id,
+            None,
+            "changes_requested",
+            Some(json!({
+                "reason": "secret sk-1234567890abcdef1234567890abcdef in /home/alice/secret.txt",
+                "reviewer": "reviewer /tmp/reviewer",
+                "implementer": "worker"
+            })),
+        )
+        .unwrap();
+    let messenger = FakeMessenger::new();
+    let mut state = NotifyState::default();
+    let settings = NotifySettings {
+        media_policy: Some(policy),
+        ..NotifySettings::default()
+    };
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 70)
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, 1);
+    {
+        let sent = messenger.sent.lock().unwrap();
+        let body = &sent[0].3;
+        assert!(body.contains("[local path]"), "{body}");
+        assert!(!body.contains("/home/alice"), "{body}");
+        assert!(!body.contains("sk-1234567890"), "{body}");
+        assert!(body.contains("implementer: worker"), "{body}");
+    }
+
+    let media = store
+        .create_task("default", &actor, task("media", "worker"))
+        .unwrap()
+        .task;
+    store
+        .add_notify_sub(&NewNotifySub {
+            task_id: media.id.clone(),
+            platform: "telegram".to_owned(),
+            chat_id: "chat-2".to_owned(),
+            ..NewNotifySub::default()
+        })
+        .unwrap();
+    store
+        .record_event(
+            "default",
+            &media.id,
+            None,
+            "completed",
+            Some(json!({
+                "summary": format!("Wrote the report to {}", allowed.display()),
+                "artifacts": [allowed.display().to_string(), denied.display().to_string()]
+            })),
+        )
+        .unwrap();
+    let report = notifier_tick(&store, &messenger, &settings, &mut state, 71)
+        .await
+        .unwrap();
+    assert_eq!(report.uploaded_artifacts, 1);
+    assert_eq!(report.skipped_media, 1);
+    let uploads = messenger.uploads.lock().unwrap().clone();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(
+        uploads[0].2,
+        fs::canonicalize(&allowed).unwrap().to_string_lossy()
+    );
 }

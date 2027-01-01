@@ -64,16 +64,16 @@ fn guest_allowed(profile: Option<&Path>) -> bool {
 /// The profile's Nous identity state, split into the outbound gateway bearer and the portal
 /// account snapshot token (`get_nous_portal_account_info` / `peek_nous_access_token`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct NousState {
+pub(crate) struct NousState {
     /// `TOOL_GATEWAY_USER_TOKEN` override or the stored account token; used by free fast search.
-    pub(super) token: Option<String>,
+    pub(crate) token: Option<String>,
     /// The stored logged-in account token only (no override); used for entitlement checks.
-    pub(super) account_token: Option<String>,
+    pub(crate) account_token: Option<String>,
     /// The `providers.nous` block, for its `portal_base_url`.
-    pub(super) portal_state: Option<Value>,
+    pub(crate) portal_state: Option<Value>,
 }
 
-pub(super) fn nous_state(profile: Option<&Path>) -> NousState {
+pub(crate) fn nous_state(profile: Option<&Path>) -> NousState {
     let explicit = hermes_config::credentials::secret("TOOL_GATEWAY_USER_TOKEN");
     let portal_state = read_auth_store(profile)
         .and_then(|store| store.get("providers").and_then(|p| p.get("nous")).cloned());
@@ -108,7 +108,7 @@ pub(super) fn nous_token(profile: Option<&Path>) -> Option<String> {
 }
 
 /// `build_vendor_gateway_url`: `<VENDOR>_GATEWAY_URL` else `<scheme>://<vendor>-gateway.<domain>`.
-pub(super) fn gateway_url(vendor: &str) -> String {
+pub(crate) fn gateway_url(vendor: &str) -> String {
     let env_name = format!("{}_GATEWAY_URL", vendor.to_uppercase().replace('-', "_"));
     if let Some(explicit) = hermes_config::credentials::secret(&env_name) {
         return explicit.trim_end_matches('/').to_owned();

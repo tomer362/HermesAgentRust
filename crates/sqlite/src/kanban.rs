@@ -206,6 +206,7 @@ pub struct Board {
     pub slug: String,
     pub title: String,
     pub created_at: i64,
+    pub default_workdir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,7 +395,8 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS boards (
     slug TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    default_workdir TEXT
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
@@ -630,6 +632,7 @@ impl KanbanStore {
         )?;
         Self::ensure_column(&connection, "tasks", "worker_pid", "INTEGER")?;
         Self::ensure_column(&connection, "tasks", "worker_started_at", "INTEGER")?;
+        Self::ensure_column(&connection, "boards", "default_workdir", "TEXT")?;
         connection.execute(
             "INSERT OR IGNORE INTO boards(slug, title, created_at) VALUES (?1, ?2, ?3)",
             params![DEFAULT_BOARD, "Kanban", now_secs()],
@@ -689,13 +692,14 @@ impl KanbanStore {
             params![slug, title.unwrap_or(&slug).trim(), now_secs()],
         )?;
         let board = connection.query_row(
-            "SELECT slug, title, created_at FROM boards WHERE slug = ?1",
+            "SELECT slug, title, created_at, default_workdir FROM boards WHERE slug = ?1",
             [&slug],
             |row| {
                 Ok(Board {
                     slug: row.get(0)?,
                     title: row.get(1)?,
                     created_at: row.get(2)?,
+                    default_workdir: row.get(3)?,
                 })
             },
         )?;
@@ -704,16 +708,67 @@ impl KanbanStore {
 
     pub fn list_boards(&self) -> KanbanResult<Vec<Board>> {
         let connection = self.connection()?;
-        let mut statement =
-            connection.prepare("SELECT slug, title, created_at FROM boards ORDER BY slug")?;
+        let mut statement = connection
+            .prepare("SELECT slug, title, created_at, default_workdir FROM boards ORDER BY slug")?;
         let rows = statement.query_map([], |row| {
             Ok(Board {
                 slug: row.get(0)?,
                 title: row.get(1)?,
                 created_at: row.get(2)?,
+                default_workdir: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Persist a board's default workdir (upstream `board.json` `default_workdir`).
+    /// An empty/whitespace value clears it.
+    pub fn set_board_default_workdir(
+        &self,
+        slug: &str,
+        default_workdir: Option<&str>,
+    ) -> KanbanResult<Board> {
+        let slug = validate_board_slug(slug)?;
+        let value = default_workdir
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let connection = self.transaction()?;
+        Self::ensure_board(&connection, &slug)?;
+        connection.execute(
+            "UPDATE boards SET default_workdir = ?1 WHERE slug = ?2",
+            params![value, slug],
+        )?;
+        let board = connection.query_row(
+            "SELECT slug, title, created_at, default_workdir FROM boards WHERE slug = ?1",
+            [&slug],
+            |row| {
+                Ok(Board {
+                    slug: row.get(0)?,
+                    title: row.get(1)?,
+                    created_at: row.get(2)?,
+                    default_workdir: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(board)
+    }
+
+    /// The board's configured default workdir, if any (expanded later by workspace resolution).
+    pub fn board_default_workdir(&self, slug: &str) -> KanbanResult<Option<String>> {
+        let slug = validate_board_slug(slug)?;
+        let connection = self.connection()?;
+        let value: Option<Option<String>> = connection
+            .query_row(
+                "SELECT default_workdir FROM boards WHERE slug = ?1",
+                [&slug],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .flatten()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()))
     }
 
     pub(crate) fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -888,6 +943,26 @@ impl KanbanStore {
         let mut connection = self.transaction()?;
         Self::ensure_board(&connection, &board)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Only persistent kinds inherit the board default workdir: a scratch task
+        // inheriting it would point cleanup at the user's source tree.
+        let workspace_path = input.workspace_path.clone().or_else(|| {
+            if matches!(workspace_kind.as_str(), "dir" | "worktree") {
+                transaction
+                    .query_row(
+                        "SELECT default_workdir FROM boards WHERE slug = ?1",
+                        [&board],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            } else {
+                None
+            }
+        });
         if let Some(key) = input
             .idempotency_key
             .as_deref()
@@ -1019,7 +1094,7 @@ impl KanbanStore {
                 input.priority,
                 tenant,
                 workspace_kind,
-                input.workspace_path,
+                workspace_path.as_deref(),
                 actor.name,
                 now,
                 i64::from(input.goal_mode),
@@ -1054,7 +1129,7 @@ impl KanbanStore {
                 "creator_task_id": input.creator_task_id,
                 "tenant": tenant,
                 "workspace_kind": workspace_kind,
-                "workspace_path": input.workspace_path,
+                "workspace_path": workspace_path,
                 "goal_mode": input.goal_mode,
                 "model_override": input.model_override,
                 "provider_override": input.provider_override,
@@ -1743,8 +1818,9 @@ impl KanbanStore {
                 "could not complete {task_id}: run id mismatch"
             )));
         }
+        let prose: Vec<&str> = [summary, result].into_iter().flatten().collect();
         let mut prepared =
-            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None)?;
+            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None, &prose)?;
         metadata = prepared.metadata.take();
         let artifacts = prepared.rows.clone();
         let artifact_paths = prepared.artifact_paths.clone();
@@ -2189,7 +2265,7 @@ impl KanbanStore {
         let new_assignee = reviewer.clone().unwrap_or_else(|| task.assignee.clone());
         let now = now_secs();
         let mut prepared =
-            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None)?;
+            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None, &[summary])?;
         metadata = prepared.metadata.take();
         let artifacts = prepared.rows.clone();
         let artifact_paths = prepared.artifact_paths.clone();

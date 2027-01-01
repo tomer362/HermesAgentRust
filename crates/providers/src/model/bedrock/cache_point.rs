@@ -186,11 +186,13 @@ pub(super) fn apply_prompt_cache_points(body: &mut Value, model_id: &str) {
 }
 
 #[cfg(test)]
+pub(super) static REJECTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Serializes tests that share the process-wide rejection store.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Serializes tests that share the process-wide rejection store.
 
     fn sample_body() -> Value {
         json!({
@@ -206,7 +208,7 @@ mod tests {
 
     #[test]
     fn cache_points_apply_only_to_supported_families_on_three_placements() {
-        let _guard = TEST_LOCK
+        let _guard = REJECTION_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();
@@ -233,7 +235,7 @@ mod tests {
 
     #[test]
     fn rejection_classification_and_stripping_are_scoped_to_placement() {
-        let _guard = TEST_LOCK
+        let _guard = REJECTION_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();
@@ -303,7 +305,7 @@ mod tests {
 
     #[test]
     fn stripping_system_messages_and_tools_only_touches_markers() {
-        let _guard = TEST_LOCK
+        let _guard = REJECTION_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();

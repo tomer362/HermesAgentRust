@@ -61,6 +61,9 @@ mod mcp_tool_filters;
 mod memory_cmd;
 mod memory_host;
 mod migrate_agent;
+mod migrate_agent_setup;
+mod migrate_agent_sync;
+mod migrate_openbot_db;
 mod migrate_relay;
 mod migrate_xai;
 mod moa_cmd;
@@ -510,6 +513,38 @@ enum Action {
     Migrate {
         #[command(subcommand)]
         action: Option<MigrateAction>,
+    },
+    /// Import another agent's setup (OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot, OpenBot).
+    ImportAgent {
+        /// Agent source name (auto-detect a single source when omitted).
+        agent: Option<String>,
+        /// Where the agent's setup (or, for Grok Bot, its export file) is.
+        #[arg(long)]
+        source: Option<String>,
+        /// Preview only.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace existing items on name conflicts.
+        #[arg(long)]
+        overwrite: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Also import OpenClaw's allowlisted API keys and bot tokens.
+        #[arg(long)]
+        migrate_secrets: bool,
+        /// Create the imported cron jobs running instead of paused.
+        #[arg(long)]
+        activate_routines: bool,
+        /// Only this Bot or agent, by name (repeatable).
+        #[arg(long = "bot", value_name = "NAME")]
+        bots: Vec<String>,
+        /// Re-import registered sources whose files changed since the last import.
+        #[arg(long)]
+        sync: bool,
+        /// Internal setup-step marker accepted for plugin command parity.
+        #[arg(long, hide = true)]
+        from_setup: bool,
     },
     /// Supply-chain audit (OSV.dev) for plugins and pinned MCP servers.
     Security {
@@ -3559,6 +3594,11 @@ async fn run() -> Result<()> {
             ) {
                 tools = tools.with_checkpoint_manager(manager);
             }
+            if !interactive_chat {
+                // Bind the session owner/key before the turn so terminal evidence and file-tool
+                // entries share the session id the native loop reports to verify-on-stop.
+                tools.scope_process_registry(session.id());
+            }
             let clock_store = std::sync::Arc::new(
                 hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new(),
             );
@@ -3688,6 +3728,9 @@ async fn run() -> Result<()> {
                         manager.shutdown_all();
                     });
                 }
+                // One-shot exit linger: wait (bounded by terminal.oneshot_completion_wait_seconds)
+                // for notify-on-complete background processes before teardown drops the registry.
+                let _ = tools.wait_for_pending_completions().await;
                 result?;
             }
             if let Some(host) = &plugin_host {
@@ -5648,6 +5691,40 @@ async fn run() -> Result<()> {
                     },
                 )?,
                 None => migrate_agent::run_bare(&root)?,
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::ImportAgent {
+            agent,
+            source,
+            dry_run,
+            overwrite,
+            yes,
+            migrate_secrets,
+            activate_routines,
+            bots,
+            sync,
+            from_setup: _,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = if sync {
+                migrate_agent_sync::run_sync(&root, agent.as_deref(), dry_run, overwrite)?
+            } else {
+                migrate_agent::run_import_agent(
+                    &root,
+                    agent.as_deref(),
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets,
+                        activate_routines,
+                        bots,
+                    },
+                )?
             };
             if code != 0 {
                 std::process::exit(code);

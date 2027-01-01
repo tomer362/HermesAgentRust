@@ -489,7 +489,10 @@ fn spawn_kanban_watchers(
             board: hermes_sqlite::DEFAULT_BOARD.to_owned(),
             claim_ttl_seconds: settings.claim_ttl_seconds,
             max_spawn: settings.max_spawn,
+            max_in_progress: settings.max_in_progress,
             max_in_progress_per_profile: settings.max_in_progress_per_profile,
+            dispatch_profiles: settings.dispatch_profiles.clone(),
+            memory_guard: true,
             failure_limit: settings.failure_limit,
             stale_timeout_seconds: settings.stale_timeout_seconds,
             reconcile_orphans: settings.reconcile_orphans,
@@ -517,12 +520,20 @@ fn spawn_kanban_watchers(
                             continue;
                         };
                         let now = chrono::Utc::now().timestamp();
-                        match dispatch_tick_with_probe(&store, runner.as_ref(), &dispatch, now, &SystemProcessProbe).await {
-                            Ok(report) if !report.summary_line().is_empty() => {
-                                eprintln!("[gateway] kanban dispatch: {}", report.summary_line());
+                        let boards: Vec<String> = store
+                            .list_boards()
+                            .map(|boards| boards.into_iter().map(|board| board.slug).collect())
+                            .unwrap_or_else(|_| vec![dispatch.board.clone()]);
+                        for board in boards {
+                            let mut tick = dispatch.clone();
+                            tick.board = board;
+                            match dispatch_tick_with_probe(&store, runner.as_ref(), &tick, now, &SystemProcessProbe).await {
+                                Ok(report) if !report.summary_line().is_empty() => {
+                                    eprintln!("[gateway] kanban dispatch [{}]: {}", tick.board, report.summary_line());
+                                }
+                                Ok(_) => {}
+                                Err(error) => eprintln!("[gateway] kanban dispatch tick failed: {error}"),
                             }
-                            Ok(_) => {}
-                            Err(error) => eprintln!("[gateway] kanban dispatch tick failed: {error}"),
                         }
                     }
                 }
@@ -537,6 +548,8 @@ fn spawn_kanban_watchers(
             gc_due: false,
             notifier_profile: None,
             include_unowned: true,
+            all_boards: true,
+            ..NotifySettings::default()
         };
         let interval = Duration::from_secs(settings.notify_interval_seconds.max(1));
         let root = profile_root.clone();

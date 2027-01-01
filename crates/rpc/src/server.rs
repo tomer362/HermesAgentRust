@@ -240,6 +240,7 @@ pub(crate) struct LiveState {
     pub(crate) created_at: f64,
     pub(crate) last_active: f64,
     pub(crate) running: bool,
+    pub(crate) finalizing: bool,
     pub(crate) turn_started_at: Option<f64>,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) steer: Option<SteerQueue>,
@@ -2113,6 +2114,7 @@ impl RpcServer {
                 created_at: now,
                 last_active: now,
                 running: false,
+                finalizing: false,
                 turn_started_at: None,
                 cancel: None,
                 steer: None,
@@ -2325,6 +2327,7 @@ impl RpcServer {
                 created_at,
                 last_active: now,
                 running: false,
+                finalizing: false,
                 turn_started_at: None,
                 cancel: None,
                 steer: None,
@@ -6905,6 +6908,7 @@ impl RpcServer {
                 created_at: now,
                 last_active: now,
                 running: false,
+                finalizing: false,
                 turn_started_at: None,
                 cancel: None,
                 steer: None,
@@ -8052,7 +8056,7 @@ impl RpcServer {
         let instance = self.inner.instance_id.clone();
         let (text, peer_id, cwd, source, title, model, provider, reasoning_effort, cancel, steer) = {
             let mut state = lock(&session.state);
-            if state.running || state.cancel.is_some() {
+            if state.running || state.cancel.is_some() || state.finalizing {
                 return None;
             }
             loop {
@@ -8819,7 +8823,7 @@ impl RpcServer {
     ) -> Option<(TurnRunRequest, CancellationToken)> {
         let session_id = session.id.parse::<SessionId>().ok()?;
         let mut state = lock(&session.state);
-        if state.running || state.cancel.is_some() {
+        if state.running || state.cancel.is_some() || state.finalizing {
             return None;
         }
         let cancel = CancellationToken::new();
@@ -8864,7 +8868,7 @@ impl RpcServer {
         for _ in 0..4 {
             let busy = {
                 let state = lock(&session.state);
-                state.running || state.cancel.is_some()
+                state.running || state.cancel.is_some() || state.finalizing
             };
             if busy {
                 return None;
@@ -8967,7 +8971,7 @@ impl RpcServer {
         for session in sessions {
             let busy = {
                 let state = lock(&session.state);
-                state.running || state.cancel.is_some()
+                state.running || state.cancel.is_some() || state.finalizing
             };
             if busy {
                 continue;
@@ -8993,7 +8997,7 @@ impl RpcServer {
         session: &Arc<LiveSession>,
     ) -> Option<(TurnRunRequest, CancellationToken)> {
         let mut state = lock(&session.state);
-        if state.running || state.cancel.is_some() {
+        if state.running || state.cancel.is_some() || state.finalizing {
             return None;
         }
         let notices = self.drain_turn_notifications(&session.id);
@@ -9123,6 +9127,10 @@ impl RpcServer {
                     let mut state = lock(&session.state);
                     let admission_id = state.current_admission_id.take();
                     let admission_generation = state.current_generation.take();
+                    state.running = false;
+                    state.finalizing = true;
+                    state.cancel = None;
+                    state.steer = None;
                     state.turn_started_at = None;
                     state.last_active = now;
                     state.inflight_user = None;
@@ -9183,9 +9191,7 @@ impl RpcServer {
                 self.emit(&sid, "message.complete", Some(payload));
                 {
                     let mut state = lock(&session.state);
-                    state.running = false;
-                    state.cancel = None;
-                    state.steer = None;
+                    state.finalizing = false;
                 }
                 TurnEnd::Completed(response)
             }
@@ -9206,6 +9212,10 @@ impl RpcServer {
                     let mut state = lock(&session.state);
                     let admission_id = state.current_admission_id.take();
                     let admission_generation = state.current_generation.take();
+                    state.running = false;
+                    state.finalizing = true;
+                    state.cancel = None;
+                    state.steer = None;
                     state.turn_started_at = None;
                     state.last_active = now;
                     state.inflight_user = None;
@@ -9265,9 +9275,7 @@ impl RpcServer {
                 self.emit(&sid, "message.complete", Some(payload));
                 {
                     let mut state = lock(&session.state);
-                    state.running = false;
-                    state.cancel = None;
-                    state.steer = None;
+                    state.finalizing = false;
                 }
                 if cancelled {
                     TurnEnd::Cancelled
@@ -9871,8 +9879,10 @@ pub(crate) fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
     // An explicit empty list stays empty (fail closed); restricted toolsets are unavailable on
     // other platforms and `agent.disabled_toolsets` is the final suppression list.
     out.retain(|name| hermes_config::toolsets::toolset_allowed_for_platform(name, platform));
-    hermes_tools::toolset_scope::DisabledToolsets::load(raw).retain_enabled(&mut out);
-    out
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(raw);
+    disabled.retain_enabled(&mut out);
+    // Client-surface fold-in (desktop/TUI) and platform-gated toolset drops.
+    hermes_tools::toolset_scope::apply_session_toolset_folds(out, platform, &disabled, false)
 }
 
 fn format_usage_text(usage: &Value) -> String {

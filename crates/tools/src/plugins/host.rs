@@ -3839,6 +3839,33 @@ impl PluginHost {
             .unwrap_or_default())
     }
 
+    /// Dispatch the provider `fetch_account_usage` hook to every loaded plugin that registered
+    /// it. The payload carries the provider slug plus optional base URL/API key; callback errors
+    /// and timeouts are isolated by [`Self::invoke_hook`] before results return in load order.
+    pub async fn fetch_account_usage_hook(
+        &self,
+        provider: &str,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Vec<Value> {
+        if !self.has_hook("fetch_account_usage").await {
+            return Vec::new();
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "provider".to_owned(),
+            Value::String(provider.trim().to_owned()),
+        );
+        if let Some(base_url) = base_url.map(str::trim).filter(|url| !url.is_empty()) {
+            payload.insert("base_url".to_owned(), Value::String(base_url.to_owned()));
+        }
+        if let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            payload.insert("api_key".to_owned(), Value::String(api_key.to_owned()));
+        }
+        self.invoke_hook("fetch_account_usage", Value::Object(payload))
+            .await
+    }
+
     /// Dispatch one lifecycle hook to every loaded plugin that registered it. Results are
     /// returned in plugin load order (only non-null callback results). Timeouts/errors are
     /// isolated per plugin; `pre_tool_call` is policy fail-closed and appends a block directive

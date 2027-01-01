@@ -50,6 +50,15 @@ pub struct ReclaimRecord {
     pub auto_blocked: bool,
 }
 
+/// Options for one supervised reclaim (crash, protocol violation, rate-limit
+/// requeue or terminal provider failure).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReclaimOptions {
+    pub count_failure: bool,
+    pub force_block: bool,
+    pub stamp_error: bool,
+}
+
 impl KanbanStore {
     pub fn count_running_tasks(&self, board: &str) -> KanbanResult<usize> {
         let board = validate_board_slug(board)?;
@@ -60,6 +69,91 @@ impl KanbanStore {
             |row| row.get(0),
         )?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Running tasks across every board in this store (host-level cap accounting).
+    pub fn count_running_tasks_all_boards(&self) -> KanbanResult<usize> {
+        let connection = self.connection()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'running'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Task lookup that does not depend on the caller naming its board (notifier titles).
+    pub fn task_for_notify(&self, task_id: &str) -> KanbanResult<Option<Task>> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                [task_id],
+                Self::task_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Trailing run of clean-exit protocol violations (rate-limited runs neutral,
+    /// any other closed run breaks the streak). Matches upstream
+    /// `_protocol_violation_streak`: durable `protocol_violation` metadata marker
+    /// with error-text fallback for legacy runs.
+    pub fn protocol_violation_streak(&self, board: &str, task_id: &str) -> KanbanResult<i64> {
+        let board = validate_board_slug(board)?;
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT outcome, error, metadata FROM task_runs WHERE board = ?1 AND task_id = ?2 \
+             AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 50",
+        )?;
+        let rows = statement.query_map(params![board, task_id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut streak = 0i64;
+        for row in rows {
+            let (outcome, error, metadata) = row?;
+            let outcome = outcome.unwrap_or_default();
+            if outcome == "rate_limited" {
+                continue;
+            }
+            let error = error.unwrap_or_default();
+            let head = error
+                .split(" Worker's last output: ")
+                .next()
+                .unwrap_or_default();
+            let marked = metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|value| value.get("protocol_violation").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if outcome == "crashed" && (marked || head.contains("protocol violation")) {
+                streak += 1;
+                continue;
+            }
+            break;
+        }
+        Ok(streak)
+    }
+
+    /// Stamp `last_failure_error` without touching `consecutive_failures` (used for
+    /// rate-limit requeues and below-budget protocol violations).
+    pub fn stamp_last_failure_error(
+        &self,
+        board: &str,
+        task_id: &str,
+        error: &str,
+    ) -> KanbanResult<()> {
+        let board = validate_board_slug(board)?;
+        let error = error.chars().take(500).collect::<String>();
+        let connection = self.transaction()?;
+        connection.execute(
+            "UPDATE tasks SET last_failure_error = ?1 WHERE board = ?2 AND id = ?3",
+            params![error, board, task_id],
+        )?;
+        Ok(())
     }
 
     pub fn list_dispatch_candidates(
@@ -762,6 +856,41 @@ impl KanbanStore {
         count_failure: bool,
         now: i64,
     ) -> KanbanResult<Option<ReclaimRecord>> {
+        let options = ReclaimOptions {
+            count_failure,
+            force_block: false,
+            stamp_error: count_failure,
+        };
+        self.reclaim_running_task_with_options_at(
+            board,
+            task_id,
+            expected_pid,
+            expected_lock,
+            outcome,
+            event_kind,
+            error,
+            payload,
+            failure_limit,
+            options,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reclaim_running_task_with_options_at(
+        &self,
+        board: &str,
+        task_id: &str,
+        expected_pid: Option<i64>,
+        expected_lock: Option<&str>,
+        outcome: &str,
+        event_kind: &str,
+        error: &str,
+        payload: Value,
+        failure_limit: i64,
+        options: ReclaimOptions,
+        now: i64,
+    ) -> KanbanResult<Option<ReclaimRecord>> {
         let board = validate_board_slug(board)?;
         let error = error.chars().take(500).collect::<String>();
         let mut connection = self.transaction()?;
@@ -823,10 +952,10 @@ impl KanbanStore {
             |row| row.get(0),
         )?;
         let mut auto_blocked = false;
-        if count_failure {
+        if options.count_failure || options.force_block {
             failures = failures.saturating_add(1);
             let limit = failure_limit.max(1);
-            auto_blocked = failures >= limit;
+            auto_blocked = options.force_block || failures >= limit;
             if auto_blocked {
                 transaction.execute(
                     "UPDATE tasks SET status = 'blocked', consecutive_failures = ?1, \
@@ -854,6 +983,11 @@ impl KanbanStore {
                     params![failures, error, board, task_id],
                 )?;
             }
+        } else if options.stamp_error {
+            transaction.execute(
+                "UPDATE tasks SET last_failure_error = ?1 WHERE board = ?2 AND id = ?3",
+                params![error, board, task_id],
+            )?;
         }
         transaction.commit()?;
         Ok(Some(ReclaimRecord {

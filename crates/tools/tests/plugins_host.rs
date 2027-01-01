@@ -686,6 +686,60 @@ async fn worker_tool_cancellation_is_prompt() {
 }
 
 #[tokio::test]
+async fn account_usage_hook_dispatch_is_bounded_and_isolated() {
+    let config = host_state_config("host", &["usage-plugin"]);
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "usage-plugin",
+        "name: usage-plugin\nversion: 1.0\ndescription: usage plugin\n",
+        "def register(ctx):\n    pass\n",
+    );
+    let host = load_host(
+        temp.path(),
+        &config,
+        fake_options(temp.path(), &config, "normal"),
+    )
+    .await;
+    let results = host
+        .fetch_account_usage_hook("plugin-usage", Some("https://plugin.test"), Some("key"))
+        .await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["provider"], "plugin-usage");
+    assert_eq!(results[0]["windows"][0]["label"], "Weekly");
+    assert!(
+        host.fetch_account_usage_hook("plugin-silent", None, None)
+            .await
+            .is_empty()
+    );
+    host.shutdown().await;
+
+    let config = host_state_config("host", &["usage-plugin"]);
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "usage-plugin",
+        "name: usage-plugin\nversion: 1.0\ndescription: usage plugin\n",
+        "def register(ctx):\n    pass\n",
+    );
+    let host = load_host(
+        temp.path(),
+        &config,
+        fake_options(temp.path(), &config, "hook_raise"),
+    )
+    .await;
+    assert!(
+        host.fetch_account_usage_hook("plugin-usage", None, None)
+            .await
+            .is_empty()
+    );
+    assert!(host.diagnostics().iter().any(|diag| {
+        diag.message.contains("fetch_account_usage") && diag.message.contains("hook exploded")
+    }));
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn hook_failures_are_isolated_and_pre_tool_call_fails_closed() {
     let config = host_state_config("host", &["fake"]);
     let temp = write_profile(&config);

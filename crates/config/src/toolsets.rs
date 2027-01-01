@@ -11,6 +11,71 @@ use crate::schema::{Config, Value};
 pub const TOOLSET_PLATFORM_RESTRICTIONS: [(&str, &[&str]); 2] =
     [("discord", &["discord"]), ("discord_admin", &["discord"])];
 
+/// Toolsets that exist only for certain session platforms, mirroring upstream
+/// `tools/toolsets.py::TOOLSET_SESSION_PLATFORMS`. A session on any other platform never
+/// receives the tools of these toolsets (`session_platform_tool_drops`).
+pub const TOOLSET_SESSION_PLATFORMS: [(&str, &[&str]); 2] =
+    [("catalog", &["desktop"]), ("onboarding", &["desktop"])];
+
+/// Toolsets a GUI client adds to its own sessions, never config
+/// (`tools/toolsets.py::CLIENT_SURFACE_TOOLSETS`). Sorted for deterministic fold-in order.
+pub const CLIENT_SURFACE_TOOLSETS: [&str; 3] = ["catalog", "desktop_ui", "project"];
+
+/// The session platforms a platform-gated toolset exists for, or `None` when unrestricted.
+pub fn toolset_session_platforms(name: &str) -> Option<&'static [&'static str]> {
+    TOOLSET_SESSION_PLATFORMS
+        .iter()
+        .find(|(toolset, _)| *toolset == name)
+        .map(|(_, platforms)| *platforms)
+}
+
+/// Whether a platform-gated toolset is available to a session on `platform`.
+pub fn toolset_allowed_for_session_platform(name: &str, platform: &str) -> bool {
+    toolset_session_platforms(name).is_none_or(|allowed| allowed.contains(&platform))
+}
+
+/// Platform-gated toolsets a session on `platform` does not receive
+/// (`tools/toolsets.py::session_platform_tool_drops` at the toolset level).
+pub fn session_gated_toolsets(platform: Option<&str>) -> Vec<&'static str> {
+    let platform = platform.unwrap_or("");
+    TOOLSET_SESSION_PLATFORMS
+        .iter()
+        .filter(|(_, platforms)| !platforms.contains(&platform))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Toolsets `_gui_surface_toolsets` folds into a GUI session: the desktop client gets the
+/// client surface toolsets, every other GUI surface only `project`.
+pub fn gui_surface_toolsets(platform: &str) -> Vec<&'static str> {
+    if platform == "desktop" {
+        CLIENT_SURFACE_TOOLSETS.to_vec()
+    } else {
+        vec!["project"]
+    }
+}
+
+/// Add the client-surface fold-in after config resolution, subtracting
+/// `agent.disabled_toolsets` except for `desktop_ui` (the client's own control surface).
+/// Mirrors `tui_gateway/agent_factory.py::_with_session_toolsets`.
+pub fn fold_gui_surface_toolsets(
+    selection: Vec<String>,
+    platform: &str,
+    disabled: &[String],
+) -> Vec<String> {
+    let mut out = selection;
+    for name in gui_surface_toolsets(platform) {
+        if out.iter().any(|existing| existing == name) {
+            continue;
+        }
+        if name != "desktop_ui" && disabled.iter().any(|item| item == name) {
+            continue;
+        }
+        out.push(name.to_owned());
+    }
+    out
+}
+
 /// The platforms a restricted toolset is available on, or `None` when unrestricted.
 pub fn toolset_platform_restrictions(name: &str) -> Option<&'static [&'static str]> {
     TOOLSET_PLATFORM_RESTRICTIONS
@@ -275,5 +340,62 @@ mod tests {
         assert!(is_platform_meta_toolset("cli", "hermes-cli"));
         assert!(is_platform_meta_toolset("cli", "hermes"));
         assert!(!is_platform_meta_toolset("cli", "hermes-telegram"));
+    }
+
+    #[test]
+    fn session_platform_gates_drop_desktop_only_toolsets() {
+        assert!(toolset_allowed_for_session_platform(
+            "onboarding",
+            "desktop"
+        ));
+        assert!(toolset_allowed_for_session_platform("catalog", "desktop"));
+        assert!(!toolset_allowed_for_session_platform("onboarding", "tui"));
+        assert!(!toolset_allowed_for_session_platform("catalog", "cli"));
+        assert!(toolset_allowed_for_session_platform("project", "cli"));
+        assert_eq!(session_gated_toolsets(Some("desktop")), Vec::<&str>::new());
+        let mut gated = session_gated_toolsets(Some("tui"));
+        gated.sort_unstable();
+        assert_eq!(gated, ["catalog", "onboarding"]);
+        let mut none = session_gated_toolsets(None);
+        none.sort_unstable();
+        assert_eq!(none, ["catalog", "onboarding"]);
+    }
+
+    #[test]
+    fn gui_surface_folding_adds_client_toolsets_and_respects_disabled() {
+        assert_eq!(
+            gui_surface_toolsets("desktop"),
+            ["catalog", "desktop_ui", "project"]
+        );
+        assert_eq!(gui_surface_toolsets("tui"), ["project"]);
+        assert_eq!(
+            fold_gui_surface_toolsets(vec!["coding".to_owned()], "desktop", &[]),
+            ["coding", "catalog", "desktop_ui", "project"]
+        );
+        assert_eq!(
+            fold_gui_surface_toolsets(
+                vec!["coding".to_owned(), "project".to_owned()],
+                "tui",
+                &["project".to_owned()]
+            ),
+            ["coding", "project"]
+        );
+        // desktop_ui is kept even when named in disabled_toolsets.
+        assert_eq!(
+            fold_gui_surface_toolsets(
+                vec!["web".to_owned()],
+                "desktop",
+                &[
+                    "desktop_ui".to_owned(),
+                    "catalog".to_owned(),
+                    "project".to_owned()
+                ]
+            ),
+            ["web", "desktop_ui"]
+        );
+        assert_eq!(
+            fold_gui_surface_toolsets(Vec::new(), "tui", &[]),
+            ["project"]
+        );
     }
 }

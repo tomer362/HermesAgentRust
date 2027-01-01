@@ -34,7 +34,7 @@ use hermes_providers::capabilities::EFFORT_LADDER;
 use hermes_providers::pool::{Pool, Strategy};
 use hermes_providers::{
     catalog, catalog_manifest, catalog_metadata, context_lengths, live_catalog, live_pricing,
-    model_normalize, models_dev, pricing, usage_windows,
+    model_normalize, model_picker_usage, models_dev, pricing, usage_windows,
 };
 use hermes_tools::plugins::PluginHost;
 use serde_json::{Map, Value, json};
@@ -267,9 +267,44 @@ fn row_metadata_fields(
     if pricing.as_object().is_some_and(|map| !map.is_empty()) {
         row.insert("pricing".to_owned(), pricing);
     }
+    let mut raw_pricing = pricing::models_dev_pricing(registry, provider, Some(config));
+    if let Some(live) = live_pricing_rows {
+        for (model, entry) in live {
+            raw_pricing.insert(model.clone(), entry.clone());
+        }
+    }
     let usage = catalog_metadata::usage_summary(root, pool_provider, usage_cache, now);
+    let plan_chrome = if catalog::normalize_provider(provider) == "nous" {
+        usage
+            .as_ref()
+            .and_then(|usage| usage.get("plan_usage"))
+            .and_then(|plan_usage| {
+                model_picker_usage::decorate_plan_usage(plan_usage, models, &raw_pricing)
+            })
+    } else {
+        None
+    };
     if let Some(usage) = &usage {
-        row.insert("usage".to_owned(), usage.clone());
+        let mut usage = usage.clone();
+        if let Some(chrome) = &plan_chrome
+            && let Some(object) = usage.as_object_mut()
+        {
+            object.insert("plan_usage".to_owned(), chrome.plan_usage.clone());
+        }
+        row.insert("usage".to_owned(), usage);
+    }
+    if let Some(chrome) = &plan_chrome {
+        row.insert("plan_usage".to_owned(), chrome.plan_usage.clone());
+        row.insert(
+            "usage_free_models".to_owned(),
+            json!(chrome.usage_free_models),
+        );
+        row.insert(
+            "usage_multipliers".to_owned(),
+            json!(chrome.usage_multipliers),
+        );
+        row.insert("usage_basis".to_owned(), Value::Null);
+        row.insert("usage_basis_name".to_owned(), Value::Null);
     }
     let has_plan_usage = usage
         .as_ref()
@@ -301,12 +336,14 @@ pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -
     let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
     let now = now_epoch();
     let live = collect_live_pricing_for_dashboard(root, &config, now, refresh).await;
-    let payload = model_options_payload_full_with_live(
+    let policy_allowed = state.dashboard.nous_policy_allowlist().allowed_ids(root);
+    let payload = model_options_payload_full_with_live_and_policy(
         root,
         include_unconfigured,
         explicit_only,
         refresh,
         &live,
+        policy_allowed.as_ref(),
     );
     if !refresh {
         if let Some(prewarmer) = state.dashboard.pricing_prewarmer() {
@@ -459,6 +496,28 @@ pub(super) fn model_options_payload_full_with_live(
         std::collections::BTreeMap<String, pricing::PricingEntry>,
     >,
 ) -> Value {
+    model_options_payload_full_with_live_and_policy(
+        root,
+        include_unconfigured,
+        explicit_only,
+        refresh,
+        live_pricing_rows,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn model_options_payload_full_with_live_and_policy(
+    root: &Path,
+    include_unconfigured: bool,
+    explicit_only: bool,
+    refresh: bool,
+    live_pricing_rows: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, pricing::PricingEntry>,
+    >,
+    nous_policy_allowed: Option<&std::collections::BTreeSet<String>>,
+) -> Value {
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
     let credential_is_set = |name: &str| {
         profile_env
@@ -537,10 +596,23 @@ pub(super) fn model_options_payload_full_with_live(
             models =
                 models_dev::merge_provider_catalog(&registry, entry.slug, &models, Some(&config));
         }
+        if entry.slug == "nous"
+            && let Some(allowed) = nous_policy_allowed
+        {
+            models = live_pricing::restrict_to_nous_policy(&models, Some(allowed), true);
+            let kept: std::collections::BTreeSet<&str> =
+                models.iter().map(String::as_str).collect();
+            model_descriptions.retain(|id, _| kept.contains(id.as_str()));
+        }
         let default_model = {
             let configured = catalog::default_model_for_provider(entry.slug);
             if configured.is_empty() {
                 models.first().cloned().unwrap_or_default()
+            } else if entry.slug == "nous"
+                && nous_policy_allowed.is_some()
+                && !models.iter().any(|model| model == &configured)
+            {
+                catalog::pick_silent_default_model(&models, entry.slug)
             } else {
                 configured
             }
@@ -762,6 +834,11 @@ pub(super) async fn recommended_default(State(state): State<GatewayState>, uri: 
         models = models_dev::list_provider_models(&registry, &slug, Some(&config));
     } else {
         models = models_dev::merge_provider_catalog(&registry, &slug, &models, Some(&config));
+    }
+    if slug == "nous"
+        && let Some(allowed) = state.dashboard.nous_policy_allowlist().allowed_ids(root)
+    {
+        models = live_pricing::restrict_to_nous_policy(&models, Some(&allowed), true);
     }
     let model = if !models.is_empty() {
         catalog::pick_silent_default_model(&models, &slug)
