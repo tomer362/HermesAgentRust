@@ -12,15 +12,18 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use hermes_config::profiles::Profiles;
-use hermes_sqlite::{KanbanActor, KanbanStore, Task, TaskQuery};
+use hermes_sqlite::{KanbanActor, KanbanStore, ReclaimOptions, Task, TaskQuery};
 use hermes_tools::Toolset;
 use hermes_tools::mcp::McpSelection;
 use serde_json::json;
 
 use crate::kanban_supervision::{
-    DEFAULT_CRASH_GRACE_SECONDS, DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, UnavailableProcessProbe,
-    WorkerProcessProbe, crash_payload, is_running_worker_alive, respawn_guard_reason,
-    worker_fingerprint,
+    DEFAULT_CRASH_GRACE_SECONDS, DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_ROTATE_BYTES,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, MemoryPressure, MemorySample,
+    PROTOCOL_VIOLATION_FAILURE_LIMIT, UnavailableProcessProbe, WorkerProcessProbe,
+    classify_memory_pressure, classify_worker_exit, crash_payload, derive_default_max_in_progress,
+    is_running_worker_alive, read_worker_log_exit_code, respawn_guard_reason, rotate_worker_log,
+    sample_system_memory, worker_fingerprint, worker_log_path,
 };
 
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
@@ -68,6 +71,8 @@ pub struct LocalCommandWorkerRunner {
     program: PathBuf,
     /// The dispatching profile's directory; workers resolve their own profile beside it.
     profile_root: PathBuf,
+    log_rotate_bytes: u64,
+    log_backup_count: u32,
 }
 
 impl LocalCommandWorkerRunner {
@@ -75,7 +80,16 @@ impl LocalCommandWorkerRunner {
         Self {
             program: program.into(),
             profile_root: profile_root.to_owned(),
+            log_rotate_bytes: DEFAULT_LOG_ROTATE_BYTES,
+            log_backup_count: DEFAULT_LOG_BACKUP_COUNT,
         }
+    }
+
+    /// Override worker log rotation thresholds (tests/config).
+    pub fn with_log_rotation(mut self, max_bytes: u64, backup_count: u32) -> Self {
+        self.log_rotate_bytes = max_bytes;
+        self.log_backup_count = backup_count;
+        self
     }
 
     pub fn current_exe(profile_root: &Path) -> Result<Self, String> {
@@ -125,22 +139,23 @@ fn worker_toolsets(config: &str) -> Result<Vec<Toolset>, String> {
 const WORKER_DEFAULT_TOOLSETS: [Toolset; 3] =
     [Toolset::FILE, Toolset::TERMINAL, Toolset::CODE_EXECUTION];
 
-/// Append-only worker log at `<kanban home>/kanban[/boards/<board>]/logs/<task>.log`.
-fn open_worker_log(request: &WorkerSpawnRequest) -> Result<File, String> {
+/// Append-only, size-rotated worker log at
+/// `<kanban home>/kanban[/boards/<board>]/logs/<task>.log`.
+fn open_worker_log(
+    request: &WorkerSpawnRequest,
+    max_bytes: u64,
+    backup_count: u32,
+) -> Result<File, String> {
     let db_path = request
         .env
         .get("HERMES_KANBAN_DB")
         .map(Path::new)
         .ok_or("worker request has no Kanban database")?;
-    let mut logs = db_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("kanban");
-    if request.board != hermes_sqlite::DEFAULT_BOARD {
-        logs = logs.join("boards").join(&request.board);
+    let path = worker_log_path(db_path, &request.board, &request.task.id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create worker logs: {error}"))?;
     }
-    let logs = logs.join("logs");
-    std::fs::create_dir_all(&logs).map_err(|error| format!("create worker logs: {error}"))?;
+    let _ = rotate_worker_log(&path, max_bytes, backup_count);
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -149,7 +164,7 @@ fn open_worker_log(request: &WorkerSpawnRequest) -> Result<File, String> {
         options.mode(0o600);
     }
     options
-        .open(logs.join(format!("{}.log", request.task.id)))
+        .open(path)
         .map_err(|error| format!("open worker log: {error}"))
 }
 
@@ -173,7 +188,7 @@ impl KanbanWorkerRunner for LocalCommandWorkerRunner {
             &hermes_tools::mcp::try_load_servers(&profile.path)
                 .map_err(|error| format!("read assignee mcp_servers: {error}"))?,
         );
-        let log = open_worker_log(&request)?;
+        let log = open_worker_log(&request, self.log_rotate_bytes, self.log_backup_count)?;
         let errors = log
             .try_clone()
             .map_err(|error| format!("open worker log: {error}"))?;
@@ -252,6 +267,15 @@ pub struct DispatchSettings {
     pub respawn_guard: bool,
     pub crash_grace_seconds: i64,
     pub rate_limit_cooldown_seconds: i64,
+    /// Host-level concurrency cap across every board; falls back to the memory-derived
+    /// default when `memory_guard` is enabled and this is unset.
+    pub max_in_progress: Option<usize>,
+    /// Enable live memory-pressure guard and memory-derived cap (production hosts).
+    pub memory_guard: bool,
+    /// Deterministic memory sample for tests; production samples `/proc/meminfo`.
+    pub memory_sample: Option<MemorySample>,
+    /// Per-home claim allowlist (`kanban.dispatch_profiles`); `Some(empty)` claims nothing.
+    pub dispatch_profiles: Option<Vec<String>>,
 }
 
 impl Default for DispatchSettings {
@@ -273,6 +297,10 @@ impl Default for DispatchSettings {
             respawn_guard: false,
             crash_grace_seconds: DEFAULT_CRASH_GRACE_SECONDS,
             rate_limit_cooldown_seconds: DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
+            max_in_progress: None,
+            memory_guard: false,
+            memory_sample: None,
+            dispatch_profiles: None,
         }
     }
 }
@@ -293,6 +321,10 @@ pub struct DispatchReport {
     pub timed_out: Vec<String>,
     pub extended_claims: Vec<String>,
     pub respawn_guarded: Vec<(String, String)>,
+    pub rate_limited: Vec<String>,
+    pub protocol_violations: Vec<String>,
+    pub skipped_profile_not_allowed: Vec<String>,
+    pub memory_pressure: Option<String>,
     pub skipped_locked: bool,
 }
 
@@ -330,6 +362,22 @@ impl DispatchReport {
             } else {
                 ""
             }
+        ) + &format!(
+            "{}{}{}",
+            if self.rate_limited.is_empty() {
+                String::new()
+            } else {
+                format!(" rate_limited={}", self.rate_limited.len())
+            },
+            if self.protocol_violations.is_empty() {
+                String::new()
+            } else {
+                format!(" protocol_violations={}", self.protocol_violations.len())
+            },
+            self.memory_pressure
+                .as_deref()
+                .map(|pressure| format!(" memory_pressure={pressure}"))
+                .unwrap_or_default()
         )
     }
 }
@@ -387,6 +435,9 @@ fn worker_prompt(store: &KanbanStore, task: &Task) -> Result<String, String> {
             "GOAL MODE: keep working until the acceptance criteria are satisfied and include concrete evidence in your final handoff. Completion and review handoffs are checked by the goal judge when one is available.\n",
         );
     }
+    if !task.skills.is_empty() {
+        prompt.push_str(&format!("Force-load skills: {}\n", task.skills.join(", ")));
+    }
     prompt.push_str("\n--- Task ---\n");
     prompt.push_str(&context);
     prompt.push('\n');
@@ -433,6 +484,9 @@ fn worker_env(
         if let Some(turns) = task.goal_max_turns {
             env.insert("HERMES_KANBAN_GOAL_MAX_TURNS".to_owned(), turns.to_string());
         }
+    }
+    if !task.skills.is_empty() {
+        env.insert("HERMES_KANBAN_SKILLS".to_owned(), task.skills.join(","));
     }
     env
 }
@@ -489,6 +543,26 @@ pub async fn dispatch_tick_with_probe(
     if board.is_empty() {
         return Err("board slug is required".to_owned());
     }
+    let memory_sample = if settings.memory_guard {
+        settings
+            .memory_sample
+            .clone()
+            .unwrap_or_else(sample_system_memory)
+    } else {
+        MemorySample::default()
+    };
+    let memory_pressure = if settings.memory_guard {
+        classify_memory_pressure(&memory_sample)
+    } else {
+        MemoryPressure::Unknown
+    };
+    let effective_max_in_progress = settings.max_in_progress.or_else(|| {
+        if settings.memory_guard {
+            derive_default_max_in_progress(&memory_sample)
+        } else {
+            None
+        }
+    });
     let mut extended_claims = Vec::new();
     if settings.extend_live_worker_claims {
         for worker in store
@@ -533,6 +607,8 @@ pub async fn dispatch_tick_with_probe(
     let mut crashed = Vec::new();
     let mut timed_out = Vec::new();
     let mut auto_blocked = Vec::new();
+    let mut rate_limited = Vec::new();
+    let mut protocol_violations = Vec::new();
     if settings.reap_dead_workers || settings.enforce_max_runtime {
         for worker in store
             .running_workers_for_supervision(board)
@@ -547,27 +623,127 @@ pub async fn dispatch_tick_with_probe(
                     now.saturating_sub(started) >= settings.crash_grace_seconds.max(0)
                 })
             {
-                let error = format!(
-                    "worker pid {pid} exited without completing the task (no completion handoff)"
-                );
-                let payload = crash_payload(&worker, now);
+                let exit_code = read_worker_log_exit_code(store.path(), board, &worker.task_id);
+                let classified = classify_worker_exit(pid, worker.claim_lock.as_deref(), exit_code);
+                let mut payload = crash_payload(&worker, now);
+                if let Some(object) = payload.as_object_mut() {
+                    if let Some(code) = classified.code {
+                        object.insert("exit_code".to_owned(), json!(code));
+                    }
+                    let exit_kind = match classified.kind {
+                        crate::kanban_supervision::WorkerExitKind::Unknown => "unknown",
+                        crate::kanban_supervision::WorkerExitKind::CleanExit => "clean_exit",
+                        crate::kanban_supervision::WorkerExitKind::RateLimited => "rate_limited",
+                        crate::kanban_supervision::WorkerExitKind::TerminalProvider => {
+                            "terminal_provider"
+                        }
+                        crate::kanban_supervision::WorkerExitKind::NonzeroExit => "nonzero_exit",
+                        crate::kanban_supervision::WorkerExitKind::Signaled => "signaled",
+                    };
+                    if classified.code.is_some() {
+                        object.insert("exit_kind".to_owned(), json!(exit_kind));
+                    }
+                    if classified.protocol_violation {
+                        object.insert("protocol_violation".to_owned(), json!(true));
+                    }
+                    if classified.terminal_provider {
+                        object.insert("terminal_provider".to_owned(), json!(true));
+                    }
+                }
+                let (options, limit, outcome, event_kind) = if classified.protocol_violation {
+                    let prior = store
+                        .protocol_violation_streak(board, &worker.task_id)
+                        .map_err(|error| error.to_string())?;
+                    let streak = prior + 1;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("protocol_violations".to_owned(), json!(streak));
+                        object.insert(
+                            "protocol_violation_limit".to_owned(),
+                            json!(PROTOCOL_VIOLATION_FAILURE_LIMIT),
+                        );
+                    }
+                    if streak >= PROTOCOL_VIOLATION_FAILURE_LIMIT {
+                        (
+                            ReclaimOptions {
+                                count_failure: true,
+                                force_block: true,
+                                stamp_error: true,
+                            },
+                            PROTOCOL_VIOLATION_FAILURE_LIMIT,
+                            "crashed",
+                            "protocol_violation",
+                        )
+                    } else {
+                        (
+                            ReclaimOptions {
+                                count_failure: false,
+                                force_block: false,
+                                stamp_error: true,
+                            },
+                            PROTOCOL_VIOLATION_FAILURE_LIMIT,
+                            "crashed",
+                            "protocol_violation",
+                        )
+                    }
+                } else if classified.rate_limited {
+                    (
+                        ReclaimOptions {
+                            count_failure: false,
+                            force_block: false,
+                            stamp_error: true,
+                        },
+                        settings.failure_limit,
+                        "rate_limited",
+                        "rate_limited",
+                    )
+                } else if classified.terminal_provider {
+                    (
+                        ReclaimOptions {
+                            count_failure: true,
+                            force_block: true,
+                            stamp_error: true,
+                        },
+                        1,
+                        "crashed",
+                        "crashed",
+                    )
+                } else {
+                    (
+                        ReclaimOptions {
+                            count_failure: true,
+                            force_block: false,
+                            stamp_error: true,
+                        },
+                        settings.failure_limit,
+                        "crashed",
+                        "crashed",
+                    )
+                };
                 if let Some(record) = store
-                    .reclaim_running_task_at(
+                    .reclaim_running_task_with_options_at(
                         board,
                         &worker.task_id,
                         Some(pid),
                         worker.claim_lock.as_deref(),
-                        "crashed",
-                        "crashed",
-                        &error,
+                        outcome,
+                        event_kind,
+                        &classified.error,
                         payload,
-                        settings.failure_limit,
-                        true,
+                        limit,
+                        options,
                         now,
                     )
                     .map_err(|error| error.to_string())?
                 {
-                    crashed.push(worker.task_id.clone());
+                    if classified.rate_limited {
+                        rate_limited.push(worker.task_id.clone());
+                    }
+                    if classified.protocol_violation {
+                        protocol_violations.push(worker.task_id.clone());
+                    }
+                    if !classified.rate_limited {
+                        crashed.push(worker.task_id.clone());
+                    }
                     if record.auto_blocked {
                         auto_blocked.push(worker.task_id.clone());
                     }
@@ -632,13 +808,35 @@ pub async fn dispatch_tick_with_probe(
         timed_out,
         extended_claims,
         auto_blocked,
+        rate_limited,
+        protocol_violations,
         ..DispatchReport::default()
     };
 
     let running = store
         .count_running_tasks(board)
         .map_err(|error| error.to_string())?;
-    let spawn_budget = settings.max_spawn.map(|cap| cap.saturating_sub(running));
+    let mut spawn_budget = settings.max_spawn.map(|cap| cap.saturating_sub(running));
+    if let Some(cap) = effective_max_in_progress
+        && cap > 0
+    {
+        let total_running = store
+            .count_running_tasks_all_boards()
+            .map_err(|error| error.to_string())?;
+        if total_running >= cap {
+            return Ok(report);
+        }
+        let remaining = cap - total_running;
+        spawn_budget = Some(spawn_budget.map_or(remaining, |budget| budget.min(remaining)));
+    }
+    if memory_pressure == MemoryPressure::Critical {
+        report.memory_pressure = Some("critical".to_owned());
+        return Ok(report);
+    }
+    if memory_pressure == MemoryPressure::Elevated {
+        report.memory_pressure = Some("elevated".to_owned());
+        spawn_budget = Some(spawn_budget.map_or(1, |budget| budget.min(1)));
+    }
     if spawn_budget == Some(0) {
         return Ok(report);
     }
@@ -699,6 +897,14 @@ pub async fn dispatch_tick_with_probe(
             }
             task.assignee = default_assignee.to_owned();
         }
+        if let Some(allowed) = settings.dispatch_profiles.as_ref()
+            && !allowed
+                .iter()
+                .any(|profile| profile.trim().eq_ignore_ascii_case(task.assignee.trim()))
+        {
+            report.skipped_profile_not_allowed.push(task.id.clone());
+            continue;
+        }
         if let Some(cap) = settings.max_in_progress_per_profile
             && cap > 0
         {
@@ -754,7 +960,7 @@ pub async fn dispatch_tick_with_probe(
                 continue;
             }
         };
-        let claimed = match store.task_for_dispatch(board, &task.id) {
+        let mut claimed = match store.task_for_dispatch(board, &task.id) {
             Ok(task) => task,
             Err(error) => {
                 let record = store
@@ -776,6 +982,9 @@ pub async fn dispatch_tick_with_probe(
                 continue;
             }
         };
+        if task.status == "review" && !claimed.skills.iter().any(|skill| skill == "sdlc-review") {
+            claimed.skills.push("sdlc-review".to_owned());
+        }
         let prompt = match worker_prompt(store, &claimed) {
             Ok(prompt) => prompt,
             Err(error) => {

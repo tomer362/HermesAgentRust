@@ -123,6 +123,55 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
   - `--clone`/`--clone-from --sync-imports` copies `import-sync.json` (external agent-tree
     pointer, never a link to the source profile).
 
+### Interactive setup offer, `hermes import-agent` and `--sync`
+
+- `crates/cli/src/migrate_agent_setup.rs` (port of `setup_agent_import.py`'s interactive offer):
+  - bare `hermes migrate` on a TTY now shows the "Coming from another agent?" offer with the
+    detected sources, `Import your setup from <labels>?` yes/no prompt (76-column context
+    description), an all-checked multi-source checklist, the catalog-plugin install/enable step,
+    and per-pick preview/import; non-TTY sessions keep the detected-sources report unchanged;
+  - `hermes setup`'s full wizard runs the same offer before its model section when the console is
+    a TTY;
+  - terminal prompts, plugin presence/install/enable/update and per-source import are injectable
+    traits (`SetupTerminal`, `PluginInstaller`, `ImportRunner`), so tests record the exact
+    dialogue/side effects without a TTY, network install or child process;
+  - catalog failures print upstream's `The 'agent-importers' plugin could not be installed/enabled`
+    warning and skip imports; an import exiting `2` (plugin predates the importer) triggers one
+    `hermes plugins update agent-importers` retry; the offer returns the comma-joined labels whose
+    import changed `config.yaml` or `.env` (OpenClaw setup picks pass `--migrate-secrets`).
+- `crates/cli/src/main.rs` exposes `hermes import-agent [<agent>]` with `--source`, `--dry-run`,
+  `--overwrite`, `-y/--yes`, `--migrate-secrets`, `--activate-routines`, `--bot <name>`,
+  `--sync` and hidden `--from-setup`; without an agent it runs the single detected source or
+  reports the candidates, and no detected source prints the named commands.
+- `crates/cli/src/migrate_agent_sync.rs` ports `hermes import-agent --sync`:
+  - reads `import-sync.json` (sorted agent keys, optional agent filter), compares the freshly
+    computed source digest against the recorded digest, skips unchanged sources and previews +
+    applies changed ones prompt-free; `--dry-run` previews without writing;
+  - `skill_digests` are recorded in the manifest alongside `imported_skills`; sync refreshes a
+    previously imported skill in place only while its destination still matches the recorded
+    digest, so user-created/modified skills keep normal conflict semantics (`--overwrite` forces).
+
+### OpenBot database import (`openbot.db`)
+
+- `crates/cli/src/migrate_openbot_db.rs` reads the OpenBot desktop database read-only
+  (`SQLITE_OPEN_READ_ONLY`, with a scratch-copy fallback deleted after the read when a live
+  lock/WAL blocks it), discovering tables/columns from `sqlite_master` with column aliases and a
+  10k-row per-table bound:
+  - `agents` descriptions/instructions become `SOUL.md` (or memory when already set), memories and
+    user facts map to `MEMORY.md`/`USER.md`, and `mcpServers`/`mcp_servers` maps go through the
+    existing secret-stripping MCP sanitizer;
+  - `routines`/`schedules` rows (JSON schedules, flat cron/expr/interval/interval_minutes/every
+    columns, timezone, agent association) become paused cron jobs or active with
+    `--activate-routines`, with source-specific paused reason; unscheduled routines warn; `--bot`
+    filters DB agents/routines and workspace directories;
+  - chat/message tables are counted and reported as staying in OpenBot (never imported); a
+    malformed database warns when a workspace is present and errors when it is the only source;
+  - `OpenBotStore` is the injectable SQLite seam; `build_openbot_with_store` lets unit tests feed
+    an in-memory state without a database file.
+- `crates/cli/src/migrate_agent.rs`'s `build_openbot` combines `Agents/` workspaces and
+  `openbot.db` (accepting a profile root directory, an `Agents/` directory, or an explicit
+  `openbot.db` path) through that store.
+
 ### Agent import migration (`hermes migrate`)
 
 - `crates/cli/src/migrate_agent.rs` (bounded local port of `setup_agent_import.py`,
@@ -155,8 +204,10 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
   - Grok Bot imports instructions/role, memories/user facts, MCP servers, inline skill file
     bundles or local skill paths, refuses credential-looking export keys, and warns about
     unported routines;
-  - OpenBot imports agent workspace personas/memories/skills/MCP config and reports database-only
-    sources as unsupported;
+  - OpenBot imports workspace personas/memories/skills/MCP config and `openbot.db` agents,
+    memories, user facts, MCP config and scheduled routines (read-only database, `--bot`
+    filtering, paused/activated cron jobs with timezone; chats reported as staying in OpenBot,
+    unscheduled routines warned);
   - MCP entries from every importer strip secret-looking env/header names (`*_TOKEN`, `*_SECRET`,
     `*_API_KEY`, `Authorization`, cookies, passwords, ...) and list them in the preview/report;
     conflicts skip by default and replace with `--overwrite`.
@@ -180,7 +231,18 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - `crates/cli/tests/migrate_agent_cli.rs`: bare source detection, Claude Code / Codex / Cursor
   dry-run + apply + conflicts/overwrite + sync manifests, OpenClaw mappings/secret gating plus
   SecretRef/template resolution, allowlist, TTS and auth-profile metadata, Grok Bot credential
-  refusal and scheduled/event routine import (paused + activated), OpenBot workspace import.
+  refusal and scheduled/event routine import (paused + activated), OpenBot workspace import and
+  `openbot.db` agents/memories/MCP/routine/chat-notice import with `--bot` filtering and
+  `--activate-routines`.
+- `crates/cli/tests/migrate_agent_import_cli.rs`: `hermes import-agent` preview/apply, `--sync`
+  unchanged skip, dry-run preview, memory merge + imported skill refresh, user-modified skill
+  preservation, missing manifest/filter and bare single-source/none detection.
+- `crates/cli/src/migrate_agent_setup.rs` unit tests: single/multi-source offer dialogue,
+  description/checklist wiring, decline, refused-enable warning, exit-2 update retry and
+  config/env change reporting through fake terminal/installer/runner seams.
+- `crates/cli/src/migrate_openbot_db.rs` unit tests: schema alias discovery, memories/MCP/
+  schedule mapping, read-only non-mutation and malformed database error; `migrate_agent.rs` unit
+  test for the injected `OpenBotStore` seam.
 - `crates/cli/tests/profile_provision_cli.rs`: launch credential mirroring, `--isolated-auth`,
   `--no-credentials` and clone refusal.
 - `crates/cli/tests/migrate_cli.rs`: updated bare `migrate` expectation (detection report).
@@ -204,12 +266,12 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - Config migration for library-only callers that bypass the CLI (for example dashboard unit tests
   constructing `Profiles` directly) requires the host process to install the migrator hook;
   `--clone-all` snapshots stay unmigrated by design.
-- Agent importer gaps: OpenBot SQLite database imports and chat/schedule state are not ported
-  (workspace directories work); OpenClaw custom provider catalogs, messaging allowlists and some
+- Agent importer gaps: OpenClaw custom provider catalogs, messaging allowlists and some
   platform-specific fields beyond the mapped tokens/allowlisted env keys, TTS asset copying,
-  archives, and pre-migration backup archives are not fully mapped; bare `hermes migrate` with a
-  terminal reports detected sources instead of running the interactive multi-select setup offer;
-  the plugin's `hermes import-agent` command, `--sync`, and catalog plugin install path remain
-  outside this slice (only `import-sync.json` registration/carry-over is implemented).
+  archives, and pre-migration backup archives are not fully mapped; OpenBot event/trigger
+  routines without a schedule are warned/skipped and chats/provider accounts stay in OpenBot
+  (per upstream docs); `hermes import-agent` without an agent reports multiple detected sources
+  instead of prompting for one, and `--sync` refreshes skills in place only for manifests that
+  carry `skill_digests` (older manifests keep conflict semantics).
 - Profile transfer archive export remains the existing in-memory tar.gz implementation (1 GiB /
-  100k member caps, no Windows read-only/NTFS junction cleanup).
+  100k member caps, no Windows read-only/NTFS junction cleanup seams).

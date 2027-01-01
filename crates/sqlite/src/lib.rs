@@ -143,7 +143,7 @@ pub use kanban::{
     MAX_ATTACHMENT_BYTES, NewTask, RequestChangesOutcome, ReviewInput, Run, Task, TaskQuery,
     VALID_BLOCK_KINDS, VALID_STATUSES, VALID_WORKSPACE_KINDS,
 };
-pub use kanban_dispatch::{ReclaimRecord, RunningWorker, SpawnFailureRecord};
+pub use kanban_dispatch::{ReclaimOptions, ReclaimRecord, RunningWorker, SpawnFailureRecord};
 pub use kanban_notify::{NOTIFY_DELIVERY_MODES, NewNotifySub, NotifyEventClaim, NotifySub};
 pub use kanban_workspace::{
     GitOutput, GitRunner, SystemGitRunner, is_managed_scratch_path, managed_workspace_roots,

@@ -232,20 +232,45 @@ fn resolve_worktree_workspace(
     git: &dyn GitRunner,
     task: &Task,
     board: &str,
+    board_default_workdir: Option<&str>,
 ) -> KanbanResult<PathBuf> {
     let branch_name = format!("wt/{}", task.id);
-    let Some(raw) = task.workspace_path.as_deref() else {
+    let Some(raw) = task
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            board_default_workdir
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+    else {
         return Err(KanbanError::Invalid(format!(
             "task {} has workspace_kind=worktree but no workspace_path, and board {board:?} has no default_workdir set. Set a board default workdir (a git repo) or create the task with --workspace worktree:<absolute-repo-path>.",
             task.id
         )));
     };
-    let requested = PathBuf::from(raw.trim());
+    let requested = PathBuf::from(raw);
     if !requested.is_absolute() {
         return Err(KanbanError::Invalid(format!(
             "task {} has non-absolute worktree path {raw:?}; use an absolute path",
             task.id
         )));
+    }
+    if let Some(repo_root) = git_toplevel(git, &requested)
+        && canonical_loose(&repo_root) == canonical_loose(&requested)
+    {
+        let anchored = repo_root.join(".worktrees").join(&task.id);
+        ensure_git_worktree(git, &repo_root, &anchored, &branch_name)?;
+        return Ok(canonical_loose(&anchored));
+    }
+    if task.workspace_path.is_none()
+        && let Some(repo_root) = git_toplevel(git, &requested)
+    {
+        let anchored = repo_root.join(".worktrees").join(&task.id);
+        ensure_git_worktree(git, &repo_root, &anchored, &branch_name)?;
+        return Ok(canonical_loose(&anchored));
     }
     let requested_resolved = canonical_loose(&requested);
     if requested.exists() && is_linked_worktree_checkout(git, &requested) {
@@ -480,6 +505,150 @@ pub fn remove_worktree_if_clean(git: &dyn GitRunner, task_id: &str, path: &Path)
     true
 }
 
+/// Absolute paths mentioned in completion prose that live inside the scratch workspace and
+/// exist as files. Legacy workers named deliverables only in prose; discovering them before
+/// cleanup keeps the files deliverable.
+fn prose_artifact_paths(prose: &[&str], workspace: &Path) -> Vec<String> {
+    let prefix = workspace.to_string_lossy().into_owned();
+    if prefix.trim().is_empty() {
+        return Vec::new();
+    }
+    let text = prose
+        .iter()
+        .filter(|part| !part.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut discovered: Vec<String> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = text[search_from..].find(&prefix) {
+        let start = search_from + relative;
+        let after = start + prefix.len();
+        let mut end = after;
+        for (offset, ch) in text[after..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '`' | '"' | '\'' | '<' | '>') {
+                break;
+            }
+            end = after + offset + ch.len_utf8();
+        }
+        search_from = end.max(after);
+        let raw = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+        if raw.len() <= prefix.len() {
+            continue;
+        }
+        let candidate = PathBuf::from(raw);
+        if candidate.is_file() && !discovered.iter().any(|existing| existing == raw) {
+            discovered.push(raw.to_owned());
+        }
+        if search_from >= text.len() {
+            break;
+        }
+    }
+    discovered
+}
+
+/// Recursively remove a directory without ever following symlinks: symlink children are
+/// unlinked as links, never traversed. Bounds depth to avoid pathological trees.
+fn remove_tree_nofollow(path: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > 64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workspace directory nesting exceeds safety limit",
+        ));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return fs::remove_file(path);
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let child_meta = fs::symlink_metadata(&child)?;
+        if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+            let _ = fs::remove_file(&child);
+        } else {
+            remove_tree_nofollow(&child, depth + 1)?;
+        }
+    }
+    fs::remove_dir(path)
+}
+
+/// Sibling board databases under the same Hermes home (`kanban.db` plus
+/// `kanban/boards/<slug>/kanban.db`), excluding the current store.
+fn sibling_board_db_paths(current_db: &Path) -> Vec<PathBuf> {
+    let current = canonical_loose(current_db);
+    let mut home = current_db
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if current_db.file_name().and_then(|name| name.to_str()) == Some("kanban.db") {
+        let board_dir = current_db.parent();
+        let boards_dir = board_dir.and_then(Path::parent);
+        let kanban_dir = boards_dir.and_then(Path::parent);
+        if boards_dir
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("boards")
+            && kanban_dir
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                == Some("kanban")
+            && let Some(profile_root) = kanban_dir.and_then(Path::parent)
+        {
+            home = profile_root.to_path_buf();
+        }
+    }
+    let mut candidates = vec![home.join("kanban.db")];
+    let boards_root = home.join("kanban").join("boards");
+    if let Ok(entries) = fs::read_dir(&boards_root) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if child.is_dir() {
+                candidates.push(child.join("kanban.db"));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let resolved = canonical_loose(&path);
+        if resolved == current || !seen.insert(resolved) {
+            continue;
+        }
+        found.push(path);
+    }
+    found
+}
+
+fn board_db_uses_workspace(db_file: &Path, key: &Path) -> Result<bool, String> {
+    let connection = rusqlite::Connection::open_with_flags(
+        db_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut statement = connection
+        .prepare(
+            "SELECT workspace_path FROM tasks WHERE workspace_path IS NOT NULL              AND status NOT IN ('done', 'archived', 'failed', 'cancelled')",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    for raw in rows {
+        let raw = raw.map_err(|error| error.to_string())?;
+        if canonical_loose(Path::new(&raw)) == key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl KanbanStore {
     fn workspaces_root_default(&self, board: &str) -> PathBuf {
         if let Ok(override_root) = std::env::var("HERMES_KANBAN_WORKSPACES_ROOT")
@@ -573,7 +742,10 @@ impl KanbanStore {
                 }
                 candidate
             }
-            "worktree" => resolve_worktree_workspace(git, &task, &board)?,
+            "worktree" => {
+                let board_default = self.board_default_workdir(&board)?;
+                resolve_worktree_workspace(git, &task, &board, board_default.as_deref())?
+            }
             other => {
                 return Err(KanbanError::Invalid(format!(
                     "unknown workspace_kind: {other}"
@@ -597,30 +769,60 @@ impl KanbanStore {
         task: &Task,
         metadata: Option<&Value>,
         attachments_root: Option<&Path>,
+        prose: &[&str],
     ) -> KanbanResult<PreparedArtifacts> {
         let mut guard = StagedCopiesGuard::new();
-        let Some(raw_artifacts) = metadata
+        let roots = managed_workspace_roots(self.path(), board);
+        let scratch_raw = if task.workspace_kind == "scratch" {
+            task.workspace_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|workspace| is_managed_scratch_path(workspace, &roots))
+        } else {
+            None
+        };
+        let scratch_workspace = scratch_raw.map(canonical_loose);
+        let mut effective_metadata = metadata.cloned();
+        if let Some(workspace) = scratch_raw {
+            let discovered = prose_artifact_paths(prose, workspace);
+            if !discovered.is_empty() {
+                let mut updated = effective_metadata
+                    .clone()
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                let existing = updated
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut merged = existing;
+                let mut seen: HashSet<String> = merged
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                for path in discovered {
+                    if seen.insert(path.clone()) {
+                        merged.push(json!(path));
+                    }
+                }
+                updated.insert("artifacts".to_owned(), Value::Array(merged));
+                effective_metadata = Some(Value::Object(updated));
+            }
+        }
+        let Some(raw_artifacts) = effective_metadata
+            .as_ref()
             .and_then(|value| value.get("artifacts"))
             .and_then(Value::as_array)
         else {
             return Ok(PreparedArtifacts {
-                metadata: metadata.cloned(),
+                metadata: effective_metadata,
                 rows: Vec::new(),
                 artifact_paths: Vec::new(),
                 guard,
             });
         };
-        let mut updated_metadata = metadata.cloned();
-        let roots = managed_workspace_roots(self.path(), board);
-        let scratch_workspace = if task.workspace_kind == "scratch" {
-            task.workspace_path
-                .as_deref()
-                .map(Path::new)
-                .filter(|workspace| is_managed_scratch_path(workspace, &roots))
-                .map(canonical_loose)
-        } else {
-            None
-        };
+        let mut updated_metadata = effective_metadata.clone();
         let root_dir = attachments_root
             .map(Path::to_path_buf)
             .unwrap_or_else(|| Self::attachments_root_for(self.path()))
@@ -661,6 +863,19 @@ impl KanbanStore {
                 )));
             }
             let resolved_source = canonical_loose(&path);
+            if let Some(workspace) = scratch_raw {
+                let lexical_source = absolute_lexical(&path);
+                let lexical_workspace = absolute_lexical(workspace);
+                let lexical_in_scratch = lexical_source.starts_with(&lexical_workspace);
+                let resolved_in_scratch = scratch_workspace
+                    .as_ref()
+                    .is_some_and(|resolved| resolved_source.starts_with(resolved));
+                if lexical_in_scratch && !resolved_in_scratch {
+                    return Err(KanbanError::Invalid(format!(
+                        "artifact path escapes the managed scratch workspace through a symlink: {raw}"
+                    )));
+                }
+            }
             let in_scratch = scratch_workspace
                 .as_ref()
                 .is_some_and(|workspace| resolved_source.starts_with(workspace));
@@ -720,23 +935,48 @@ impl KanbanStore {
         Ok(active)
     }
 
-    fn workspace_shared(&self, board: &str, task_id: &str, workspace: &Path) -> KanbanResult<bool> {
-        let connection = self.connection()?;
+    /// Why a workspace path must be kept: `Some("shared")`, `Some("unknown")` when a
+    /// board database cannot be inspected, or `None` when free. Same-board plus
+    /// sibling-board scans mirror upstream `_workspace_in_use_by_other`.
+    fn workspace_sharing_reason(
+        &self,
+        board: &str,
+        task_id: &str,
+        workspace: &Path,
+    ) -> Option<String> {
         let key = canonical_loose(workspace);
-        let mut statement = connection.prepare(
+        let Ok(connection) = self.connection() else {
+            return Some("unknown".to_owned());
+        };
+        let mut statement = match connection.prepare(
             "SELECT id, workspace_path FROM tasks WHERE board = ?1 AND id != ?2 \
              AND workspace_path IS NOT NULL AND status NOT IN ('done', 'archived', 'failed', 'cancelled')",
-        )?;
-        let rows = statement.query_map(rusqlite::params![board, task_id], |row| {
+        ) {
+            Ok(statement) => statement,
+            Err(_) => return Some("unknown".to_owned()),
+        };
+        let rows = match statement.query_map(rusqlite::params![board, task_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return Some("unknown".to_owned()),
+        };
         for row in rows {
-            let (_id, raw) = row?;
+            let Ok((_id, raw)) = row else {
+                return Some("unknown".to_owned());
+            };
             if canonical_loose(Path::new(&raw)) == key {
-                return Ok(true);
+                return Some("shared".to_owned());
             }
         }
-        Ok(false)
+        for db_file in sibling_board_db_paths(self.path()) {
+            match board_db_uses_workspace(&db_file, &key) {
+                Ok(true) => return Some("shared".to_owned()),
+                Ok(false) => {}
+                Err(_) => return Some("unknown".to_owned()),
+            }
+        }
+        None
     }
 
     fn remove_managed_scratch(
@@ -752,19 +992,8 @@ impl KanbanStore {
         if self.has_active_children(board, task_id)? {
             return Ok(false);
         }
-        if self.workspace_shared(board, task_id, workspace)? {
-            let mut connection = self.transaction()?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            append_event(
-                &transaction,
-                board,
-                task_id,
-                None,
-                "workspace_cleanup_deferred_shared",
-                Some(json!({"path": workspace.to_string_lossy(), "reason": "shared"})),
-            )?;
-            transaction.commit()?;
+        if let Some(reason) = self.workspace_sharing_reason(board, task_id, workspace) {
+            self.defer_shared_workspace_event(board, task_id, workspace, &reason)?;
             return Ok(false);
         }
         let Ok(meta) = fs::symlink_metadata(workspace) else {
@@ -773,7 +1002,7 @@ impl KanbanStore {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Ok(false);
         }
-        fs::remove_dir_all(workspace)?;
+        remove_tree_nofollow(workspace, 0)?;
         Ok(true)
     }
 
@@ -782,6 +1011,7 @@ impl KanbanStore {
         board: &str,
         task_id: &str,
         workspace: &Path,
+        reason: &str,
     ) -> KanbanResult<()> {
         let mut connection = self.transaction()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -791,7 +1021,7 @@ impl KanbanStore {
             task_id,
             None,
             "workspace_cleanup_deferred_shared",
-            Some(json!({"path": workspace.to_string_lossy(), "reason": "shared"})),
+            Some(json!({"path": workspace.to_string_lossy(), "reason": reason})),
         )?;
         transaction.commit()?;
         Ok(())
@@ -810,8 +1040,8 @@ impl KanbanStore {
         if self.has_active_children(board, task_id)? {
             return Ok(false);
         }
-        if self.workspace_shared(board, task_id, workspace)? {
-            self.defer_shared_workspace_event(board, task_id, workspace)?;
+        if let Some(reason) = self.workspace_sharing_reason(board, task_id, workspace) {
+            self.defer_shared_workspace_event(board, task_id, workspace, &reason)?;
             return Ok(false);
         }
         Ok(remove_worktree_if_clean(git, task_id, workspace))

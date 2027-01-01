@@ -61,6 +61,9 @@ mod mcp_tool_filters;
 mod memory_cmd;
 mod memory_host;
 mod migrate_agent;
+mod migrate_agent_setup;
+mod migrate_agent_sync;
+mod migrate_openbot_db;
 mod migrate_relay;
 mod migrate_xai;
 mod moa_cmd;
@@ -95,11 +98,14 @@ mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
 mod release_candidate;
+mod release_channel;
 mod release_cli;
 mod release_cmd;
 mod release_docs;
 mod release_metadata;
+mod release_r2;
 mod release_verify;
+mod release_waiver;
 mod save_transcript;
 mod secrets_cmd;
 mod security_cmd;
@@ -507,6 +513,38 @@ enum Action {
     Migrate {
         #[command(subcommand)]
         action: Option<MigrateAction>,
+    },
+    /// Import another agent's setup (OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot, OpenBot).
+    ImportAgent {
+        /// Agent source name (auto-detect a single source when omitted).
+        agent: Option<String>,
+        /// Where the agent's setup (or, for Grok Bot, its export file) is.
+        #[arg(long)]
+        source: Option<String>,
+        /// Preview only.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace existing items on name conflicts.
+        #[arg(long)]
+        overwrite: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Also import OpenClaw's allowlisted API keys and bot tokens.
+        #[arg(long)]
+        migrate_secrets: bool,
+        /// Create the imported cron jobs running instead of paused.
+        #[arg(long)]
+        activate_routines: bool,
+        /// Only this Bot or agent, by name (repeatable).
+        #[arg(long = "bot", value_name = "NAME")]
+        bots: Vec<String>,
+        /// Re-import registered sources whose files changed since the last import.
+        #[arg(long)]
+        sync: bool,
+        /// Internal setup-step marker accepted for plugin command parity.
+        #[arg(long, hide = true)]
+        from_setup: bool,
     },
     /// Supply-chain audit (OSV.dev) for plugins and pinned MCP servers.
     Security {
@@ -1448,6 +1486,12 @@ enum ReleaseAction {
         fix: bool,
         #[arg(long)]
         include_generated: bool,
+        /// Explicit translated docs mirror root (default: sibling i18n/zh-Hans/... tree).
+        #[arg(long)]
+        mirror: Option<PathBuf>,
+        /// Skip the zh-Hans mirror scan.
+        #[arg(long)]
+        en_only: bool,
         #[arg(long)]
         json: bool,
     },
@@ -5643,6 +5687,40 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Action::ImportAgent {
+            agent,
+            source,
+            dry_run,
+            overwrite,
+            yes,
+            migrate_secrets,
+            activate_routines,
+            bots,
+            sync,
+            from_setup: _,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = if sync {
+                migrate_agent_sync::run_sync(&root, agent.as_deref(), dry_run, overwrite)?
+            } else {
+                migrate_agent::run_import_agent(
+                    &root,
+                    agent.as_deref(),
+                    migrate_agent::AgentImportArgs {
+                        source,
+                        dry_run,
+                        overwrite,
+                        yes,
+                        migrate_secrets,
+                        activate_routines,
+                        bots,
+                    },
+                )?
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Action::Security { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let args = match action {
@@ -6090,8 +6168,17 @@ async fn run() -> Result<()> {
                     docs_dir,
                     fix,
                     include_generated,
+                    mirror,
+                    en_only,
                     json,
-                } => release_cli::docs_links(&docs_dir, fix, include_generated, json)?,
+                } => release_cli::docs_links_with_options(
+                    &docs_dir,
+                    mirror.as_deref(),
+                    en_only,
+                    fix,
+                    include_generated,
+                    json,
+                )?,
                 ReleaseAction::DownloadsPage {
                     manifest,
                     base_url,
@@ -6152,6 +6239,7 @@ async fn run() -> Result<()> {
                     max_samples,
                     output_dir,
                     results_fixture,
+                    seed,
                 } => eval_cmd::batch_run(
                     dataset_file,
                     batch_size,
@@ -6165,6 +6253,7 @@ async fn run() -> Result<()> {
                     max_samples,
                     output_dir,
                     results_fixture,
+                    seed,
                 )?,
                 eval_cmd::EvalAction::SessionSearchReport { files } => {
                     eval_cmd::session_search_report(&files)?
@@ -6190,6 +6279,25 @@ async fn run() -> Result<()> {
                     &expected_sha,
                     &expected_os,
                 )?,
+                eval_cmd::EvalAction::ReadtoolReport {
+                    results_dir,
+                    labels,
+                    model,
+                } => eval_cmd::readtool_report(&results_dir, &labels, model.as_deref())?,
+                eval_cmd::EvalAction::ReadtoolWorkspace { dest, skip_fifo } => {
+                    eval_cmd::readtool_workspace(&dest, skip_fifo)?
+                }
+                eval_cmd::EvalAction::AbRun {
+                    root,
+                    arm,
+                    model,
+                    reps,
+                    only,
+                    fixture,
+                } => eval_cmd::ab_run(&root, &arm, &model, reps, only.as_deref(), &fixture)?,
+                eval_cmd::EvalAction::AbReport { root, models } => {
+                    eval_cmd::ab_report(&root, &models)?
+                }
             };
             if code != 0 {
                 std::process::exit(code);

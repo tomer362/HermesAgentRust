@@ -717,3 +717,170 @@ fn openclaw_maps_secret_refs_allowlist_tts_and_auth_profiles() {
         assert!(env.contains(expected), "missing {expected} in {env}");
     }
 }
+
+fn create_openbot_db(path: &Path) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                description TEXT,
+                instructions TEXT,
+                memories TEXT,
+                mcp_servers TEXT
+            );
+            CREATE TABLE routines (
+                id TEXT,
+                name TEXT,
+                prompt TEXT,
+                schedule TEXT,
+                timezone TEXT,
+                agent_id TEXT
+            );
+            CREATE TABLE memories (
+                agent_id TEXT,
+                kind TEXT,
+                content TEXT
+            );
+            CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT);
+            CREATE TABLE messages (id TEXT PRIMARY KEY, chat_id TEXT, body TEXT);
+            INSERT INTO agents VALUES (
+                'a1', 'Scout', 'Scout persona from db', NULL,
+                '[\"db memory one\"]',
+                '{\"mcpServers\": {\"demo\": {\"command\": \"npx\", \"env\": {\"API_KEY\": \"secret\", \"MODE\": \"safe\"}}}}'
+            );
+            INSERT INTO agents VALUES ('a2', 'Runner', 'Runner persona', NULL, NULL, NULL);
+            INSERT INTO routines VALUES (
+                'r1', 'Daily digest', 'Summarize inbox',
+                '{\"cron\": \"0 9 * * *\"}', 'UTC', 'a1'
+            );
+            INSERT INTO routines VALUES (
+                'r2', 'Runner sweep', 'Check the queue',
+                '{\"interval_minutes\": 30}', 'America/New_York', 'a2'
+            );
+            INSERT INTO memories VALUES ('a1', 'memory', 'db memory two');
+            INSERT INTO memories VALUES ('a1', 'user_fact', 'likes concise reports');
+            INSERT INTO chats VALUES ('c1', 'First chat');
+            INSERT INTO messages VALUES ('m1', 'c1', 'hello');
+            INSERT INTO messages VALUES ('m2', 'c1', 'world');",
+        )
+        .unwrap();
+}
+
+#[test]
+fn openbot_database_imports_agents_memories_and_paused_routines() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let source = home.join(".config/OpenBot");
+    std::fs::create_dir_all(&source).unwrap();
+    create_openbot_db(&source.join("openbot.db"));
+
+    let output = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openbot",
+            "--source",
+            source.to_str().unwrap(),
+            "-y",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("routine: Daily digest"), "{text}");
+    assert!(text.contains("routine: Runner sweep"), "{text}");
+    assert!(
+        text.contains("stripped secret-like MCP value: demo.env.API_KEY"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "OpenBot chats and provider accounts stay in OpenBot; 1 chat(s) and 2 message(s)"
+        ),
+        "{text}"
+    );
+    let soul = std::fs::read_to_string(state.join("SOUL.md")).unwrap();
+    assert!(soul.contains("Scout persona from db"), "{soul}");
+    let memory = std::fs::read_to_string(state.join("memories/MEMORY.md")).unwrap();
+    assert!(memory.contains("db memory one"), "{memory}");
+    assert!(memory.contains("db memory two"), "{memory}");
+    assert!(memory.contains("Runner persona"), "{memory}");
+    let user = std::fs::read_to_string(state.join("memories/USER.md")).unwrap();
+    assert!(user.contains("likes concise reports"), "{user}");
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(config["mcp_servers"]["demo"]["command"], "npx");
+    assert_eq!(config["mcp_servers"]["demo"]["env"]["MODE"], "safe");
+    assert!(
+        config["mcp_servers"]["demo"]["env"]
+            .get("API_KEY")
+            .is_none()
+    );
+    let jobs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("cron/jobs.json")).unwrap())
+            .unwrap();
+    let jobs = jobs["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let digest = jobs
+        .iter()
+        .find(|job| job["name"] == "Daily digest")
+        .unwrap();
+    assert_eq!(digest["prompt"], "Summarize inbox");
+    assert_eq!(digest["schedule"]["expr"], "0 9 * * *");
+    assert_eq!(digest["timezone"], "UTC");
+    assert_eq!(digest["enabled"], false);
+    assert_eq!(digest["state"], "paused");
+    assert!(
+        digest["paused_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("OpenBot")),
+        "{digest}"
+    );
+    let sweep = jobs
+        .iter()
+        .find(|job| job["name"] == "Runner sweep")
+        .unwrap();
+    assert_eq!(sweep["schedule"]["display"], "every 30m");
+    assert_eq!(sweep["schedule"]["minutes"], 30);
+    assert_eq!(sweep["timezone"], "America/New_York");
+
+    let active_state = temp.path().join("active-state");
+    let active = cli(
+        &active_state,
+        &home,
+        &[
+            "migrate",
+            "openbot",
+            "--source",
+            source.to_str().unwrap(),
+            "--activate-routines",
+            "--bot",
+            "Scout",
+            "-y",
+        ],
+    );
+    assert!(
+        active.status.success(),
+        "{} {}",
+        stdout(&active),
+        stderr(&active)
+    );
+    let jobs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(active_state.join("cron/jobs.json")).unwrap(),
+    )
+    .unwrap();
+    let jobs = jobs["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0]["name"], "Daily digest");
+    assert_eq!(jobs[0]["enabled"], true);
+    assert_eq!(jobs[0]["state"], "scheduled");
+    let active_memory = std::fs::read_to_string(active_state.join("memories/MEMORY.md")).unwrap();
+    assert!(!active_memory.contains("Runner persona"), "{active_memory}");
+}

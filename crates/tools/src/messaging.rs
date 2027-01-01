@@ -61,6 +61,27 @@ pub struct AgentDelivery {
 }
 
 /// Receipt for a notifier artifact upload through a platform bridge.
+/// Synthetic wake delivered to a Kanban subscription's creator session
+/// (upstream `deliver_wake`: push adapters resume the creator session with a
+/// full source, non-push adapters self-post with the raw session key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KanbanWakeRequest {
+    pub platform: String,
+    pub chat_id: String,
+    pub thread_id: Option<String>,
+    pub session_key: String,
+    pub text: String,
+    pub diagnostic: bool,
+    pub task_id: String,
+    pub board: String,
+    pub profile: Option<String>,
+    pub chat_type: Option<String>,
+    pub user_id: Option<String>,
+    pub user_id_alt: Option<String>,
+    pub scope_id: Option<String>,
+    pub parent_chat_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactDelivery {
     pub target: String,
@@ -136,6 +157,39 @@ pub trait PlatformMessenger: Send + Sync {
         Err(format!(
             "platform bridge for {target} does not support artifact uploads"
         ))
+    }
+
+    /// Batch artifact upload (images grouped into one batch by bridges that
+    /// support it). Default preserves per-file `upload_artifact` semantics.
+    async fn upload_artifacts(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        paths: &[std::path::PathBuf],
+        metadata: Option<&Value>,
+    ) -> Vec<Result<ArtifactDelivery, String>> {
+        let mut results = Vec::with_capacity(paths.len());
+        for path in paths {
+            results.push(
+                self.upload_artifact(platform, chat_id, thread_id, path, metadata)
+                    .await,
+            );
+        }
+        results
+    }
+
+    /// Whether `platform` can push an internal wake into its session handler.
+    /// Non-push adapters (e.g. api_server) rely on raw-session self-posts.
+    fn supports_push(&self, _platform: &str) -> bool {
+        true
+    }
+
+    /// Wake the creator session behind a subscription. Default fails closed so
+    /// wake-only subscriptions are never silently acknowledged.
+    async fn wake_session(&self, request: KanbanWakeRequest) -> Result<(), String> {
+        let _ = request;
+        Err("platform bridge does not support Kanban wake delivery".to_owned())
     }
 }
 
