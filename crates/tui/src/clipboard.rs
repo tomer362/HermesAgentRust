@@ -240,6 +240,12 @@ fn wrap_multiplexer(sequence: &str, tmux: bool, screen: bool) -> String {
     }
 }
 
+/// Wrap any terminal escape sequence for tmux/screen passthrough when active
+/// (upstream `wrapForMultiplexer`); reused by OSC 10/11 color probes.
+pub fn wrap_osc_sequence(sequence: &str, tmux: bool, screen: bool) -> String {
+    wrap_multiplexer(sequence, tmux, screen)
+}
+
 /// OSC 52 query wrapped for tmux or GNU screen passthrough when active.
 pub fn osc52_query_wrapped(tmux: bool, screen: bool) -> String {
     wrap_multiplexer(OSC52_CLIPBOARD_QUERY, tmux, screen)

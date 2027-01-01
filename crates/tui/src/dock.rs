@@ -122,6 +122,60 @@ pub fn context_bar(percent: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
+/// Busy-indicator styles matching upstream `INDICATOR_STYLES`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndicatorStyle {
+    Ascii,
+    Emoji,
+    Kaomoji,
+    #[default]
+    Unicode,
+}
+
+impl IndicatorStyle {
+    pub const ALL: [&'static str; 4] = ["ascii", "emoji", "kaomoji", "unicode"];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ascii" => Some(Self::Ascii),
+            "emoji" => Some(Self::Emoji),
+            "kaomoji" => Some(Self::Kaomoji),
+            "unicode" | "braille" => Some(Self::Unicode),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascii => "ascii",
+            Self::Emoji => "emoji",
+            Self::Kaomoji => "kaomoji",
+            Self::Unicode => "unicode",
+        }
+    }
+}
+
+/// English kaomoji faces (upstream `content.faces`).
+pub const KAOMOJI_FACES: &[&str] = &[
+    "(｡•́︿•̀｡)",
+    "(◔_◔)",
+    "(¬‿¬)",
+    "( •_•)>⌐■-■",
+    "(⌐■_■)",
+    "(´･_･`)",
+    "◉_◉",
+    "(°ロ°)",
+    "( ˘⌣˘)♡",
+    "ヽ(>∀<☆)☆",
+    "٩(๑❛ᴗ❛๑)۶",
+    "(⊙_⊙)",
+    "(¬_¬)",
+    "( ͡° ͜ʖ ͡°)",
+    "ಠ_ಠ",
+];
+const EMOJI_FRAMES: &[&str] = &["☤ ", "🌀", "🤔", "✨", "🍵", "🔮"];
+const ASCII_FRAMES: &[&str] = &["|", "/", "-", "\\"];
+
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ACTIVITY_VERBS: &[&str] = &[
     "pondering",
@@ -149,17 +203,107 @@ pub fn activity_verb(now_ms: u64) -> &'static str {
     ACTIVITY_VERBS[((now_ms / 2500) as usize) % ACTIVITY_VERBS.len()]
 }
 
-/// Footer busy indicator: spinner + rotating verb + optional elapsed clock.
-pub fn activity_indicator(now_ms: u64, started_ms: Option<u64>, running: bool) -> String {
+/// Style-aware busy indicator. `Unicode` preserves the original port output
+/// (braille frame + rotating verb), while `Kaomoji`/`Emoji`/`Ascii` use
+/// upstream frame sets and cadences.
+pub fn activity_indicator_for(
+    style: IndicatorStyle,
+    now_ms: u64,
+    started_ms: Option<u64>,
+    running: bool,
+) -> String {
     if !running {
         return "ready".to_owned();
     }
-    let mut text = format!("{} {}…", activity_frame(now_ms), activity_verb(now_ms));
+    let frame = match style {
+        IndicatorStyle::Ascii => ASCII_FRAMES[((now_ms / 100) as usize) % ASCII_FRAMES.len()],
+        IndicatorStyle::Emoji => EMOJI_FRAMES[((now_ms / 600) as usize) % EMOJI_FRAMES.len()],
+        IndicatorStyle::Kaomoji => {
+            let frames = KAOMOJI_FACES;
+            frames[((now_ms / 2500) as usize) % frames.len()]
+        }
+        IndicatorStyle::Unicode => activity_frame(now_ms),
+    };
+    let mut text = format!("{frame} {}…", activity_verb(now_ms));
     if let Some(started) = started_ms {
         let elapsed = now_ms.saturating_sub(started) as f64 / 1000.0;
         text.push_str(&format!(" · {}", format_duration(elapsed)));
     }
     text
+}
+
+/// Footer busy indicator: spinner + rotating verb + optional elapsed clock.
+pub fn activity_indicator(now_ms: u64, started_ms: Option<u64>, running: bool) -> String {
+    activity_indicator_for(IndicatorStyle::Unicode, now_ms, started_ms, running)
+}
+
+/// Whether the prompt cache is live at `now_ms` (true before `warm_until`
+/// seconds epoch, false at/after it, `None` when unknown).
+pub fn prompt_cache_live(warm_until: Option<f64>, now_ms: u64) -> Option<bool> {
+    warm_until
+        .filter(|value| value.is_finite())
+        .map(|warm_until| (now_ms as f64 / 1000.0) < warm_until)
+}
+
+/// Prompt-cache time-left label matching upstream `promptCacheTimeLeft`:
+/// whole minutes (`4m`, `1h 5m`), `<1m` in the last minute.
+pub fn prompt_cache_time_left(warm_until: f64, now_ms: u64) -> String {
+    let remaining = (warm_until - now_ms as f64 / 1000.0).floor() as i64;
+    if remaining < 60 {
+        return "<1m".to_owned();
+    }
+    let minutes = (remaining / 60) % 60;
+    let hours = remaining / 3600;
+    if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h {minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Footer prompt-cache status (`● live 4m` / `○ cold`), or `None` when the
+/// window is unknown.
+pub fn prompt_cache_status(warm_until: Option<f64>, now_ms: u64) -> Option<(String, bool)> {
+    let live = prompt_cache_live(warm_until, now_ms)?;
+    let value = warm_until?;
+    if live {
+        Some((
+            format!("● live {}", prompt_cache_time_left(value, now_ms)),
+            true,
+        ))
+    } else {
+        Some(("○ cold".to_owned(), false))
+    }
+}
+
+/// Compact battery label: bolt while charging, else battery glyph; `--` for
+/// an unknown percent.
+pub fn battery_label(percent: Option<u8>, plugged: Option<bool>) -> String {
+    let icon = if plugged == Some(true) { "⚡" } else { "🔋" };
+    format!(
+        "{icon} {}%",
+        percent
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "--".to_owned())
+    )
+}
+
+/// Bounded picker window `(start, end)` for `total` visible rows: keeps the
+/// selected row on screen without materializing off-screen formatting work.
+pub fn picker_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let available = height.max(1);
+    let selected = selected.min(total - 1);
+    let start = (selected + 1)
+        .saturating_sub(available)
+        .min(total.saturating_sub(available));
+    (start, (start + available).min(total))
 }
 
 /// Best-effort local git branch lookup for the status bar: walks up from
@@ -301,5 +445,74 @@ mod tests {
             Some("0123456789ab".to_owned())
         );
         assert_eq!(git_branch_for_dir(""), None);
+    }
+
+    #[test]
+    fn activity_indicator_styles_use_upstream_faces_and_cadences() {
+        assert_eq!(
+            IndicatorStyle::parse("kaomoji"),
+            Some(IndicatorStyle::Kaomoji)
+        );
+        assert_eq!(IndicatorStyle::parse("ASCII"), Some(IndicatorStyle::Ascii));
+        assert_eq!(IndicatorStyle::parse("bogus"), None);
+        assert_eq!(
+            IndicatorStyle::ALL,
+            ["ascii", "emoji", "kaomoji", "unicode"]
+        );
+        let kaomoji = activity_indicator_for(IndicatorStyle::Kaomoji, 2_500, Some(1_500), true);
+        assert!(kaomoji.starts_with("(◔_◔) contemplating…"), "{kaomoji}");
+        assert!(kaomoji.ends_with(" · 1s"), "{kaomoji}");
+        let emoji = activity_indicator_for(IndicatorStyle::Emoji, 600, None, true);
+        assert!(emoji.starts_with("🌀 "), "{emoji}");
+        let ascii = activity_indicator_for(IndicatorStyle::Ascii, 200, None, true);
+        assert!(ascii.starts_with("- "), "{ascii}");
+        assert_eq!(
+            activity_indicator_for(IndicatorStyle::Kaomoji, 0, None, false),
+            "ready"
+        );
+        // Legacy unicode helper output is byte-identical to `activity_indicator`.
+        assert_eq!(
+            activity_indicator(3_000, Some(1_000), true),
+            activity_indicator_for(IndicatorStyle::Unicode, 3_000, Some(1_000), true)
+        );
+    }
+
+    #[test]
+    fn prompt_cache_timer_and_battery_labels_are_deterministic() {
+        assert_eq!(prompt_cache_live(Some(100.0), 99_999), Some(true));
+        assert_eq!(prompt_cache_live(Some(100.0), 100_000), Some(false));
+        assert_eq!(prompt_cache_live(Some(0.0), 0), Some(false));
+        assert_eq!(prompt_cache_live(None, 0), None);
+        assert_eq!(prompt_cache_time_left(100.0, 0), "1m");
+        assert_eq!(prompt_cache_time_left(159.0, 0), "2m");
+        assert_eq!(prompt_cache_time_left(160.0, 0), "2m");
+        assert_eq!(prompt_cache_time_left(3_600.0 + 300.0, 0), "1h 5m");
+        assert_eq!(prompt_cache_time_left(3_600.0, 0), "1h");
+        assert_eq!(prompt_cache_time_left(40.0, 0), "<1m");
+        assert_eq!(
+            prompt_cache_status(Some(100.0), 1_000).unwrap(),
+            ("● live 1m".to_owned(), true)
+        );
+        assert_eq!(
+            prompt_cache_status(Some(0.0), 0).unwrap(),
+            ("○ cold".to_owned(), false)
+        );
+        assert_eq!(prompt_cache_status(None, 0), None);
+        assert_eq!(battery_label(Some(42), Some(true)), "⚡ 42%");
+        assert_eq!(battery_label(Some(42), Some(false)), "🔋 42%");
+        assert_eq!(battery_label(None, None), "🔋 --%");
+    }
+
+    #[test]
+    fn picker_window_keeps_selection_visible_in_large_lists() {
+        let (start, end) = picker_window(10_000, 0, 10);
+        assert_eq!((start, end), (0, 10));
+        let (start, end) = picker_window(10_000, 5_000, 10);
+        assert_eq!(start, 4_991);
+        assert_eq!(end, 5_001);
+        let (start, end) = picker_window(10_000, 9_999, 10);
+        assert_eq!((start, end), (9_990, 10_000));
+        assert_eq!(picker_window(3, 2, 10), (0, 3));
+        assert_eq!(picker_window(0, 0, 10), (0, 0));
     }
 }

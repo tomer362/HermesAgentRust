@@ -4641,3 +4641,432 @@ fn slash_payloads_handle_alias_skill_plugin_and_quick_commands() {
             .any(|entry| entry.text.contains("Warning: w"))
     );
 }
+
+#[test]
+fn activity_chrome_indicator_battery_and_prompt_cache_timers() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let mut app = boot_app_with(hermes_tui::AppOptions {
+        state_dir: Some(state_dir.path().to_path_buf()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let sid = app.session_id.clone().unwrap();
+
+    // /statusbar indicator switches the busy face and persists locally + config.
+    app.set_input("/statusbar indicator kaomoji");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let set_indicator = request_for_method(&effects, "config.set").expect("indicator config.set");
+    assert_eq!(set_indicator.1["key"], "indicator");
+    assert_eq!(set_indicator.1["value"], "kaomoji");
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local {
+            action: hermes_tui::LocalAction::SaveState { state, .. }
+        } if state.indicator_style() == Some("kaomoji")
+    )));
+    app.on_tick(2_500);
+    app.on_event_params(&event("message.start", &sid, 1, json!({})));
+    app.on_tick(5_000);
+    let expected = hermes_tui::dock::activity_indicator_for(
+        hermes_tui::dock::IndicatorStyle::Kaomoji,
+        5_000,
+        Some(2_500),
+        true,
+    );
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(rendered.contains(&expected), "{rendered}");
+    app.set_input("/statusbar indicator");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (get_indicator, params) =
+        request_for_method(&effects, "config.get").expect("indicator config.get");
+    assert_eq!(params["key"], "indicator");
+    app.on_response(
+        get_indicator,
+        Ok(json!({"key": "indicator", "value": "emoji"})),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("indicator: emoji"))
+    );
+    assert_eq!(app.indicator_style, hermes_tui::dock::IndicatorStyle::Emoji);
+    app.set_input("/statusbar indicator bogus");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.transcript.iter().any(|entry| {
+        entry
+            .text
+            .contains("usage: /statusbar indicator [ascii|emoji|kaomoji|unicode]")
+    }));
+    app.set_input("/statusbar indicator ascii");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        request_for_method(&effects, "config.set").unwrap().1["value"],
+        "ascii"
+    );
+
+    // Battery toggle persists, requests an immediate reading and polls every 30s.
+    app.set_input("/statusbar battery on");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let set_battery = request_for_method(&effects, "config.set").expect("battery config.set");
+    assert_eq!(set_battery.1["key"], "battery");
+    assert_eq!(set_battery.1["value"], "on");
+    let (battery_tag, _) =
+        request_for_method(&effects, "system.battery").expect("initial battery poll");
+    assert!(matches!(battery_tag, RequestTag::BatteryPoll));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("battery indicator on"))
+    );
+    app.on_response(
+        battery_tag,
+        Ok(json!({"available": true, "percent": 42, "plugged": true, "category": "good"})),
+    );
+    assert_eq!(
+        app.battery.as_ref(),
+        Some(&hermes_tui::protocol::BatteryInfo {
+            available: true,
+            category: "good".to_owned(),
+            percent: Some(42),
+            plugged: Some(true),
+        })
+    );
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(
+        rendered.contains("⚡") && rendered.contains("42%"),
+        "{rendered}"
+    );
+    let tick = app.on_tick(35_000);
+    let (next_poll, _) = request_for_method(&tick, "system.battery").expect("periodic poll");
+    assert!(matches!(next_poll, RequestTag::BatteryPoll));
+    // Transient failures keep the last good reading.
+    app.on_response(next_poll, Err(RpcError::new(-32603, "busy")));
+    assert_eq!(app.battery.as_ref().unwrap().percent, Some(42));
+    assert!(render_app_to_string(&app, 160, 24).contains("42%"));
+    // Fresh lower reading updates the label and category colour input.
+    let tick = app.on_tick(65_000);
+    let (next_poll, _) = request_for_method(&tick, "system.battery").unwrap();
+    app.on_response(
+        next_poll,
+        Ok(json!({"available": true, "percent": 17, "plugged": false, "category": "warn"})),
+    );
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(
+        rendered.contains("🔋") && rendered.contains("17%"),
+        "{rendered}"
+    );
+
+    // /statusbar battery status reports live/no-battery/error copy.
+    app.set_input("/statusbar battery status");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (status_tag, _) = request_for_method(&effects, "system.battery").unwrap();
+    app.on_response(
+        status_tag,
+        Ok(json!({"available": false, "percent": null, "plugged": null, "category": "dim"})),
+    );
+    assert!(
+        app.transcript
+            .last()
+            .unwrap()
+            .text
+            .contains("battery indicator on — no battery detected on this machine")
+    );
+    app.set_input("/statusbar battery status");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (status_tag, _) = request_for_method(&effects, "system.battery").unwrap();
+    app.on_response(
+        status_tag,
+        Ok(json!({"available": true, "percent": 44, "plugged": false, "category": "warn"})),
+    );
+    assert!(
+        app.transcript
+            .last()
+            .unwrap()
+            .text
+            .contains("battery indicator on — currently 🔋 44%")
+    );
+    app.set_input("/statusbar battery status");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (status_tag, _) = request_for_method(&effects, "system.battery").unwrap();
+    app.on_response(status_tag, Err(RpcError::new(-32601, "unsupported")));
+    assert_eq!(app.transcript.last().unwrap().text, "battery indicator on");
+    app.set_input("/statusbar battery maybe");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.transcript
+            .last()
+            .unwrap()
+            .text
+            .contains("usage: /statusbar battery [on|off|status]")
+    );
+    app.set_input("/statusbar battery off");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Local {
+            action: hermes_tui::LocalAction::SaveState { state, .. }
+        } if state.battery_enabled() == Some(false)
+    )));
+    assert!(app.battery.is_none());
+    assert!(!render_app_to_string(&app, 160, 24).contains("17%"));
+
+    // Prompt-cache countdown flips live -> cold purely from the ticker clock.
+    app.on_tick(1_000_000);
+    app.on_response(
+        RequestTag::SessionStats {
+            session_id: sid.clone(),
+        },
+        Ok(json!({"prompt_cache_warm_until": 1_060.0})),
+    );
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(rendered.contains("● live 1m"), "{rendered}");
+    app.on_tick(1_061_000);
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(rendered.contains("○ cold"), "{rendered}");
+    app.on_event_params(&event(
+        "session.usage",
+        &sid,
+        2,
+        json!({"prompt_cache_warm_until": null}),
+    ));
+    let rendered = render_app_to_string(&app, 160, 24);
+    assert!(!rendered.contains("○ cold"), "{rendered}");
+
+    // Idle-since-last-response clock appears only while idle.
+    app.on_event_params(&event("message.complete", &sid, 3, json!({"text": "done"})));
+    app.on_tick(1_065_000);
+    assert!(render_app_to_string(&app, 160, 24).contains("✓ 4s"));
+    app.on_event_params(&event("message.start", &sid, 4, json!({})));
+    assert!(!render_app_to_string(&app, 160, 24).contains("✓ 4s"));
+}
+
+#[test]
+fn save_formats_use_session_export_and_write_local_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let cwd = dir.path().join("work");
+    let mut app = boot_app_with(hermes_tui::AppOptions {
+        state_dir: Some(state.clone()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let sid = app.session_id.clone().unwrap();
+    app.session_info.cwd = cwd.to_string_lossy().into_owned();
+
+    app.set_input("/save json");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tag, params) = request_for_method(&effects, "session.export").expect("session.export");
+    assert_eq!(params["session_id"], sid);
+    assert_eq!(params["format"], "json");
+    assert_eq!(params["redact"], false);
+    let effects = app.on_response(
+        tag,
+        Ok(json!({
+            "format": "json",
+            "filename": "hermes_session_example.json",
+            "content": "{\"messages\":[]}"
+        })),
+    );
+    let action = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Local {
+                action: action @ hermes_tui::LocalAction::WriteSaveFile { .. },
+            } => Some(action.clone()),
+            _ => None,
+        })
+        .expect("save write effect");
+    let hermes_tui::LocalAction::WriteSaveFile { path, content } = action else {
+        unreachable!();
+    };
+    assert_eq!(
+        path,
+        state
+            .join("sessions")
+            .join("saved")
+            .join("hermes_session_example.json")
+            .to_string_lossy()
+    );
+    assert_eq!(content, "{\"messages\":[]}");
+    assert!(app.transcript.iter().any(|entry| {
+        entry
+            .text
+            .contains(&format!("conversation saved to: {path}"))
+    }));
+
+    // Format + named file + trailing redact resolves against session cwd.
+    app.set_input("/save html reports/session.html redact");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tag, params) = request_for_method(&effects, "session.export").expect("html export");
+    assert_eq!(params["format"], "html");
+    assert_eq!(params["redact"], true);
+    let effects = app.on_response(
+        tag,
+        Ok(json!({
+            "format": "html",
+            "filename": "ignored.html",
+            "content": "<html>ok</html>"
+        })),
+    );
+    let Effect::Local {
+        action: hermes_tui::LocalAction::WriteSaveFile { path, content },
+    } = &effects[0]
+    else {
+        panic!("expected save write effect: {effects:?}");
+    };
+    assert_eq!(
+        path,
+        &cwd.join("reports").join("session.html").to_string_lossy()
+    );
+    assert_eq!(content, "<html>ok</html>");
+
+    // Server-side errors surface upstream copy and no write.
+    app.set_input("/save md");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tag, _) = request_for_method(&effects, "session.export").unwrap();
+    let effects = app.on_response(tag, Err(RpcError::new(4016, "not_found")));
+    assert!(effects.is_empty());
+    assert!(
+        app.transcript
+            .last()
+            .unwrap()
+            .text
+            .contains("failed to save:")
+    );
+
+    // Legacy `/save <path>` markdown export and `/export` stay local writes.
+    let legacy = dir.path().join("legacy.md");
+    app.set_input(format!("/save {}", legacy.display()));
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::WriteFile { path, content }
+        }] if path == &legacy.to_string_lossy() && content.contains("# Test Chat")
+    ));
+    assert!(request_for_method(&effects, "session.export").is_none());
+}
+
+#[test]
+fn search_covers_tool_args_and_streaming_deltas() {
+    let mut app = boot_app();
+    let sid = app.session_id.clone().unwrap();
+    app.on_tick(1_000);
+    app.on_event_params(&event("message.start", &sid, 1, json!({})));
+    app.on_event_params(&event(
+        "tool.start",
+        &sid,
+        2,
+        json!({"tool_id": "t1", "name": "read_file", "args_text": "args-needle-xyz"}),
+    ));
+    app.on_event_params(&event(
+        "message.delta",
+        &sid,
+        3,
+        json!({"text": "delta needle text"}),
+    ));
+    assert_eq!(
+        app.streaming.as_ref().unwrap().tools[0].args.as_deref(),
+        Some("args-needle-xyz")
+    );
+
+    // Tool arguments are searchable while the turn is streaming.
+    app.set_input("/search args-needle-xyz");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    if let Some(hermes_tui::PanelState::TranscriptSearch(search)) = &app.panel {
+        assert_eq!(search.matches, vec![0]);
+    } else {
+        panic!("expected search panel");
+    }
+    let rendered = render_app_to_string(&app, 100, 20);
+    assert!(rendered.contains("read_file"), "{rendered}");
+    assert!(rendered.contains("args-needle-xyz"), "{rendered}");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.panel.is_none());
+    assert_eq!(app.notice.as_deref(), Some("Jumped to live turn"));
+
+    // Streaming deltas match the virtual live-turn entry too.
+    app.set_input("/search delta needle");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    if let Some(hermes_tui::PanelState::TranscriptSearch(search)) = &app.panel {
+        assert_eq!(search.matches, vec![0]);
+    } else {
+        panic!("expected search panel");
+    }
+    let rendered = render_app_to_string(&app, 100, 20);
+    assert!(rendered.contains("delta needle text"), "{rendered}");
+
+    // Completed tool traces keep their args in transcript search.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.on_event_params(&event(
+        "message.complete",
+        &sid,
+        4,
+        json!({"text": "final answer"}),
+    ));
+    app.set_input("/search args-needle-xyz");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    if let Some(hermes_tui::PanelState::TranscriptSearch(search)) = &app.panel {
+        assert_eq!(search.matches, vec![0]);
+    } else {
+        panic!("expected search panel");
+    }
+    // JSON args payloads without args_text are also indexed.
+    let mut other = boot_app();
+    other.on_event_params(&event(
+        "tool.start",
+        &sid,
+        1,
+        json!({"tool_id": "t2", "name": "grep", "args": {"pattern": "json-needle"}}),
+    ));
+    other.set_input("/search json-needle");
+    other.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    if let Some(hermes_tui::PanelState::TranscriptSearch(search)) = &other.panel {
+        assert_eq!(search.matches, vec![0]);
+    } else {
+        panic!("expected search panel");
+    }
+}
+
+#[test]
+fn picker_virtualizes_large_lists_and_windows_selection() {
+    let mut app = boot_app();
+    let rows: Vec<hermes_tui::protocol::SessionRow> = (0..5_000)
+        .map(|index| hermes_tui::protocol::SessionRow {
+            id: format!("session-{index:05}"),
+            title: format!("Session {index:05}"),
+            preview: format!("preview {index}"),
+            message_count: index,
+            ..Default::default()
+        })
+        .collect();
+    app.overlay = Some(hermes_tui::SessionPickerState {
+        rows,
+        ..Default::default()
+    });
+    let picker = app.overlay.as_ref().unwrap();
+    assert_eq!(picker.visible_count(), 5_000);
+    assert_eq!(picker.visible_at(0), Some(0));
+    assert_eq!(picker.visible_at(4_999), Some(4_999));
+    assert_eq!(picker.visible_at(5_000), None);
+
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.overlay.as_ref().unwrap().selected, 4_999);
+    let rendered = render_app_to_string(&app, 96, 12);
+    assert!(rendered.contains("5000 session(s)"), "{rendered}");
+    assert!(rendered.contains("Session 04999"), "{rendered}");
+    assert!(!rendered.contains("Session 00000"), "{rendered}");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    let rendered = render_app_to_string(&app, 96, 12);
+    assert!(rendered.contains("Session 00000"), "{rendered}");
+    assert!(!rendered.contains("Session 04999"), "{rendered}");
+
+    // Filtering changes the virtual count without building a huge render.
+    let picker = app.overlay.as_mut().unwrap();
+    picker.query = "Session 0250".to_owned();
+    picker.selected = 0;
+    assert_eq!(picker.visible_count(), 10);
+    assert_eq!(picker.visible_at(0), Some(2_500));
+    assert_eq!(picker.visible_at(9), Some(2_509));
+    let rendered = render_app_to_string(&app, 96, 12);
+    assert!(rendered.contains("Filter: Session 0250"), "{rendered}");
+    assert!(rendered.contains("Session 02500"), "{rendered}");
+}

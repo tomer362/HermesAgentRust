@@ -43,7 +43,7 @@ for the slice notes.
   rename/archive/workspace subset), `session.control.read`/`session.control`
   (persisted goal/subgoal/gate/wait-barrier/loop/heartbeat subset),
   `config.get`/`config.set` (model/reasoning/busy/theme/skin/personality/
-  auto_resume_recent subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
+  auto_resume_recent/indicator/battery subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
   `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
   `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
   `complete.slash`, `complete.path` (bounded local filesystem subset),
