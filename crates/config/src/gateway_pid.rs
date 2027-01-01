@@ -292,7 +292,8 @@ pub fn alive(record: &GatewayPid) -> bool {
     is_alive(record.pid) && !start_times_conflict(record.start_time, process_start_time(record.pid))
 }
 
-/// Ask the recorded process to terminate (SIGTERM / taskkill), after re-verifying its identity.
+/// Ask the recorded process to terminate gracefully (SIGTERM / `taskkill /T`), after re-verifying
+/// its identity.
 pub fn terminate(record: &GatewayPid) -> bool {
     if !alive(record) {
         return false;
@@ -301,6 +302,26 @@ pub fn terminate(record: &GatewayPid) -> bool {
     {
         rustix::process::Pid::from_raw(record.pid as i32).is_some_and(|pid| {
             rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new("taskkill")
+            .args(["/PID", &record.pid.to_string(), "/T"])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+/// Force-kill the recorded process (SIGKILL / `taskkill /T /F`) after re-verifying its identity.
+pub fn force_kill(record: &GatewayPid) -> bool {
+    if !alive(record) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::process::Pid::from_raw(record.pid as i32).is_some_and(|pid| {
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL).is_ok()
         })
     }
     #[cfg(not(unix))]
@@ -334,6 +355,7 @@ mod tests {
         if stored.start_time.is_some() {
             assert!(!alive(&tampered));
             assert!(!terminate(&tampered));
+            assert!(!force_kill(&tampered));
         }
         let mut foreign = stored.clone();
         foreign.kind = Some("other".into());

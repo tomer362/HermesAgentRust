@@ -95,7 +95,7 @@ fn resolve_targets(
     match requested.as_deref() {
         None | Some("all") => Ok(scope::profile_homes(state)),
         Some(raw) => {
-            let resolved = scope::resolve_requested(state, Some(raw), true)
+            let resolved = scope::resolve_requested_gated(state, Some(raw), true)
                 .map_err(|error| json_error(error.status(), error.detail()))?;
             Ok(vec![(
                 resolved.name,
@@ -668,7 +668,7 @@ pub(super) async fn profiles_sessions_sidebar(
             .map(|(name, home)| (name, home.canonicalize().unwrap_or(home)))
             .collect()
     } else {
-        match scope::resolve_requested(&state, Some(&recents_profile), true) {
+        match scope::resolve_requested_gated(&state, Some(&recents_profile), true) {
             Ok(resolved) => vec![(
                 resolved.name,
                 resolved.root.canonicalize().unwrap_or(resolved.root),

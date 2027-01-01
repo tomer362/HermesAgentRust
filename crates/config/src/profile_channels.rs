@@ -778,24 +778,15 @@ pub fn shared_channel_credentials(profile_dir: &Path, source_dir: &Path) -> Vec<
 }
 
 /// Why `--clone-channels` must be refused for `source_dir` when the live default multiplexer
-/// already serves the source. Bounded to the recorded `served_profiles` in the default root's
-/// `gateway_state.json` with a live gateway pid.
+/// already serves the source. Bounded to the recorded `served_profiles` of the live default
+/// gateway (`multiplexer_served`).
 pub fn clone_channels_refusal(
     state_root: &Path,
     source_dir: &Path,
     source_label: &str,
 ) -> Option<String> {
-    if crate::gateway_pid::read(state_root).is_none_or(|record| !crate::gateway_pid::alive(&record))
-    {
-        return None;
-    }
-    let text = fs::read_to_string(state_root.join("gateway_state.json")).ok()?;
-    let runtime: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    let served: Vec<String> = runtime
-        .get("served_profiles")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
+    let served: Vec<String> = crate::multiplexer_served::recorded_served_profiles(state_root)?
+        .into_iter()
         .map(|name| name.trim().to_ascii_lowercase())
         .collect();
     if served.len() < 2 || !served.contains(&source_label.trim().to_ascii_lowercase()) {
@@ -1001,5 +992,38 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("--clone-channels"))
         );
+    }
+
+    #[test]
+    fn clone_channels_refusal_reads_the_live_multiplexer_served_set() {
+        let state = tempdir().unwrap();
+        let root = state.path();
+        let source = root.join("profiles/source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("config.yaml"),
+            "platforms:\n  telegram:\n    enabled: true\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("gateway_state.json"),
+            r#"{"served_profiles": ["default", "source"]}"#,
+        )
+        .unwrap();
+        // Without a live gateway pid the recorded served set is not authoritative.
+        assert_eq!(clone_channels_refusal(root, &source, "source"), None);
+        fs::write(
+            crate::gateway_pid::path(root),
+            format!(
+                r#"{{"pid": {}, "kind": "{}"}}"#,
+                std::process::id(),
+                crate::gateway_pid::GATEWAY_KIND
+            ),
+        )
+        .unwrap();
+        let refusal = clone_channels_refusal(root, &source, "source").unwrap();
+        assert!(refusal.contains("telegram"), "{refusal}");
+        assert!(refusal.contains("--clone-channels"), "{refusal}");
+        assert_eq!(clone_channels_refusal(root, &source, "other"), None);
     }
 }

@@ -7,20 +7,25 @@
 //! * `POST /api/profiles` — fresh create or `--clone` / `--clone-all` from a source profile;
 //! * `GET/POST /api/profiles/active` — sticky active profile read/switch (does not retarget the
 //!   running listener);
-//! * `PATCH /api/profiles/{name}` — rename (or set `display_name` for `default`);
+//! * `PATCH /api/profiles/{name}` — rename (or set `display_name` for `default`), updating the
+//!   wrapper alias;
 //! * `GET/PUT /api/profiles/{name}/soul` and `PUT /api/profiles/{name}/description` — persona and
 //!   metadata editing with atomic writes;
 //! * `POST /api/profiles/{name}/export`, `POST /api/profiles/import` and
-//!   `GET /api/profiles/{name}/desktop-overlay` — portable profile archives;
+//!   `GET /api/profiles/{name}/desktop-overlay` — portable profile archives, alias creation on
+//!   import;
 //! * `DELETE /api/profiles/{name}` — simulated preview (`?dry_run=1` / `{"dry_run":true}`) vs
 //!   destructive delete guarded against `default` and the profile currently served by this
-//!   dashboard.
+//!   dashboard, removing its wrapper alias;
+//! * `POST /api/profiles` also spawns async Skills Hub installs through an injectable installer
+//!   seam (`hub_skills`).
 //!
-//! Model pinning, describe-auto and live multiplexer hot-serving remain explicit gaps recorded in
-//! `DASHBOARD_PARITY.md`.
+//! Model pinning, describe-auto and open-terminal live in `profiles_extras.rs`; live multiplexer
+//! control-socket hot-serving remains an explicit gap recorded in `DASHBOARD_PARITY.md`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use axum::Json;
@@ -33,6 +38,7 @@ use serde_json::{Value, json};
 use super::super::GatewayState;
 use super::{json_error, state_write_lock};
 use hermes_config::document;
+use hermes_config::profile_alias;
 use hermes_config::profile_config::{SOUL_FILE, read_identity_text, write_identity_text};
 use hermes_config::profile_create::CreateOptions;
 use hermes_config::profile_meta::read_meta;
@@ -41,6 +47,107 @@ use hermes_config::profile_remove::{gateway_running, stop_gateway};
 use hermes_config::profile_transfer;
 use hermes_config::profiles::{Profiles, normalize_name};
 use hermes_tools::memory_provider::RegistryProfileLifecycleHook;
+
+/// Outcome of a best-effort wrapper alias operation for dashboard profile lifecycle routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) enum ProfileAliasOutcome {
+    Created,
+    Collision,
+    Skipped,
+}
+
+/// Injectable wrapper alias manager (`~/.local/bin/<name>`), shared by dashboard create, rename,
+/// delete and import routes (upstream `profiles.py` wrapper generation/removal).
+pub(in crate::api_server::dashboard) trait ProfileAliasManager:
+    Send + Sync
+{
+    fn create_for(&self, profile_name: &str) -> ProfileAliasOutcome;
+    fn remove_for(&self, profile_name: &str) -> bool;
+}
+
+pub(in crate::api_server::dashboard) struct SystemProfileAliasManager;
+
+impl ProfileAliasManager for SystemProfileAliasManager {
+    fn create_for(&self, profile_name: &str) -> ProfileAliasOutcome {
+        if profile_alias::check_alias_collision(profile_name).is_some() {
+            return ProfileAliasOutcome::Collision;
+        }
+        match profile_alias::create_wrapper_script(profile_name, None) {
+            Ok(Some(_)) => ProfileAliasOutcome::Created,
+            _ => ProfileAliasOutcome::Skipped,
+        }
+    }
+
+    fn remove_for(&self, profile_name: &str) -> bool {
+        profile_alias::remove_wrapper_script(profile_name)
+    }
+}
+
+pub(in crate::api_server::dashboard) fn default_profile_alias_manager()
+-> Arc<dyn ProfileAliasManager> {
+    Arc::new(SystemProfileAliasManager)
+}
+
+/// Outcome of spawning one async Skills Hub install for a new profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) enum ProfileHubSkillOutcome {
+    Started(Option<u32>),
+    Failed(String),
+}
+
+/// Injectable hub-skill installer seam for `POST /api/profiles` (`hub_skills`).
+pub(in crate::api_server::dashboard) trait ProfileHubSkillInstaller:
+    Send + Sync
+{
+    fn install(&self, profile_name: &str, identifier: &str) -> ProfileHubSkillOutcome;
+}
+
+/// Default installer: spawns `hermes -p <profile> skills install <identifier> --yes` detached and
+/// returns its pid for the UI to poll.
+pub(in crate::api_server::dashboard) struct ProcessProfileHubSkillInstaller;
+
+impl ProfileHubSkillInstaller for ProcessProfileHubSkillInstaller {
+    fn install(&self, profile_name: &str, identifier: &str) -> ProfileHubSkillOutcome {
+        let Ok(executable) = std::env::current_exe() else {
+            return ProfileHubSkillOutcome::Failed(
+                "could not resolve the hermes executable".to_owned(),
+            );
+        };
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(["-p", profile_name, "skills", "install", identifier, "--yes"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                // Reap the short-lived install child; the gateway stays long-lived.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                ProfileHubSkillOutcome::Started(Some(pid))
+            }
+            Err(error) => ProfileHubSkillOutcome::Failed(error.to_string()),
+        }
+    }
+}
+
+pub(in crate::api_server::dashboard) fn default_profile_hub_skill_installer()
+-> Arc<dyn ProfileHubSkillInstaller> {
+    Arc::new(ProcessProfileHubSkillInstaller)
+}
 
 fn state_root(profile_root: &Path) -> PathBuf {
     let Some(parent) = profile_root.parent() else {
@@ -333,6 +440,8 @@ pub(super) async fn create_profile(
     let source_for_write = source_name.clone();
     let description_for_write = description.clone();
     let memory_registry = state.dashboard.memory_registry();
+    let alias_manager = state.dashboard.profile_alias_manager();
+    let hub_installer = state.dashboard.profile_hub_skill_installer();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let profiles = profiles_for_state_root(&root)?
             .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
@@ -441,11 +550,21 @@ pub(super) async fn create_profile(
             Some(&validate_model),
         );
         warnings.extend(report.warnings);
-        if !hub_skills.is_empty() {
-            warnings.push(format!(
-                "hub skill installs are not ported in this build; skipped {} identifier(s)",
-                hub_skills.len()
-            ));
+        let _ = alias_manager.create_for(&name_for_write);
+        let mut hub_installs = Vec::new();
+        for identifier in &hub_skills {
+            match hub_installer.install(&name_for_write, identifier) {
+                ProfileHubSkillOutcome::Started(pid) => {
+                    hub_installs.push(json!({"identifier": identifier, "pid": pid}));
+                }
+                ProfileHubSkillOutcome::Failed(error) => {
+                    hub_installs.push(json!({"identifier": identifier, "pid": null}));
+                    warnings.push(format!(
+                        "Spawning hub-skill install {identifier} for new profile {} failed: {error}",
+                        name_for_write
+                    ));
+                }
+            }
         }
         Ok(json!({
             "ok": true,
@@ -461,7 +580,7 @@ pub(super) async fn create_profile(
             "model_error": report.model_error.unwrap_or_default(),
             "mcp_written": report.mcp_written,
             "skills_disabled": report.skills_disabled,
-            "hub_installs": [],
+            "hub_installs": hub_installs,
             "mirrored": created.mirror.to_json(),
             "warnings": warnings,
         }))
@@ -619,6 +738,7 @@ pub(super) async fn rename_profile(
     let old_for_write = name.clone();
     let new_for_write = new_name.clone();
     let memory_registry = state.dashboard.memory_registry();
+    let alias_manager = state.dashboard.profile_alias_manager();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let profiles = profiles_for_state_root(&root)?
             .with_lifecycle_hook(Arc::new(RegistryProfileLifecycleHook::new(memory_registry)));
@@ -651,6 +771,8 @@ pub(super) async fn rename_profile(
             hermes_sqlite::rekey_profile_identity(profiles.state_root(), &old_canon, &new_canon);
         let _ = hermes_sqlite::rekey_profile_identity(&new_dir, &old_canon, &new_canon);
         let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
+        let _ = alias_manager.remove_for(&old_canon);
+        let _ = alias_manager.create_for(&new_canon);
         Ok(json!({
             "ok": true,
             "name": new_canon,
@@ -852,6 +974,7 @@ pub(super) async fn import_profile(State(state): State<GatewayState>, body: Byte
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let root = state.profile_root.clone();
+    let alias_manager = state.dashboard.profile_alias_manager();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let profiles = profiles_for_state_root(&root)?;
         let _guard = state_write_lock();
@@ -865,6 +988,7 @@ pub(super) async fn import_profile(State(state): State<GatewayState>, body: Byte
             .and_then(|name| name.to_str())
             .unwrap_or("")
             .to_owned();
+        let _ = alias_manager.create_for(&imported);
         let overlay_path = profile_dir.join("desktop.json");
         let desktop = if overlay_path.is_file() {
             std::fs::read_to_string(&overlay_path)
@@ -1032,6 +1156,7 @@ pub(super) async fn delete_profile(
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"));
     let root = state.profile_root.clone();
     let name_for_delete = name.clone();
+    let alias_manager = state.dashboard.profile_alias_manager();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let profiles = profiles_for_state_root(&root)?;
         let (canon, dir) = profiles.delete_target(&name_for_delete).map_err(|error| {
@@ -1066,6 +1191,7 @@ pub(super) async fn delete_profile(
             .remove_dir(&dir)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
         let _ = hermes_sqlite::purge_profile_identity(profiles.state_root(), &canon);
+        let _ = alias_manager.remove_for(&canon);
         Ok(json!({
             "ok": true,
             "name": canon,

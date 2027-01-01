@@ -1507,7 +1507,7 @@ pub(super) async fn issue_file_ticket(State(state): State<GatewayState>, body: B
         Some(Value::String(value)) => Some(value.clone()),
         Some(_) => return json_error(StatusCode::BAD_REQUEST, "session_id must be a string"),
     };
-    let scope = match scope::resolve_requested(&state, profile.as_deref(), true) {
+    let scope = match scope::resolve_requested_gated(&state, profile.as_deref(), true) {
         Ok(scope) => scope,
         Err(error) => return json_error(error.status(), error.detail()),
     };

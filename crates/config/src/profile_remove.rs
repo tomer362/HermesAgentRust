@@ -32,20 +32,36 @@ pub fn gateway_running(profile: &Path) -> bool {
     gateway_pid::read(profile).is_some_and(|record| gateway_pid::alive(&record))
 }
 
-#[cfg(unix)]
-fn force_kill(record: &gateway_pid::GatewayPid) {
-    if gateway_pid::alive(record)
-        && let Some(pid) = rustix::process::Pid::from_raw(record.pid as i32)
-    {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+/// Injectable process primitives for `_stop_gateway_process` so escalation tests stay
+/// deterministic and never signal a real process or sleep. The default implementation uses
+/// `gateway_pid` (SIGTERM/SIGKILL on Unix, `taskkill /T` then `taskkill /T /F` on Windows).
+pub trait GatewayStopHooks {
+    fn alive(&self, record: &gateway_pid::GatewayPid) -> bool {
+        gateway_pid::alive(record)
+    }
+    fn terminate(&self, record: &gateway_pid::GatewayPid) {
+        gateway_pid::terminate(record);
+    }
+    fn force_kill(&self, record: &gateway_pid::GatewayPid) {
+        gateway_pid::force_kill(record);
+    }
+    fn sleep(&self, duration: Duration) {
+        sleep(duration);
     }
 }
 
-#[cfg(not(unix))]
-fn force_kill(_record: &gateway_pid::GatewayPid) {}
+/// Default OS-backed hooks (graceful terminate, 500 ms poll, then force kill).
+pub struct SystemGatewayStopHooks;
+
+impl GatewayStopHooks for SystemGatewayStopHooks {}
 
 /// `_stop_gateway_process`: SIGTERM first, wait up to 10 s, then force.
 pub fn stop_gateway(profile: &Path) -> GatewayStop {
+    stop_gateway_with(profile, &SystemGatewayStopHooks)
+}
+
+/// `stop_gateway` with injectable process/liveness/sleep primitives.
+pub fn stop_gateway_with(profile: &Path, hooks: &dyn GatewayStopHooks) -> GatewayStop {
     let Some(record) = gateway_pid::read(profile) else {
         return GatewayStop::NotRunning;
     };
@@ -56,17 +72,17 @@ pub fn stop_gateway(profile: &Path) -> GatewayStop {
     {
         return GatewayStop::Refused(record.pid);
     }
-    if !gateway_pid::alive(&record) {
+    if !hooks.alive(&record) {
         return GatewayStop::AlreadyStopped;
     }
-    gateway_pid::terminate(&record);
+    hooks.terminate(&record);
     for _ in 0..20 {
-        sleep(Duration::from_millis(500));
-        if !gateway_pid::alive(&record) {
+        hooks.sleep(Duration::from_millis(500));
+        if !hooks.alive(&record) {
             return GatewayStop::Stopped(record.pid);
         }
     }
-    force_kill(&record);
+    hooks.force_kill(&record);
     GatewayStop::ForceStopped(record.pid)
 }
 
@@ -325,6 +341,91 @@ mod tests {
         );
         assert_eq!(stop_gateway(other.path()), GatewayStop::NotRunning);
     }
+    struct FakeStopHooks {
+        alive: std::cell::Cell<bool>,
+        die_after_sleep: Option<usize>,
+        terminate_calls: std::cell::Cell<usize>,
+        force_calls: std::cell::Cell<usize>,
+        sleep_calls: std::cell::Cell<usize>,
+    }
+
+    impl FakeStopHooks {
+        fn alive(value: bool, die_after_sleep: Option<usize>) -> Self {
+            Self {
+                alive: std::cell::Cell::new(value),
+                die_after_sleep,
+                terminate_calls: std::cell::Cell::new(0),
+                force_calls: std::cell::Cell::new(0),
+                sleep_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl GatewayStopHooks for FakeStopHooks {
+        fn alive(&self, _record: &gateway_pid::GatewayPid) -> bool {
+            self.alive.get()
+        }
+        fn terminate(&self, _record: &gateway_pid::GatewayPid) {
+            self.terminate_calls.set(self.terminate_calls.get() + 1);
+        }
+        fn force_kill(&self, _record: &gateway_pid::GatewayPid) {
+            self.force_calls.set(self.force_calls.get() + 1);
+            self.alive.set(false);
+        }
+        fn sleep(&self, _duration: Duration) {
+            let calls = self.sleep_calls.get() + 1;
+            self.sleep_calls.set(calls);
+            if self.die_after_sleep == Some(calls) {
+                self.alive.set(false);
+            }
+        }
+    }
+
+    fn write_pid_record(root: &Path) {
+        fs::write(
+            root.join("gateway.pid"),
+            r#"{"pid": 4242, "kind": "hermes-gateway"}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stop_gateway_escalates_after_the_graceful_poll_window() {
+        let state = tempdir().unwrap();
+        write_pid_record(state.path());
+        let hooks = FakeStopHooks::alive(true, None);
+        assert_eq!(
+            stop_gateway_with(state.path(), &hooks),
+            GatewayStop::ForceStopped(4242)
+        );
+        assert_eq!(hooks.terminate_calls.get(), 1);
+        assert_eq!(hooks.sleep_calls.get(), 20);
+        assert_eq!(hooks.force_calls.get(), 1);
+    }
+
+    #[test]
+    fn stop_gateway_reports_graceful_stop_and_already_stopped_without_escalating() {
+        let state = tempdir().unwrap();
+        write_pid_record(state.path());
+        let hooks = FakeStopHooks::alive(true, Some(2));
+        assert_eq!(
+            stop_gateway_with(state.path(), &hooks),
+            GatewayStop::Stopped(4242)
+        );
+        assert_eq!(hooks.terminate_calls.get(), 1);
+        assert_eq!(hooks.sleep_calls.get(), 2);
+        assert_eq!(hooks.force_calls.get(), 0);
+
+        let dead = FakeStopHooks::alive(false, None);
+        assert_eq!(
+            stop_gateway_with(state.path(), &dead),
+            GatewayStop::AlreadyStopped
+        );
+        assert_eq!(dead.terminate_calls.get(), 0);
+        assert_eq!(dead.force_calls.get(), 0);
+        assert_eq!(dead.sleep_calls.get(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn remove_tree_clears_read_only_bits_and_does_not_follow_symlinks() {
