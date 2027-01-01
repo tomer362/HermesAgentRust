@@ -213,7 +213,7 @@ fn snapshot_path(root: &Path, job_id: &str) -> PathBuf {
         .join(SNAPSHOT_FILENAME)
 }
 
-fn read_last_output(root: &Path, job_id: &str) -> String {
+fn read_last_output(root: &Path, job_id: &str, now_iso: &str) -> String {
     let Ok(path) = safe_job_component(job_id).map(|()| snapshot_path(root, job_id)) else {
         return String::new();
     };
@@ -224,11 +224,12 @@ fn read_last_output(root: &Path, job_id: &str) -> String {
             .replace('\r', "\n"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
-            cron_log::log(
+            cron_log::log_at_iso(
                 root,
                 "WARNING",
                 "cron.monitor",
                 &format!("Monitor: failed to read last output for {job_id:?}: {error}"),
+                now_iso,
             );
             String::new()
         }
@@ -378,11 +379,12 @@ pub async fn check_monitor(
 ) -> MonitorOutcome {
     let (ok, output) = run_monitor_source(root, job, timeout, cancel).await;
     if !ok {
-        cron_log::log(
+        cron_log::log_at_iso(
             root,
             "ERROR",
             "cron.monitor",
             &format!("Job '{job_id}': monitor source failed: {output}"),
+            now_iso,
         );
         return MonitorOutcome {
             ok: false,
@@ -401,11 +403,12 @@ pub async fn check_monitor(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if last_hash.as_deref() == Some(new_hash.as_str()) {
-        cron_log::log(
+        cron_log::log_at_iso(
             root,
             "INFO",
             "cron.monitor",
             &format!("Job '{job_id}': monitor output unchanged — suppressing agent run"),
+            now_iso,
         );
         return MonitorOutcome {
             ok: true,
@@ -420,7 +423,7 @@ pub async fn check_monitor(
     let old_output = if first_run {
         String::new()
     } else {
-        read_last_output(root, job_id)
+        read_last_output(root, job_id, now_iso)
     };
     let mut shown = output.clone();
     if shown.chars().count() > MAX_OUTPUT_CHARS {
@@ -439,11 +442,12 @@ pub async fn check_monitor(
         )
     };
     if let Err(error) = write_last_output(root, job_id, &output) {
-        cron_log::log(
+        cron_log::log_at_iso(
             root,
             "WARNING",
             "cron.monitor",
             &format!("Monitor: failed to persist last output for {job_id:?}: {error}"),
+            now_iso,
         );
         return MonitorOutcome {
             ok: false,

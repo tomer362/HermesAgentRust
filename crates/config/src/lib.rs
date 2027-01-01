@@ -37,6 +37,7 @@ pub mod profile_provision;
 pub mod profile_remove;
 pub mod profile_transfer;
 pub mod profiles;
+pub mod profiles_run_elsewhere;
 pub mod providers;
 pub mod proxy_sources;
 pub mod redaction;

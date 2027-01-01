@@ -96,6 +96,14 @@ pub trait PromptClient: Send + Sync {
     }
 }
 
+/// One staged local attachment passed to the native backend for prompt admission metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnAttachment {
+    pub path: String,
+    pub mime_type: String,
+    pub bytes: usize,
+}
+
 pub struct TurnRunRequest {
     pub session_id: SessionId,
     pub cwd: String,
@@ -105,11 +113,16 @@ pub struct TurnRunRequest {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Explicit service-tier word (`normal`, `fast`, `auto`, `cold`, `ultrafast`); `None`
+    /// inherits the profile's `agent.service_tier` default.
+    pub service_tier: Option<String>,
     pub steer: SteerQueue,
     pub prompts: Option<Arc<dyn PromptClient>>,
     /// Session-local MCP server specs (for example ACP editor `mcpServers`) merged into this
     /// turn's MCP selection without persisting them to profile config.
     pub mcp_servers: Vec<(String, hermes_tools::mcp::ServerConfig)>,
+    /// Staged attachment metadata (ACP editor images) carried for prompt admission/runner hosts.
+    pub attachments: Vec<TurnAttachment>,
     /// ACP edit-approval mode for this turn; `None` leaves ordinary host approval behavior.
     pub edit_approval: Option<EditApprovalPolicy>,
 }
@@ -502,9 +515,11 @@ impl TurnRunner for ProfileBackend {
             model: None,
             provider: None,
             reasoning_effort: None,
+            service_tier: None,
             steer: SteerQueue::default(),
             prompts: None,
             mcp_servers: Vec::new(),
+            attachments: Vec::new(),
             edit_approval: None,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
@@ -1273,6 +1288,11 @@ impl ProfileBackend {
             };
         let definitions = tools.definitions().context("build tool definitions")?;
         let local_trigger_tokens = Some(compaction_policy_from_config(&config).threshold_tokens());
+        let has_history = session.has_messages().await.unwrap_or(false);
+        let tier_base_url = route
+            .as_ref()
+            .map(|route| route.base_url.clone())
+            .or_else(|| config.base_url.clone());
         let model = if let Some(fixture) = &self.fixture {
             ChatModel::Fixture(FixtureModel::open(fixture)?)
         } else {
@@ -1323,7 +1343,7 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
-            auxiliary::apply_for_native_with_headers_and_trigger(
+            let mut built = auxiliary::apply_for_native_with_headers_and_trigger(
                 &root,
                 Some(request.session_id.as_str()),
                 built,
@@ -1333,7 +1353,24 @@ impl ProfileBackend {
                 &config.native,
                 &config.default_headers,
                 local_trigger_tokens,
-            )
+            );
+            let tier_word = match request.service_tier.as_deref() {
+                Some(word) => hermes_config::model::parse_service_tier(word).map(str::to_owned),
+                None => config.service_tier.clone(),
+            };
+            let tier_wire = tier_word
+                .filter(|word| word != "cold" || !has_history)
+                .and_then(|word| {
+                    hermes_providers::fast_mode::resolve_request_service_tier(
+                        &word,
+                        &model_name,
+                        provider_name.as_deref().unwrap_or(""),
+                        tier_base_url.as_deref(),
+                    )
+                    .map(str::to_owned)
+                });
+            built.set_service_tier(tier_wire);
+            built
         };
         let max_model_calls = config.max_turns.unwrap_or(DEFAULT_MAX_MODEL_CALLS);
         let mut compaction = compaction_policy_from_config(&config);
@@ -1546,9 +1583,11 @@ def register(ctx):
             model: None,
             provider: None,
             reasoning_effort: None,
+            service_tier: None,
             steer: SteerQueue::default(),
             prompts: None,
             mcp_servers: Vec::new(),
+            attachments: Vec::new(),
             edit_approval: None,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
@@ -1571,5 +1610,105 @@ def register(ctx):
         if let Some(host) = prepared._plugin_host {
             host.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_profile_and_request_service_tier_overrides() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-6.1-sol\n  base_url: https://api.openai.com/v1\nagent:\n  service_tier: fast\n",
+        )
+        .unwrap();
+        let backend = ProfileBackend::new(root.clone()).with_platform("acp");
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let mut request = TurnRunRequest {
+            session_id: SessionId::new_interactive(),
+            cwd: root.display().to_string(),
+            source: "acp".to_owned(),
+            title: None,
+            text: "hello".to_owned(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            service_tier: None,
+            steer: SteerQueue::default(),
+            prompts: None,
+            mcp_servers: Vec::new(),
+            attachments: Vec::new(),
+            edit_approval: None,
+        };
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), Some("priority"));
+        drop(prepared);
+
+        request.service_tier = Some("normal".to_owned());
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), None);
+        drop(prepared);
+
+        request.service_tier = Some("ultrafast".to_owned());
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), Some("ultrafast"));
+        drop(prepared);
+
+        request.service_tier = Some("cold".to_owned());
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), Some("priority"));
+        drop(prepared);
+        // A cold window only applies to a session with no prior history.
+        {
+            use hermes_runtime::Session as _;
+            let (mut session, _) = hermes_sqlite::SqliteSession::open_or_create(
+                root.clone(),
+                request.session_id.clone(),
+            )
+            .await
+            .unwrap();
+            session
+                .append(&[Message::User {
+                    content: "prior".to_owned(),
+                }])
+                .await
+                .unwrap();
+        }
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), None);
+    }
+
+    #[tokio::test]
+    async fn fixture_prepare_with_service_tier_keeps_fixture_model() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "agent:\n  service_tier: ultrafast\n",
+        )
+        .unwrap();
+        let fixture = root.join("fixture.json");
+        std::fs::write(&fixture, "[]").unwrap();
+        let backend = ProfileBackend::new(root.clone()).with_fixture(fixture);
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let request = TurnRunRequest {
+            session_id: SessionId::new_interactive(),
+            cwd: root.display().to_string(),
+            source: "acp".to_owned(),
+            title: None,
+            text: "hello".to_owned(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            service_tier: Some("fast".to_owned()),
+            steer: SteerQueue::default(),
+            prompts: None,
+            mcp_servers: Vec::new(),
+            attachments: Vec::new(),
+            edit_approval: None,
+        };
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.model.service_tier(), None);
     }
 }

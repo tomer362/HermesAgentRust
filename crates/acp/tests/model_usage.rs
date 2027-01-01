@@ -343,7 +343,7 @@ async fn prompt_emits_context_window_usage_update_indicator() {
     let usage = frames
         .iter()
         .filter_map(|frame| frame.pointer("/params/update"))
-        .find(|update| update["sessionUpdate"] == "usage_update")
+        .rfind(|update| update["sessionUpdate"] == "usage_update")
         .expect("usage_update notification");
     assert_eq!(usage["size"], 100000);
     assert_eq!(usage["used"], 150);

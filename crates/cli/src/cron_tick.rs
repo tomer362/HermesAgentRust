@@ -66,6 +66,9 @@ impl Ctx {
     fn now_local(&self) -> DateTime<FixedOffset> {
         self.local(self.now)
     }
+    fn log(&self, level: &str, component: &str, message: &str) {
+        cron_log::log_at(&self.root, level, component, message, self.now);
+    }
 }
 
 fn jobs_path(root: &Path) -> PathBuf {
@@ -631,8 +634,7 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     }
 
     let job_name = object.get("name").and_then(Value::as_str).unwrap_or(id);
-    cron_log::log(
-        &ctx.root,
+    ctx.log(
         "INFO",
         "cron.scheduler",
         &format!("Running job '{job_name}' (ID: {id})"),
@@ -650,8 +652,7 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     let outcome = match executed {
         Ok(outcome) => outcome,
         Err(error) => {
-            cron_log::log(
-                &ctx.root,
+            ctx.log(
                 "ERROR",
                 "cron.scheduler",
                 &format!("Job '{id}': dispatch failed: {error:#}"),
@@ -662,24 +663,15 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     };
     let verdict = Verdict::of(&outcome);
     match &verdict {
-        Verdict::Ok => cron_log::log(
-            &ctx.root,
+        Verdict::Ok => ctx.log(
             "INFO",
             "cron.scheduler",
             &format!("Job '{job_name}' completed successfully"),
         ),
-        Verdict::Failed(detail) => cron_log::log(
-            &ctx.root,
-            "ERROR",
-            "cron.scheduler",
-            &format!("Job '{id}': {detail}"),
-        ),
-        Verdict::Cancelled => cron_log::log(
-            &ctx.root,
-            "INFO",
-            "cron.scheduler",
-            &format!("Job '{id}': cancelled"),
-        ),
+        Verdict::Failed(detail) => {
+            ctx.log("ERROR", "cron.scheduler", &format!("Job '{id}': {detail}"))
+        }
+        Verdict::Cancelled => ctx.log("INFO", "cron.scheduler", &format!("Job '{id}': cancelled")),
     }
     record_run(ctx, id, &spec, &verdict, false)?;
     out.push(format!("{id}: ran {occurrence}: {}", verdict.label()));
@@ -948,8 +940,7 @@ pub async fn run_manual(
         }
     }
     let job_name = object.get("name").and_then(Value::as_str).unwrap_or(&id);
-    cron_log::log(
-        &root,
+    ctx.log(
         "INFO",
         "cron.scheduler",
         &format!("Running job '{job_name}' (ID: {id})"),
@@ -967,8 +958,7 @@ pub async fn run_manual(
     let outcome = match executed {
         Ok(outcome) => outcome,
         Err(error) => {
-            cron_log::log(
-                &root,
+            ctx.log(
                 "ERROR",
                 "cron.scheduler",
                 &format!("Job '{id}': dispatch failed: {error:#}"),
@@ -983,24 +973,15 @@ pub async fn run_manual(
     };
     let verdict = Verdict::of(&outcome);
     match &verdict {
-        Verdict::Ok => cron_log::log(
-            &root,
+        Verdict::Ok => ctx.log(
             "INFO",
             "cron.scheduler",
             &format!("Job '{job_name}' completed successfully"),
         ),
-        Verdict::Failed(detail) => cron_log::log(
-            &root,
-            "ERROR",
-            "cron.scheduler",
-            &format!("Job '{id}': {detail}"),
-        ),
-        Verdict::Cancelled => cron_log::log(
-            &root,
-            "INFO",
-            "cron.scheduler",
-            &format!("Job '{id}': cancelled"),
-        ),
+        Verdict::Failed(detail) => {
+            ctx.log("ERROR", "cron.scheduler", &format!("Job '{id}': {detail}"))
+        }
+        Verdict::Cancelled => ctx.log("INFO", "cron.scheduler", &format!("Job '{id}': cancelled")),
     }
     record_run(&ctx, &id, &spec, &verdict, extra)?;
     let next = cron_list::resolve_job(&root, &id)?.and_then(|job| {

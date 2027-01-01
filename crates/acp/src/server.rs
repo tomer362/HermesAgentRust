@@ -58,9 +58,10 @@ use crate::protocol::{
 use crate::runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
 use crate::session_config::{
     EDIT_APPROVAL_POLICY_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
-    config_options as build_config_options, mode_for_policy, reasoning_value,
-    service_tier_supported, service_tier_value,
+    config_options as build_config_options, effective_service_tier, mode_for_policy,
+    reasoning_value, service_tier_supported, service_tier_value,
 };
+use crate::staging::{RemoteImageFetcher, stage_prompt_images};
 use crate::updates::{
     AssistantMessageIdAllocator, agent_message_update, history_updates, session_info_update,
     thought_update, tool_complete_update, tool_start_update, usage_update, user_message_update,
@@ -228,6 +229,9 @@ pub struct AcpServerConfig {
     pub replay_limits: RelayReplayLimits,
     /// Optional live/cached model catalog seam; `None` uses the profile's on-disk cache only.
     pub model_catalog: Option<Arc<dyn ModelCatalogSource>>,
+    /// Optional remote image fetch seam for ACP prompt `http(s)` image URLs; `None` uses the
+    /// shared SSRF/redirect/size guarded media downloader.
+    pub remote_image_fetcher: Option<Arc<dyn RemoteImageFetcher>>,
 }
 
 impl Default for AcpServerConfig {
@@ -242,6 +246,7 @@ impl Default for AcpServerConfig {
             allow_editor_mcp: true,
             replay_limits: RelayReplayLimits::default(),
             model_catalog: None,
+            remote_image_fetcher: None,
         }
     }
 }
@@ -289,6 +294,11 @@ impl AcpServerConfig {
 
     pub fn with_model_catalog(mut self, catalog: Arc<dyn ModelCatalogSource>) -> Self {
         self.model_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_remote_image_fetcher(mut self, fetcher: Arc<dyn RemoteImageFetcher>) -> Self {
+        self.remote_image_fetcher = Some(fetcher);
         self
     }
 }
@@ -340,6 +350,8 @@ struct SessionInner {
     last_active: f64,
     editor_mcp: Option<EditorMcpSelection>,
     editor_mcp_servers: Vec<EditorMcpServer>,
+    /// Current internal Hermes head when a runner reports a compression rotation.
+    current_hermes_session_id: Option<String>,
 }
 
 impl SessionInner {
@@ -367,6 +379,7 @@ impl SessionInner {
             last_active: now_secs(),
             editor_mcp: None,
             editor_mcp_servers: Vec::new(),
+            current_hermes_session_id: None,
         }
     }
 }
@@ -1152,8 +1165,8 @@ impl AcpServer {
         )
     }
 
-    /// Broadcast the Zed context indicator (`usage_update`) for the session's current route.
-    fn send_usage_update(&self, session: &SessionState) {
+    /// Context indicator (`usage_update`) for the session's current route and transcript.
+    fn usage_update_value(&self, session: &SessionState) -> Option<Value> {
         let (model, provider, history, last_context_tokens) = {
             let inner = lock(&session.inner);
             (
@@ -1163,19 +1176,43 @@ impl AcpServer {
                 inner.last_context_tokens,
             )
         };
-        let Some(size) =
-            context_window(self.inner.config.profile_root.as_deref(), &model, &provider)
-        else {
+        let size = context_window(self.inner.config.profile_root.as_deref(), &model, &provider)?;
+        let used = estimate_context_tokens(&history).max(last_context_tokens);
+        Some(usage_update(size, used))
+    }
+
+    /// Broadcast the Zed context indicator (`usage_update`) for the session's current route.
+    fn send_usage_update(&self, session: &SessionState) {
+        let Some(update) = self.usage_update_value(session) else {
             return;
         };
-        let used = estimate_context_tokens(&history).max(last_context_tokens);
-        self.broadcast_session_update(&session.id, usage_update(size, used));
+        self.broadcast_session_update(&session.id, update);
+    }
+
+    /// Attach-time context indicator scheduled after a session reply for the attaching viewer.
+    fn send_attach_usage_update(&self, connection: &Connection, session_id: &str) {
+        let Some(session) = self.get_session(session_id) else {
+            return;
+        };
+        let Some(update) = self.usage_update_value(&session) else {
+            return;
+        };
+        connection.send_notification(
+            "session/update",
+            json!({ "sessionId": session_id, "update": update }),
+        );
     }
 
     fn session_config_options(&self, session: &SessionState) -> Vec<Value> {
         let inner = lock(&session.inner);
         let models = self.model_state(&inner.model, &inner.provider);
-        build_config_options(models.as_ref(), &inner.mode, &inner.config)
+        let mut config = inner.config.clone();
+        config
+            .entry(SERVICE_TIER_CONFIG_ID.to_owned())
+            .or_insert_with(|| {
+                effective_service_tier(self.inner.config.profile_root.as_deref(), &inner.config)
+            });
+        build_config_options(models.as_ref(), &inner.mode, &config)
     }
 
     fn broadcast_config_update(&self, session_id: &str) {
@@ -1192,19 +1229,17 @@ impl AcpServer {
         );
     }
 
-    fn provenance_meta(&self, acp_session_id: &str) -> Value {
-        json!({
-            "hermes": {
-                "sessionProvenance": {
-                    "acpSessionId": acp_session_id,
-                    "currentHermesSessionId": acp_session_id,
-                    "rootHermesSessionId": acp_session_id,
-                    "parentHermesSessionId": Value::Null,
-                    "sessionKind": "root",
-                    "compressionDepth": 0,
-                }
-            }
-        })
+    fn session_provenance_meta(&self, session: &SessionState, previous: Option<&str>) -> Value {
+        let current = lock(&session.inner)
+            .current_hermes_session_id
+            .clone()
+            .unwrap_or_else(|| session.id.clone());
+        crate::provenance::session_provenance_meta(
+            self.inner.config.profile_root.as_deref(),
+            &session.id,
+            &current,
+            previous,
+        )
     }
 
     fn session_response(&self, session: &SessionState) -> Value {
@@ -1221,6 +1256,12 @@ impl AcpServer {
         };
         let _ = cwd;
         let models = self.model_state(&model, &provider);
+        let mut config = config;
+        let service_tier_default =
+            effective_service_tier(self.inner.config.profile_root.as_deref(), &config);
+        config
+            .entry(SERVICE_TIER_CONFIG_ID.to_owned())
+            .or_insert(service_tier_default);
         let options = build_config_options(models.as_ref(), &mode, &config);
         let mut response = Map::new();
         response.insert("sessionId".to_owned(), json!(session.id));
@@ -1229,7 +1270,7 @@ impl AcpServer {
             response.insert("models".to_owned(), models.clone());
         }
         response.insert("configOptions".to_owned(), json!(options));
-        let mut meta = self.provenance_meta(&session.id);
+        let mut meta = self.session_provenance_meta(session, None);
         if let Some(hermes) = meta.get_mut("hermes").and_then(Value::as_object_mut) {
             hermes.insert("relay".to_owned(), self.replay_meta(&session.id));
             if let Some(selection) = editor_mcp {
@@ -2834,6 +2875,13 @@ impl AcpServer {
                 fingerprint: Some(fingerprint),
             });
         }
+        let staged_attachments = stage_prompt_images(
+            &mut normalized,
+            self.inner.config.profile_root.as_deref(),
+            self.inner.config.remote_image_fetcher.as_deref(),
+        )
+        .await?;
+        text = normalized.text.clone();
         let cancel = CancellationToken::new();
         let steer = {
             let mut inner = lock(&session.inner);
@@ -2844,12 +2892,13 @@ impl AcpServer {
             inner.message_ids.close();
             inner.steer.clone()
         };
-        let (model, provider, reasoning_effort, title, editor_mcp_servers, mode) = {
+        let (model, provider, reasoning_effort, service_tier, title, editor_mcp_servers, mode) = {
             let inner = lock(&session.inner);
             (
                 inner.model.clone(),
                 inner.provider.clone(),
                 inner.config.get(REASONING_CONFIG_ID).cloned(),
+                inner.config.get(SERVICE_TIER_CONFIG_ID).cloned(),
                 inner.title.clone(),
                 inner.editor_mcp_servers.clone(),
                 inner.mode.clone(),
@@ -2879,10 +2928,12 @@ impl AcpServer {
             model: (!model.trim().is_empty()).then_some(model),
             provider: (!provider.trim().is_empty()).then_some(provider),
             reasoning_effort,
+            service_tier,
             title,
             steer,
             prompts: Some(prompts),
             mcp_servers: editor_mcp_servers,
+            attachments: staged_attachments,
             edit_approval: Some(hermes_tools::edit_approval::EditApprovalPolicy::parse(
                 mode_for_policy(&mode),
             )),
@@ -2895,6 +2946,7 @@ impl AcpServer {
         let mut streamed = String::new();
         let mut usage_event: Option<TokenUsage> = None;
         let mut open_tools: HashMap<String, String> = HashMap::new();
+        let mut committed_head: Option<String> = None;
         while let Some(event) = events_rx.recv().await {
             match event {
                 TurnEvent::Text { delta } => {
@@ -2937,7 +2989,12 @@ impl AcpServer {
                         tool_complete_update(&id, &name, "failed"),
                     );
                 }
-                TurnEvent::Committed { .. } => {}
+                TurnEvent::Committed { session_id, .. } => {
+                    let head = session_id.as_str().to_owned();
+                    if head != session.id {
+                        committed_head = Some(head);
+                    }
+                }
             }
         }
         let joined = join.await;
@@ -3060,6 +3117,29 @@ impl AcpServer {
         }
         if error_text.is_some() {
             final_text = error_text;
+        }
+        if let Some(new_head) = committed_head {
+            let previous_head = {
+                let mut inner = lock(&session.inner);
+                let previous = inner
+                    .current_hermes_session_id
+                    .clone()
+                    .unwrap_or_else(|| session.id.clone());
+                inner.current_hermes_session_id = Some(new_head.clone());
+                previous
+            };
+            if previous_head != new_head {
+                let title = lock(&session.inner).title.clone();
+                let meta = self.session_provenance_meta(&session, Some(&previous_head));
+                self.broadcast_session_update(
+                    &session.id,
+                    session_info_update(
+                        title.as_deref(),
+                        Some(&chrono::Utc::now().to_rfc3339()),
+                        Some(meta),
+                    ),
+                );
+            }
         }
         self.send_usage_update(&session);
         self.persist_session_state(&session).await;
@@ -3299,6 +3379,7 @@ impl AcpServer {
                     )
                     .await;
                 self.persist_session_state(session).await;
+                self.send_usage_update(session);
                 SlashOutcome::Answer("Conversation history cleared.".to_owned())
             }
             "compress" => {
@@ -3359,14 +3440,20 @@ impl AcpServer {
                                 .clone()
                                 .unwrap_or_else(|| "No changes from compression.".to_owned())
                         };
+                        let mut history_replaced = false;
                         if let Some(messages) = outcome.messages {
                             let mut inner = lock(&session.inner);
                             inner.history = messages;
+                            inner.last_context_tokens = 0;
                             inner.message_ids.close();
                             inner.last_active = now_secs();
+                            history_replaced = true;
                         }
                         self.retire_unacked(&session.id);
                         self.persist_session_state(session).await;
+                        if history_replaced {
+                            self.send_usage_update(session);
+                        }
                         SlashOutcome::Answer(reply)
                     }
                 }
@@ -3438,7 +3525,7 @@ impl AcpServer {
                     }
                 }
                 lock(&session.inner).title = Some(new_title.clone());
-                let meta = self.provenance_meta(&session.id);
+                let meta = self.session_provenance_meta(session, None);
                 self.broadcast_session_update(
                     &session.id,
                     session_info_update(
@@ -4080,6 +4167,7 @@ where
                     "update": slash_commands::available_commands_update(),
                 }),
             );
+            server.send_attach_usage_update(&connection, &session_id);
         }
     }
     let ended = server.detach_connection(connection_id);

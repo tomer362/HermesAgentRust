@@ -48,25 +48,28 @@ pub fn service_tier_supported(model: &str, provider: &str) -> bool {
     if model.is_empty() {
         return false;
     }
-    let provider_lower = provider.trim().to_ascii_lowercase();
-    let normalized = hermes_providers::catalog::normalize_provider(&provider_lower);
-    if hermes_providers::capabilities::is_anthropic_fast_mode_model(model) {
-        return provider_lower.is_empty()
-            || normalized == "anthropic"
-            || provider_lower == "anthropic";
+    hermes_providers::fast_mode::model_supports_fast_mode(model, provider)
+}
+
+/// User-facing tier in force for a session: its explicit pick, else the profile's
+/// `agent.service_tier` default, else `normal`.
+pub fn effective_service_tier(
+    profile_root: Option<&Path>,
+    config: &HashMap<String, String>,
+) -> String {
+    if let Some(value) = config.get(SERVICE_TIER_CONFIG_ID) {
+        return value.clone();
     }
-    if hermes_providers::catalog::is_openai_fast_model(model) {
-        return provider_lower.is_empty()
-            || matches!(
-                normalized.as_str(),
-                "openai" | "openai-api" | "openai-codex"
-            )
-            || matches!(
-                provider_lower.as_str(),
-                "openai" | "openai-api" | "openai-codex"
-            );
+    match crate::model_catalog::load_profile_config(profile_root)
+        .service_tier
+        .as_deref()
+    {
+        Some("priority") | Some("fast") => "fast".to_owned(),
+        Some("ultrafast") => "ultrafast".to_owned(),
+        Some("auto") => "auto".to_owned(),
+        Some("cold") => "cold".to_owned(),
+        _ => "normal".to_owned(),
     }
-    false
 }
 
 fn split_choice(choice: &str) -> (String, String) {
@@ -89,7 +92,7 @@ fn select_option(
     name: &str,
     category: &str,
     current: Value,
-    options: Vec<(&str, &str)>,
+    options: Vec<(String, String)>,
 ) -> Value {
     json!({
         "id": id,
@@ -104,6 +107,12 @@ fn select_option(
     })
 }
 
+fn text_options(rows: Vec<(&str, &str)>) -> Vec<(String, String)> {
+    rows.into_iter()
+        .map(|(value, label)| (value.to_owned(), label.to_owned()))
+        .collect()
+}
+
 /// Build the ACP `configOptions` list from the session mode, model state and config values.
 pub fn config_options(
     models: Option<&Value>,
@@ -115,11 +124,11 @@ pub fn config_options(
         "Edits",
         "mode",
         json!(policy_for_mode(mode)),
-        vec![
+        text_options(vec![
             ("ask", "Default"),
             ("workspace_session", "Accept Edits"),
             ("session", "Don't Ask"),
-        ],
+        ]),
     )];
     if let Some(models) = models {
         let current = models
@@ -145,7 +154,7 @@ pub fn config_options(
             "Model",
             "model",
             json!(current),
-            rows,
+            text_options(rows),
         ));
     }
     let effort = config
@@ -168,7 +177,7 @@ pub fn config_options(
         "Reasoning effort",
         "thought_level",
         json!(current_effort),
-        effort_choices,
+        text_options(effort_choices),
     ));
     if let Some(models) = models
         && let Some(current_model_id) = models.get("currentModelId").and_then(Value::as_str)
@@ -182,21 +191,38 @@ pub fn config_options(
         } else {
             provider
         };
-        if service_tier_supported(&model, &provider) {
+        let choices = hermes_providers::fast_mode::service_tier_choices(&model, &provider);
+        if !choices.is_empty() {
             let current = config
                 .get(SERVICE_TIER_CONFIG_ID)
                 .map(String::as_str)
-                .filter(|value| SERVICE_TIER_LABELS.iter().any(|(key, _)| key == value))
+                .filter(|value| service_tier_value(value))
                 .unwrap_or("normal");
+            let mut rows: Vec<(String, String)> = choices
+                .iter()
+                .map(|value| {
+                    let label = SERVICE_TIER_LABELS
+                        .iter()
+                        .find(|(key, _)| key == value)
+                        .map(|(_, label)| *label)
+                        .unwrap_or(*value);
+                    ((*value).to_owned(), label.to_owned())
+                })
+                .collect();
+            if !choices.contains(&current) {
+                let label = SERVICE_TIER_LABELS
+                    .iter()
+                    .find(|(key, _)| *key == current)
+                    .map(|(_, label)| format!("{label} (unavailable on this route)"))
+                    .unwrap_or_else(|| current.to_owned());
+                rows.push((current.to_owned(), label));
+            }
             options.push(select_option(
                 SERVICE_TIER_CONFIG_ID,
                 "Service tier",
                 "other",
                 json!(current),
-                SERVICE_TIER_LABELS
-                    .iter()
-                    .map(|(key, label)| (*key, *label))
-                    .collect(),
+                rows,
             ));
         }
     }

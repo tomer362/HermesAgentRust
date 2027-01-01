@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
 use crate::cron_log;
@@ -327,15 +328,16 @@ fn output_files_newest_first(dir: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(path, _, _)| path).collect()
 }
 
-fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
+fn latest_usable_archive(root: &Path, source_job_id: &str, now: DateTime<Utc>) -> Option<String> {
     let dir = output_dir(root, source_job_id)?;
     for file in output_files_newest_first(&dir) {
         let document = std::fs::read_to_string(&file).map_err(|error| {
-            cron_log::log(
+            cron_log::log_at(
                 root,
                 "WARNING",
                 "cron.scheduler",
                 &format!("context_from: failed to read output for job {source_job_id:?}: {error}"),
+                now,
             );
             error
         });
@@ -384,25 +386,38 @@ fn context_from_ids(job: &Map<String, Value>, job_id: &str) -> (Vec<String>, Vec
 }
 
 /// Prepend the latest usable output of each `context_from` job (or `"self"` continuity).
+#[allow(dead_code)]
 pub fn inject_context_from(
     root: &Path,
     job_id: &str,
     job: &Map<String, Value>,
     prompt: String,
 ) -> (String, bool) {
+    inject_context_from_at(root, job_id, job, prompt, Utc::now())
+}
+
+/// [`inject_context_from`] with the scheduler's injected clock for deterministic log records.
+pub fn inject_context_from_at(
+    root: &Path,
+    job_id: &str,
+    job: &Map<String, Value>,
+    prompt: String,
+    now: DateTime<Utc>,
+) -> (String, bool) {
     let mut prompt = prompt;
     let mut injected = false;
     let (source_ids, invalid) = context_from_ids(job, job_id);
     for bad in invalid {
-        cron_log::log(
+        cron_log::log_at(
             root,
             "WARNING",
             "cron.scheduler",
             &format!("context_from: skipping invalid job_id {bad:?} for job_id={job_id:?}"),
+            now,
         );
     }
     for source_id in source_ids {
-        let Some(answer) = latest_usable_archive(root, &source_id) else {
+        let Some(answer) = latest_usable_archive(root, &source_id, now) else {
             continue;
         };
         let clipped = clip_to_context_budget(&answer);

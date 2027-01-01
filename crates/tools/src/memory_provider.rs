@@ -16,10 +16,12 @@
 //! The built-in `MEMORY.md` / `USER.md` store, its threat scanning and char limits are
 //! untouched and remain owned by [`crate::memory_tool::MemoryStore`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use hermes_config::memory_provider::{
     MemoryProviderConfig, ProviderConfigSchema, ProviderField, ProviderStatusRow,
@@ -29,7 +31,16 @@ use hermes_config::secret_scope::{ProfileSecretScope, with_secret_scope};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::memory_bounds::{
+    BACKGROUND_CALL_STALL_SECONDS, BackgroundExecutor, BackgroundTaskKind, DrainReport,
+    DrainStatus, EXTERNAL_PREFETCH_TIMEOUT, GateKey, PrefetchRun, PrefetchRunner, PrefetchTask,
+    RELEASE_FLUSH_TIMEOUT, SYNC_DRAIN_TIMEOUT, ShutdownDrainState, StuckCallGate,
+    ThreadPrefetchRunner, shared_background_gate, shared_prefetch_gate,
+};
 use crate::memory_context::sanitize_context;
+use crate::memory_scope::{
+    InstanceClaimRegistry, SHARED_INSTANCE_REFUSAL, next_owner_id, shared_instance_claims,
+};
 
 /// Default glyph for recall indicators; providers may use their own brand mark.
 pub const INDICATOR_GLYPH: &str = "🧠";
@@ -501,9 +512,64 @@ fn lock_manager(mutex: &Mutex<MemoryManager>) -> std::sync::MutexGuard<'_, Memor
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Shared thread-safe provider handle. Foreground calls lock it per call; background sync
+/// work and timed-out prefetch tasks clone the handle so they can continue detached.
+pub type SharedMemoryProvider = Arc<Mutex<Box<dyn MemoryProvider>>>;
+
+fn lock_provider(handle: &SharedMemoryProvider) -> MutexGuard<'_, Box<dyn MemoryProvider>> {
+    handle.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Foreground callers wait only briefly for a provider lock so a wedged detached background
+/// call can never stall the turn; a busy provider is skipped instead.
+const FOREGROUND_PROVIDER_LOCK_WAIT: Duration = Duration::from_millis(250);
+
+fn try_lock_provider(
+    handle: &SharedMemoryProvider,
+    wait: Duration,
+) -> Option<MutexGuard<'_, Box<dyn MemoryProvider>>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match handle.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poison)) => return Some(poison.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if wait.is_zero() || Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+static NEXT_CALL_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_call_token() -> u64 {
+    NEXT_CALL_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+fn provider_instance_address(provider: &dyn MemoryProvider) -> usize {
+    let pointer: *const dyn MemoryProvider = provider;
+    pointer as *const () as usize
+}
+
+struct ManagedProvider {
+    name: String,
+    handle: SharedMemoryProvider,
+    instance: usize,
+    checkpoint_api_version: u32,
+}
+
+#[derive(Clone)]
+struct ProviderSnapshot {
+    name: String,
+    handle: SharedMemoryProvider,
+}
+
 /// Fan-out manager: the reserved builtin slot plus at most one external provider.
 pub struct MemoryManager {
-    providers: Vec<Box<dyn MemoryProvider>>,
+    providers: Vec<ManagedProvider>,
     tool_to_provider: HashMap<String, usize>,
     schemas: Vec<Value>,
     has_external: bool,
@@ -512,11 +578,28 @@ pub struct MemoryManager {
     query_rewriter: Option<Arc<dyn QueryRewriter>>,
     teardown_claim: Option<&'static str>,
     shutting_down: bool,
+    external_prefetch_timeout: Duration,
+    prefetch_runner: Arc<dyn PrefetchRunner>,
+    prefetch_gate: Arc<StuckCallGate>,
+    background_gate: Arc<StuckCallGate>,
+    background_executor: Option<Arc<dyn BackgroundExecutor>>,
+    drain_timeout: Duration,
+    shutdown_drain_state: ShutdownDrainState,
+    claims: Arc<InstanceClaimRegistry>,
+    owner_id: u64,
+    claimed_instances: BTreeSet<usize>,
+    init_warnings: Vec<String>,
 }
 
 impl Default for MemoryManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for MemoryManager {
+    fn drop(&mut self) {
+        self.claims.release_owner(self.owner_id);
     }
 }
 
@@ -532,6 +615,17 @@ impl MemoryManager {
             query_rewriter: None,
             teardown_claim: None,
             shutting_down: false,
+            external_prefetch_timeout: EXTERNAL_PREFETCH_TIMEOUT,
+            prefetch_runner: Arc::new(ThreadPrefetchRunner),
+            prefetch_gate: shared_prefetch_gate(),
+            background_gate: shared_background_gate(),
+            background_executor: None,
+            drain_timeout: SYNC_DRAIN_TIMEOUT,
+            shutdown_drain_state: ShutdownDrainState::default(),
+            claims: shared_instance_claims(),
+            owner_id: next_owner_id(),
+            claimed_instances: BTreeSet::new(),
+            init_warnings: Vec::new(),
         }
     }
 
@@ -545,18 +639,103 @@ impl MemoryManager {
         self.query_rewriter = Some(rewriter);
     }
 
+    /// Run end-of-turn sync/queue-prefetch work on a serialized background executor. The
+    /// default remains synchronous inline execution for backward-compatible hosts; pass a
+    /// [`crate::memory_bounds::ThreadedBackgroundExecutor`] (or a deterministic test executor)
+    /// to make `sync_all`/`queue_prefetch_all`/session boundaries return immediately.
+    #[must_use]
+    pub fn with_background_executor(mut self, executor: Arc<dyn BackgroundExecutor>) -> Self {
+        self.background_executor = Some(executor);
+        self
+    }
+
+    /// Inject the bounded external-prefetch runner (defaults to a daemon thread + timeout).
+    #[must_use]
+    pub fn with_prefetch_runner(mut self, runner: Arc<dyn PrefetchRunner>) -> Self {
+        self.prefetch_runner = runner;
+        self
+    }
+
+    /// Override the bounded external-prefetch timeout (zero keeps the previous value).
+    #[must_use]
+    pub fn with_prefetch_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.external_prefetch_timeout = timeout;
+        }
+        self
+    }
+
+    pub fn prefetch_timeout(&self) -> Duration {
+        self.external_prefetch_timeout
+    }
+
+    /// Inject isolated stuck-call gates (tests/embedders); defaults are process-wide.
+    #[must_use]
+    pub fn with_call_gates(
+        mut self,
+        prefetch_gate: Arc<StuckCallGate>,
+        background_gate: Arc<StuckCallGate>,
+    ) -> Self {
+        self.prefetch_gate = prefetch_gate;
+        self.background_gate = background_gate;
+        self
+    }
+
+    /// Override the bounded shutdown drain timeout (zero keeps the previous value).
+    #[must_use]
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.drain_timeout = timeout;
+        }
+        self
+    }
+
+    /// Inject an isolated provider-instance claim registry (tests/embedders).
+    #[must_use]
+    pub fn with_instance_claims(mut self, claims: Arc<InstanceClaimRegistry>) -> Self {
+        self.claims = claims;
+        self
+    }
+
     pub fn providers(&self) -> Vec<&str> {
         self.providers
             .iter()
-            .map(|provider| provider.name())
+            .map(|provider| provider.name.as_str())
             .collect()
     }
 
-    pub fn get_provider(&self, name: &str) -> Option<&dyn MemoryProvider> {
+    /// Shared handle for a registered provider, if present.
+    pub fn get_provider(&self, name: &str) -> Option<SharedMemoryProvider> {
         self.providers
             .iter()
-            .find(|provider| provider.name() == name)
-            .map(Box::as_ref)
+            .find(|provider| provider.name == name)
+            .map(|provider| Arc::clone(&provider.handle))
+    }
+
+    fn snapshots(&self) -> Vec<ProviderSnapshot> {
+        self.providers
+            .iter()
+            .map(|provider| ProviderSnapshot {
+                name: provider.name.clone(),
+                handle: Arc::clone(&provider.handle),
+            })
+            .collect()
+    }
+
+    fn home_key_string(&self) -> String {
+        self.bound_home
+            .as_deref()
+            .and_then(crate::memory_scope::home_key)
+            .unwrap_or_default()
+    }
+
+    /// Process registry key for a provider name under the manager's bound profile home.
+    pub fn gate_key(&self, provider_name: &str) -> GateKey {
+        GateKey::new(self.home_key_string(), provider_name)
+    }
+
+    fn owner_allows(&self, label: &str, explicit_home: Option<&Path>) -> bool {
+        crate::memory_scope::owner_allows(self.bound_home.as_deref(), explicit_home, label)
     }
 
     /// Register a provider; builtin is always accepted, only one external is allowed.
@@ -568,14 +747,15 @@ impl MemoryManager {
             let existing = self
                 .providers
                 .iter()
-                .find(|provider| provider.name() != BUILTIN_PROVIDER_NAME)
-                .map_or("unknown", |provider| provider.name());
+                .find(|provider| provider.name != BUILTIN_PROVIDER_NAME)
+                .map_or("unknown", |provider| provider.name.as_str());
             return Err(format!(
                 "Rejected memory provider '{name}' — external provider '{existing}' is already registered. \
                  Only one external memory provider is allowed at a time. Configure which one via memory.provider in config.yaml."
             ));
         }
         let schemas = provider.get_tool_schemas()?;
+        let checkpoint_api_version = provider.pre_compress_checkpoint_api_version();
         let index = self.providers.len();
         if name != BUILTIN_PROVIDER_NAME {
             self.has_external = true;
@@ -600,34 +780,42 @@ impl MemoryManager {
             self.tool_to_provider.insert(tool_name, index);
             self.schemas.push(schema);
         }
-        self.providers.push(provider);
+        let instance = provider_instance_address(&*provider);
+        self.providers.push(ManagedProvider {
+            name,
+            handle: Arc::new(Mutex::new(provider)),
+            instance,
+            checkpoint_api_version,
+        });
         Ok(())
     }
 
     /// Drop a provider and all routing entries pointing at it.
     pub fn drop_provider(&mut self, name: &str) -> bool {
-        let before = self.providers.len();
-        self.providers.retain(|provider| provider.name() != name);
-        if self.providers.len() == before {
+        let Some(index) = self
+            .providers
+            .iter()
+            .position(|provider| provider.name == name)
+        else {
             return false;
+        };
+        let removed = self.providers.remove(index);
+        if self.claimed_instances.remove(&removed.instance) {
+            self.claims.release(removed.instance, self.owner_id);
         }
         self.reindex_tools();
         true
     }
 
     fn reindex_tools(&mut self) {
-        let names: HashMap<usize, &str> = self
-            .providers
-            .iter()
-            .enumerate()
-            .map(|(index, provider)| (index, provider.name()))
-            .collect();
-        let _ = names;
         // Rebuild routing table from the remaining providers so indices stay valid.
         self.tool_to_provider.clear();
         self.schemas.clear();
         for index in 0..self.providers.len() {
-            let raw_schemas = self.providers[index].get_tool_schemas().unwrap_or_default();
+            let raw_schemas = {
+                let provider = lock_provider(&self.providers[index].handle);
+                provider.get_tool_schemas().unwrap_or_default()
+            };
             for raw in raw_schemas {
                 let Some(schema) = normalize_tool_schema(&raw) else {
                     continue;
@@ -651,11 +839,10 @@ impl MemoryManager {
         self.has_external = self
             .providers
             .iter()
-            .any(|provider| provider.name() != BUILTIN_PROVIDER_NAME);
+            .any(|provider| provider.name != BUILTIN_PROVIDER_NAME);
     }
 
-    /// Initialize providers against one profile scope and record the agent context.
-    pub fn initialize_all(&mut self, session_id: &str, context: &MemoryProviderInit) {
+    fn initialize_inner(&mut self, session_id: &str, context: &MemoryProviderInit) -> Vec<String> {
         self.bound_home = Some(context.hermes_home.clone());
         let agent_context = context.agent_context.trim();
         self.agent_context = if agent_context.is_empty() {
@@ -663,11 +850,81 @@ impl MemoryManager {
         } else {
             agent_context.to_owned()
         };
-        for provider in &mut self.providers {
+        // One instance, one profile: never rebind an instance another profile's manager bound.
+        let slots = std::mem::take(&mut self.providers);
+        let mut kept = Vec::with_capacity(slots.len());
+        let mut warnings = Vec::new();
+        let mut dropped = false;
+        for slot in slots {
+            if slot.name != BUILTIN_PROVIDER_NAME {
+                let Err(existing) =
+                    self.claims
+                        .claim(slot.instance, &context.hermes_home, self.owner_id)
+                else {
+                    self.claimed_instances.insert(slot.instance);
+                    kept.push(slot);
+                    continue;
+                };
+                if self.claimed_instances.remove(&slot.instance) {
+                    self.claims.release(slot.instance, self.owner_id);
+                }
+                eprintln!(
+                    "Memory provider '{}' refused for profile home {:?} ({}): this same provider instance is already bound to {:?}; a provider must give every agent its own instance",
+                    slot.name, context.hermes_home, SHARED_INSTANCE_REFUSAL, existing
+                );
+                warnings.push(format!(
+                    "\u{26a0} Memory provider '{}' is disabled for this profile: it handed out the provider instance another profile already uses. Built-in memory still works; the operator can see why with `hermes logs errors`.",
+                    slot.name
+                ));
+                dropped = true;
+                continue;
+            }
+            kept.push(slot);
+        }
+        self.providers = kept;
+        if dropped {
+            self.reindex_tools();
+        }
+        for slot in &self.providers {
+            let mut provider = lock_provider(&slot.handle);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 provider.initialize(session_id, context);
             }));
         }
+        warnings
+    }
+
+    /// Initialize providers against one profile scope and record the agent context.
+    pub fn initialize_all(&mut self, session_id: &str, context: &MemoryProviderInit) {
+        let warnings = self.initialize_inner(session_id, context);
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
+        self.init_warnings = warnings;
+    }
+
+    /// Upstream `initialize_for_agent`: returns whether an external provider is still served
+    /// and reports a provider refused as another profile's shared instance through `say`.
+    pub fn initialize_for_agent(
+        &mut self,
+        session_id: &str,
+        context: &MemoryProviderInit,
+        mut say: Option<&mut dyn FnMut(&str)>,
+    ) -> bool {
+        let warnings = self.initialize_inner(session_id, context);
+        for warning in &warnings {
+            match say.as_deref_mut() {
+                Some(say) => say(warning),
+                None => eprintln!("warning: {warning}"),
+            }
+        }
+        self.init_warnings = warnings;
+        self.has_external
+    }
+
+    /// Warnings produced by the most recent initialization (claim refusals).
+    pub fn take_init_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.init_warnings)
     }
 
     pub fn bound_home(&self) -> Option<&Path> {
@@ -683,13 +940,17 @@ impl MemoryManager {
     }
 
     fn each(
-        &mut self,
+        &self,
         label: &str,
         mut call: impl FnMut(&mut dyn MemoryProvider) -> String,
     ) -> Vec<String> {
         let _ = label;
         let mut results = Vec::new();
-        for provider in &mut self.providers {
+        for slot in &self.providers {
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(provider.as_mut())));
             if let Ok(value) = result {
@@ -699,8 +960,12 @@ impl MemoryManager {
         results
     }
 
-    fn each_unit(&mut self, mut call: impl FnMut(&mut dyn MemoryProvider)) {
-        for provider in &mut self.providers {
+    fn each_unit(&self, mut call: impl FnMut(&mut dyn MemoryProvider)) {
+        for slot in &self.providers {
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 call(provider.as_mut());
             }));
@@ -735,38 +1000,71 @@ impl MemoryManager {
         }
     }
 
-    /// Merge non-empty prefetch context from all providers (failures are non-fatal).
+    /// Merge non-empty prefetch context from all providers (failures are non-fatal). External
+    /// providers run on a bounded background runner and a stuck-call gate.
     pub fn prefetch_all(&mut self, query: &str, session_id: &str) -> String {
         if self.fork_turn_hooks_suppressed() {
             return String::new();
         }
         let clean = sanitize_context(query);
         let clean = clean.trim();
-        if clean.is_empty() {
+        if clean.is_empty() || !self.owner_allows("hook prefetch", None) {
             return String::new();
         }
         let rewritten = self.rewrite_query(clean);
         let clean_query = scrub_provider_text(&rewritten);
+        let runner = Arc::clone(&self.prefetch_runner);
+        let gate = Arc::clone(&self.prefetch_gate);
+        let timeout = self.external_prefetch_timeout;
+        let bound_home = self.bound_home.clone();
         let mut parts = Vec::new();
         for index in 0..self.providers.len() {
-            let provider_query = self.providers[index]
-                .query_rewrite(&clean_query)
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| clean_query.clone());
-            let provider_name = self.providers[index].name().to_owned();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.providers[index].prefetch(&provider_query, session_id)
-            }));
-            if let Ok(text) = result
+            let (provider_name, handle) = {
+                let slot = &self.providers[index];
+                (slot.name.clone(), Arc::clone(&slot.handle))
+            };
+            let provider_query = {
+                let Some(provider) = try_lock_provider(&handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+                else {
+                    continue;
+                };
+                provider
+                    .query_rewrite(&clean_query)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| clean_query.clone())
+            };
+            let result = if provider_name == BUILTIN_PROVIDER_NAME {
+                let Some(mut provider) = try_lock_provider(&handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+                else {
+                    continue;
+                };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.prefetch(&provider_query, session_id)
+                }))
+                .ok()
+            } else {
+                let key = self.gate_key(&provider_name);
+                prefetch_external_provider(
+                    &handle,
+                    &provider_name,
+                    &provider_query,
+                    session_id,
+                    timeout,
+                    &gate,
+                    &runner,
+                    &key,
+                )
+            };
+            if let Some(text) = result
                 && !text.trim().is_empty()
             {
                 let text = if provider_name == BUILTIN_PROVIDER_NAME {
                     text
-                } else if let Some(home) = self.bound_home.clone() {
-                    let config = crate::memory_spill::external_prefetch_spill_config(&home);
+                } else if let Some(home) = &bound_home {
+                    let config = crate::memory_spill::external_prefetch_spill_config(home);
                     crate::memory_spill::spill_if_oversized(
                         &text,
-                        &home,
+                        home,
                         session_id,
                         &format!("{provider_name} memory prefetch"),
                         &config,
@@ -783,7 +1081,11 @@ impl MemoryManager {
     /// Deterministic recall indicator line; empty when no provider reports a status.
     pub fn describe_recall(&self) -> String {
         let mut segments = Vec::new();
-        for provider in &self.providers {
+        for slot in &self.providers {
+            let Some(provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
             let status =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.recall_status()));
             let Ok(Some(status)) = status else {
@@ -808,11 +1110,53 @@ impl MemoryManager {
         }
         let clean = sanitize_context(query);
         let clean = clean.trim();
-        if clean.is_empty() {
+        if clean.is_empty() || !self.owner_allows("hook queue_prefetch", None) {
             return;
         }
         let clean = scrub_provider_text(clean);
-        self.each_unit(|provider| provider.queue_prefetch(&clean, session_id));
+        let slots = self.snapshots();
+        if slots.is_empty() {
+            return;
+        }
+        let gate = Arc::clone(&self.background_gate);
+        let home = self.home_key_string();
+        if self.background_executor.is_none() {
+            for slot in &slots {
+                let key = GateKey::new(home.clone(), slot.name.clone());
+                run_gated_provider_call(
+                    slot,
+                    &gate,
+                    &key,
+                    BACKGROUND_CALL_STALL_SECONDS,
+                    |provider| {
+                        provider.queue_prefetch(&clean, session_id);
+                    },
+                );
+            }
+            return;
+        }
+        let executor = Arc::clone(self.background_executor.as_ref().expect("checked"));
+        let session_id = session_id.to_owned();
+        let submitted = executor.submit(
+            BackgroundTaskKind::Prefetch,
+            Box::new(move || {
+                for slot in slots {
+                    let key = GateKey::new(home.clone(), slot.name.clone());
+                    run_gated_provider_call(
+                        &slot,
+                        &gate,
+                        &key,
+                        BACKGROUND_CALL_STALL_SECONDS,
+                        |provider| {
+                            provider.queue_prefetch(&clean, &session_id);
+                        },
+                    );
+                }
+            }),
+        );
+        if !submitted {
+            eprintln!("warning: Memory manager is shutting down; rejecting late prefetch task");
+        }
     }
 
     pub fn sync_all(
@@ -828,7 +1172,7 @@ impl MemoryManager {
         }
         let clean_user = sanitize_context(user_content);
         let clean_user = clean_user.trim();
-        if clean_user.is_empty() {
+        if clean_user.is_empty() || !self.owner_allows("hook sync_turn", None) {
             return;
         }
         let clean_user = scrub_provider_text(clean_user);
@@ -840,21 +1184,79 @@ impl MemoryManager {
                 .collect::<Vec<_>>()
         });
         let turn_author = turn_author.cloned();
-        self.each_unit(|provider| {
-            provider.sync_turn(
-                &clean_user,
-                &assistant,
-                session_id,
-                messages.as_deref(),
-                turn_author.as_ref(),
-            );
-        });
+        let slots = self.snapshots();
+        if slots.is_empty() {
+            return;
+        }
+        let gate = Arc::clone(&self.background_gate);
+        let home = self.home_key_string();
+        if self.background_executor.is_none() {
+            for slot in &slots {
+                let key = GateKey::new(home.clone(), slot.name.clone());
+                run_gated_provider_call(
+                    slot,
+                    &gate,
+                    &key,
+                    BACKGROUND_CALL_STALL_SECONDS,
+                    |provider| {
+                        provider.sync_turn(
+                            &clean_user,
+                            &assistant,
+                            session_id,
+                            messages.as_deref(),
+                            turn_author.as_ref(),
+                        );
+                    },
+                );
+            }
+            return;
+        }
+        let executor = Arc::clone(self.background_executor.as_ref().expect("checked"));
+        let session_id = session_id.to_owned();
+        let submitted = executor.submit(
+            BackgroundTaskKind::Write,
+            Box::new(move || {
+                for slot in slots {
+                    let key = GateKey::new(home.clone(), slot.name.clone());
+                    run_gated_provider_call(
+                        &slot,
+                        &gate,
+                        &key,
+                        BACKGROUND_CALL_STALL_SECONDS,
+                        |provider| {
+                            provider.sync_turn(
+                                &clean_user,
+                                &assistant,
+                                &session_id,
+                                messages.as_deref(),
+                                turn_author.as_ref(),
+                            );
+                        },
+                    );
+                }
+            }),
+        );
+        if !submitted {
+            eprintln!("warning: Memory manager is shutting down; rejecting late write task");
+        }
     }
 
-    /// Mirrors the upstream bounded drain API; this port runs provider fan-outs synchronously,
-    /// so there is never pending background work.
+    /// Wait for queued background work to drain (bounded by the configured shutdown timeout).
     pub fn flush_pending(&mut self) -> bool {
-        true
+        self.flush_pending_timeout(SYNC_DRAIN_TIMEOUT)
+    }
+
+    /// Wait up to `timeout` for queued background work without shutting the executor down.
+    pub fn flush_pending_timeout(&mut self, timeout: Duration) -> bool {
+        match &self.background_executor {
+            Some(executor) => executor.flush(timeout),
+            None => true,
+        }
+    }
+
+    /// Snapshot of the most recent bounded shutdown drain outcome.
+    pub fn shutdown_drain_state(&self) -> ShutdownDrainState {
+        self.shutdown_drain_state.clone()
     }
 
     pub fn get_all_tool_schemas(&self) -> Vec<Value> {
@@ -879,9 +1281,17 @@ impl MemoryManager {
         let Some(index) = self.tool_to_provider.get(tool_name).copied() else {
             return tool_error(&format!("No memory provider handles tool '{tool_name}'"));
         };
+        let label = format!("tool {tool_name}");
+        if !self.owner_allows(&label, context.hermes_home.as_deref()) {
+            return tool_error(&crate::memory_scope::refused_tool_message(tool_name));
+        }
+        let handle = Arc::clone(&self.providers[index].handle);
         let scrubbed = scrub_provider_value(args);
+        let Some(mut provider) = try_lock_provider(&handle, FOREGROUND_PROVIDER_LOCK_WAIT) else {
+            return tool_error(&format!("Memory tool '{tool_name}' failed"));
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.providers[index].handle_tool_call(tool_name, &scrubbed, context)
+            provider.handle_tool_call(tool_name, &scrubbed, context)
         }));
         match result {
             Ok(reply) => reply,
@@ -890,7 +1300,7 @@ impl MemoryManager {
     }
 
     pub fn on_turn_start(&mut self, turn_number: u64, message: &str, context: &TurnStartContext) {
-        if self.fork_turn_hooks_suppressed() {
+        if self.fork_turn_hooks_suppressed() || !self.owner_allows("hook on_turn_start", None) {
             return;
         }
         let message = scrub_provider_text(message);
@@ -904,11 +1314,19 @@ impl MemoryManager {
     }
 
     pub fn on_session_end(&mut self, messages: &[Value]) {
-        if self.fork_turn_hooks_suppressed() {
+        if self.fork_turn_hooks_suppressed() || !self.owner_allows("hook on_session_end", None) {
             return;
         }
         let messages: Vec<Value> = messages.iter().map(scrub_provider_value).collect();
-        self.each_unit(|provider| provider.on_session_end(&messages));
+        for slot in &self.providers {
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.on_session_end(&messages);
+            }));
+        }
     }
 
     pub fn on_session_switch(
@@ -918,17 +1336,24 @@ impl MemoryManager {
         reset: bool,
         rewound: bool,
     ) {
-        if new_session_id.trim().is_empty() {
+        if new_session_id.trim().is_empty() || !self.owner_allows("hook on_session_switch", None) {
             return;
         }
-        self.each_unit(|provider| {
-            provider.on_session_switch(new_session_id, parent_session_id, reset, rewound);
-        });
+        for slot in &self.providers {
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.on_session_switch(new_session_id, parent_session_id, reset, rewound);
+            }));
+        }
     }
 
     /// Serialized session boundary (`/new`, reset, compression rotation): old-session extraction
     /// must run strictly before providers rebind to `new_session_id`. A failing/panicking
-    /// extraction still lets every provider switch so none stays stranded on the old id.
+    /// extraction still lets every provider switch so none stays stranded on the old id. With a
+    /// background executor both hooks are submitted as one FIFO task.
     pub fn commit_session_boundary(
         &mut self,
         messages: &[Value],
@@ -936,12 +1361,35 @@ impl MemoryManager {
         parent_session_id: &str,
         _reason: &str,
     ) {
-        if self.providers.is_empty() {
+        if self.providers.is_empty() || !self.owner_allows("hook session_boundary", None) {
             return;
         }
-        let snapshot = messages.to_vec();
-        self.on_session_end(&snapshot);
-        self.on_session_switch(new_session_id, parent_session_id, true, false);
+        let snapshot: Vec<Value> = messages.iter().map(scrub_provider_value).collect();
+        let slots = self.snapshots();
+        let suppress_end = self.fork_turn_hooks_suppressed();
+        let new_session_id = new_session_id.to_owned();
+        let parent_session_id = parent_session_id.to_owned();
+        if let Some(executor) = self.background_executor.clone() {
+            let submitted = executor.submit(
+                BackgroundTaskKind::Write,
+                Box::new(move || {
+                    if !suppress_end {
+                        run_on_session_end(&slots, &snapshot);
+                    }
+                    run_on_session_switch(&slots, &new_session_id, &parent_session_id, true, false);
+                }),
+            );
+            if !submitted {
+                eprintln!(
+                    "warning: Memory manager is shutting down; rejecting late session boundary task"
+                );
+            }
+            return;
+        }
+        if !suppress_end {
+            run_on_session_end(&slots, &snapshot);
+        }
+        run_on_session_switch(&slots, &new_session_id, &parent_session_id, true, false);
     }
 
     /// Claim end-of-session extraction + shutdown (or a once-only soft release). The first
@@ -966,7 +1414,7 @@ impl MemoryManager {
     pub fn supports_pre_compress_checkpoint(&self, api_version: u32) -> bool {
         self.providers
             .iter()
-            .any(|provider| provider.pre_compress_checkpoint_api_version() >= api_version)
+            .any(|slot| slot.checkpoint_api_version >= api_version)
     }
 
     /// Notify providers before compression; returns combined summary text or an error when a
@@ -978,21 +1426,36 @@ impl MemoryManager {
         require_checkpoint: bool,
         checkpoint_api_version: u32,
     ) -> Result<String, String> {
+        if !self.owner_allows("hook on_pre_compress", None) {
+            return if require_checkpoint {
+                Err("Memory pre-compress checkpoint refused; see `hermes logs errors`".to_owned())
+            } else {
+                Ok(String::new())
+            };
+        }
         let messages: Vec<Value> = messages.iter().map(scrub_provider_value).collect();
         let evidence: Option<Vec<Value>> =
             evidence_messages.map(|items| items.iter().map(scrub_provider_value).collect());
         let mut parts = Vec::new();
         let mut checkpoint_succeeded = false;
         let mut checkpoint_error = None;
-        for provider in &mut self.providers {
-            let version = provider.pre_compress_checkpoint_api_version();
-            let is_checkpoint = version >= checkpoint_api_version;
+        for slot in &self.providers {
+            let is_checkpoint = slot.checkpoint_api_version >= checkpoint_api_version;
+            let provider_name = slot.name.clone();
             let input = if is_checkpoint {
                 evidence.as_deref().unwrap_or(&messages)
             } else {
                 &messages
             };
-            let provider_name = provider.name().to_owned();
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                if is_checkpoint {
+                    checkpoint_error = Some(format!(
+                        "Memory provider '{provider_name}' pre-compress checkpoint unavailable (provider is busy)"
+                    ));
+                }
+                continue;
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 provider.on_pre_compress_checked(input, require_checkpoint && is_checkpoint)
             }));
@@ -1013,8 +1476,7 @@ impl MemoryManager {
                 Err(_) => {
                     if is_checkpoint {
                         checkpoint_error = Some(format!(
-                            "Memory provider '{}' pre-compress checkpoint failed",
-                            provider_name
+                            "Memory provider '{provider_name}' pre-compress checkpoint failed"
                         ));
                     }
                 }
@@ -1034,12 +1496,19 @@ impl MemoryManager {
     }
 
     pub fn on_memory_write(&mut self, action: &str, target: &str, content: &str, metadata: &Value) {
+        if !self.owner_allows("hook on_memory_write", None) {
+            return;
+        }
         let content = scrub_provider_text(content);
         let metadata = scrub_provider_value(metadata);
-        for provider in &mut self.providers {
-            if provider.name() == BUILTIN_PROVIDER_NAME {
+        for slot in &self.providers {
+            if slot.name == BUILTIN_PROVIDER_NAME {
                 continue;
             }
+            let Some(mut provider) = try_lock_provider(&slot.handle, FOREGROUND_PROVIDER_LOCK_WAIT)
+            else {
+                continue;
+            };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 provider.on_memory_write(action, target, &content, &metadata);
             }));
@@ -1142,7 +1611,7 @@ impl MemoryManager {
     }
 
     pub fn on_delegation(&mut self, task: &str, result: &str, child_session_id: &str) {
-        if self.fork_turn_hooks_suppressed() {
+        if self.fork_turn_hooks_suppressed() || !self.owner_allows("hook on_delegation", None) {
             return;
         }
         let task = scrub_provider_text(task);
@@ -1150,13 +1619,42 @@ impl MemoryManager {
         self.each_unit(|provider| provider.on_delegation(&task, &result, child_session_id));
     }
 
-    /// Drain the (synchronous) work and shut providers down in reverse order.
+    /// Drain queued background work (bounded) and shut providers down in reverse order.
     pub fn shutdown_all(&mut self) {
         self.shutting_down = true;
-        for provider in self.providers.iter_mut().rev() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                provider.shutdown();
-            }));
+        if let Some(executor) = self.background_executor.clone() {
+            let report = executor.drain(self.drain_timeout);
+            let state = report.into_state();
+            if state.status == DrainStatus::TimedOut {
+                eprintln!(
+                    "warning: Memory shutdown drain timed out after {:.2}s; abandoning {} queued memory write(s) and {} queued prefetch(es); {} active task(s) remain detached",
+                    self.drain_timeout.as_secs_f64(),
+                    state.abandoned_writes,
+                    state.abandoned_prefetches,
+                    state.active_tasks
+                );
+            }
+            self.shutdown_drain_state = state;
+        } else {
+            self.shutdown_drain_state = DrainReport::drained().into_state();
+        }
+        for slot in self.providers.iter().rev() {
+            match slot.handle.try_lock() {
+                Ok(mut provider) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        provider.shutdown();
+                    }));
+                }
+                Err(std::sync::TryLockError::Poisoned(poison)) => {
+                    let mut provider = poison.into_inner();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        provider.shutdown();
+                    }));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    // A wedged detached background task owns the provider; leave it detached.
+                }
+            }
         }
     }
 
@@ -1164,8 +1662,116 @@ impl MemoryManager {
         if !self.claim_teardown(false) {
             return;
         }
-        self.flush_pending();
+        self.flush_pending_timeout(RELEASE_FLUSH_TIMEOUT);
         self.shutdown_all();
+    }
+}
+
+fn run_on_session_end(slots: &[ProviderSnapshot], messages: &[Value]) {
+    for slot in slots {
+        let mut provider = lock_provider(&slot.handle);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.on_session_end(messages);
+        }));
+    }
+}
+
+fn run_on_session_switch(
+    slots: &[ProviderSnapshot],
+    new_session_id: &str,
+    parent_session_id: &str,
+    reset: bool,
+    rewound: bool,
+) {
+    for slot in slots {
+        let mut provider = lock_provider(&slot.handle);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.on_session_switch(new_session_id, parent_session_id, reset, rewound);
+        }));
+    }
+}
+
+fn run_gated_provider_call<F>(
+    slot: &ProviderSnapshot,
+    gate: &StuckCallGate,
+    key: &GateKey,
+    stall_seconds: f64,
+    call: F,
+) where
+    F: FnOnce(&mut dyn MemoryProvider),
+{
+    let mut call = Some(call);
+    let mut invoke = |provider: &mut dyn MemoryProvider| -> bool {
+        match call.take() {
+            Some(call) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                call(provider);
+            }))
+            .is_ok(),
+            None => true,
+        }
+    };
+    if slot.name == BUILTIN_PROVIDER_NAME {
+        let mut provider = lock_provider(&slot.handle);
+        let _ = invoke(provider.as_mut());
+        return;
+    }
+    let token = next_call_token();
+    if let Some(skip) = gate.enter(key, token, stall_seconds) {
+        if skip.skips == 1 || skip.skips.is_multiple_of(100) {
+            eprintln!(
+                "warning: memory provider '{}' has {} background calls stuck for over {:.0}s ({} in flight); skipping its sync/prefetch until it recovers ({} skipped)",
+                slot.name, skip.stuck, stall_seconds, skip.in_flight, skip.skips
+            );
+        }
+        return;
+    }
+    let ok = {
+        let mut provider = lock_provider(&slot.handle);
+        invoke(provider.as_mut())
+    };
+    gate.leave(key, token, ok);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefetch_external_provider(
+    handle: &SharedMemoryProvider,
+    provider_name: &str,
+    query: &str,
+    session_id: &str,
+    timeout: Duration,
+    gate: &Arc<StuckCallGate>,
+    runner: &Arc<dyn PrefetchRunner>,
+    key: &GateKey,
+) -> Option<String> {
+    let token = next_call_token();
+    if gate.enter(key, token, timeout.as_secs_f64()).is_some() {
+        return None;
+    }
+    let handle = Arc::clone(handle);
+    let gate = Arc::clone(gate);
+    let key = key.clone();
+    let query = query.to_owned();
+    let session_id = session_id.to_owned();
+    let owned_name = provider_name.to_owned();
+    let task: PrefetchTask = Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut provider = lock_provider(&handle);
+            provider.prefetch(&query, &session_id)
+        }))
+        .map_err(|_| format!("Memory provider '{owned_name}' prefetch panicked"));
+        gate.leave(&key, token, result.is_ok());
+        result
+    });
+    match runner.run(provider_name, task, timeout) {
+        PrefetchRun::Completed(Ok(text)) => Some(text),
+        PrefetchRun::Completed(Err(_)) => None,
+        PrefetchRun::TimedOut => {
+            eprintln!(
+                "warning: memory provider '{provider_name}' prefetch timed out after {:.1}s; the call keeps running in the background (later turns may skip it while the provider stays stuck)",
+                timeout.as_secs_f64()
+            );
+            None
+        }
     }
 }
 
