@@ -587,22 +587,22 @@ fn completion_prose_artifacts_stage_before_cleanup_and_symlink_escape_is_rejecte
     );
 
     // A symlink inside the scratch workspace pointing outside is refused, and the task stays live.
-    let escape_task = store
-        .create_task(
-            "default",
-            &op(),
-            NewTask {
-                title: "symlink escape".to_owned(),
-                assignee: "worker".to_owned(),
-                ..NewTask::default()
-            },
-        )
-        .unwrap()
-        .task;
-    let outside = dir.path().join("outside-secret.txt");
-    std::fs::write(&outside, b"outside").unwrap();
     #[cfg(unix)]
     {
+        let escape_task = store
+            .create_task(
+                "default",
+                &op(),
+                NewTask {
+                    title: "symlink escape".to_owned(),
+                    assignee: "worker".to_owned(),
+                    ..NewTask::default()
+                },
+            )
+            .unwrap()
+            .task;
+        let outside = dir.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"outside").unwrap();
         let escape_workspace = store
             .resolve_task_workspace_with_git("default", &escape_task.id, None, &SystemGitRunner)
             .unwrap();
