@@ -25,7 +25,7 @@ use crate::backup_archive::{
     sha256_hex, verify_sqlite_file,
 };
 use crate::backup_cmd::{file_mode, import_skipped, is_secret_name};
-use crate::profile_alias;
+use hermes_config::profile_alias;
 
 const EXTERNAL_PREFIX: &str = "_external/";
 const UNDO_PREFIX: &str = "pre-transfer-";

@@ -664,18 +664,18 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   `POST /api/webhooks/enable` (writes `platforms.webhook.enabled`). Backed by the shared
   `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
   when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
-- **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
-  wrapper alias creation/removal on rename/import and live multiplexer hot-serving are not
-  ported (setup-command/model pinning and a bounded describe-auto outcome plus sidebar slices
-  are ported in the remaining-routers slice 2 doc; open-terminal uses an injectable launcher
-  seam defaulting to 501 and `POST /api/profiles/sessions/pull-requests` scans tool outputs
-  through bounded SQLite chunks in slice 3). Session fan-out, sidebar slices and project
-  preview tree are bounded read-only slices without sidebar caching/singleflight, project-tree
-  `repos`/lane grouping or declared `projects.db` metadata. Profile create accepts
-  `clone_channels`, `sync_imports`, `soul`, `model`/`provider`, `mcp_servers`, `keep_skills`
-  and `hub_skills` (hub installs are reported as a warning), but credential mirroring/auth
-  sharing remain unported (see `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`).
-  The listener still serves one profile per process.
+- **Profile administration limits**: live multiplexer control-socket hot-serving is not ported
+  (create/rename/delete do not signal a running gateway; `multiplexer_served` reads the published
+  served roster). Setup-command/model pinning/describe-auto/open-terminal use injectable seams in
+  `profiles_extras.rs`; wrapper alias lifecycle and async hub-skill installs use injectable seams
+  in `profiles_admin.rs` (see `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md`). Session fan-out,
+  sidebar slices and project preview tree are bounded read-only slices without sidebar
+  caching/singleflight, project-tree `repos`/lane grouping or declared `projects.db` metadata.
+  Profile create accepts `clone_channels`, `sync_imports`, `soul`, `model`/`provider`,
+  `mcp_servers`, `keep_skills` and `hub_skills` (spawned through the installer seam), and
+  credential mirroring/auth sharing are ported (see
+  `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`). The listener still serves one profile
+  per process.
 - **Dashboard plugins / themes**: user theme discovery + theme/font writes,
   dashboard-extension discovery, visibility persistence and
   `/dashboard-plugins/` static asset serving (suffix allowlist, consent,

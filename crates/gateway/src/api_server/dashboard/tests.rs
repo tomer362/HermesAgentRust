@@ -95,9 +95,40 @@ pub(super) fn test_root() -> (TempDir, std::path::PathBuf) {
     (directory, root)
 }
 
+struct DisabledProfileAliasManager;
+
+impl super::profiles_admin::ProfileAliasManager for DisabledProfileAliasManager {
+    fn create_for(&self, _profile_name: &str) -> super::profiles_admin::ProfileAliasOutcome {
+        super::profiles_admin::ProfileAliasOutcome::Skipped
+    }
+
+    fn remove_for(&self, _profile_name: &str) -> bool {
+        false
+    }
+}
+
+struct DisabledProfileHubSkillInstaller;
+
+impl super::profiles_admin::ProfileHubSkillInstaller for DisabledProfileHubSkillInstaller {
+    fn install(
+        &self,
+        _profile_name: &str,
+        _identifier: &str,
+    ) -> super::profiles_admin::ProfileHubSkillOutcome {
+        super::profiles_admin::ProfileHubSkillOutcome::Failed(
+            "hub-skill installer is not injected in tests".to_owned(),
+        )
+    }
+}
+
 pub(super) fn dashboard(oidc_config: Option<oidc::OidcConfig>) -> Arc<DashboardState> {
     let client = oidc_config.map(|config| Arc::new(oidc::OidcClient::new(config)));
-    Arc::new(DashboardState::with_token(TOKEN.to_owned(), false, client))
+    let state = DashboardState::with_token(TOKEN.to_owned(), false, client);
+    // Tests never touch the real ~/.local/bin or spawn detached helper processes unless a test
+    // injects a recording seam explicitly.
+    state.set_profile_alias_manager(Arc::new(DisabledProfileAliasManager));
+    state.set_profile_hub_skill_installer(Arc::new(DisabledProfileHubSkillInstaller));
+    Arc::new(state)
 }
 
 pub(super) async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHandle<()>) {

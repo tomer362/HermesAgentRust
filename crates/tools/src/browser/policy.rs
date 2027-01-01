@@ -149,6 +149,72 @@ pub async fn check_url_allowed(url: &str, policy: &PolicyContext) -> Result<(), 
     Ok(())
 }
 
+fn private_ip_literal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [first, second, _, _] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (first == 100 && (64..128).contains(&second))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return private_ip_literal(IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Routing oracle for the hybrid local sidecar: true when the URL's host is a private/LAN/
+/// loopback/CGNAT address (or resolves to one). DNS failures are not private — the configured
+/// backend surfaces the error; metadata hosts still hit the unconditional floor later.
+pub async fn url_is_private(url: &str) -> bool {
+    let normalized = safety::normalize_url(url);
+    let Ok(parsed) = Url::parse(&normalized) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return private_ip_literal(ip);
+    }
+    if host == "localhost"
+        || [".localhost", ".local", ".lan", ".internal"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return true;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(addresses)) => addresses
+            .map(|address| address.ip())
+            .any(private_ip_literal),
+        _ => false,
+    }
+}
+
 /// Check free text (a JS expression, exec code, evaluated params) for forbidden literals.
 pub async fn check_text_literals(
     text: &str,
@@ -529,5 +595,21 @@ mod tests {
         )
         .await;
         assert!(input.is_none());
+    }
+
+    #[tokio::test]
+    async fn url_is_private_classifies_literals_suffixes_and_public_hosts() {
+        assert!(url_is_private("http://127.0.0.1:8080/x").await);
+        assert!(url_is_private("http://10.0.0.5/").await);
+        assert!(url_is_private("http://192.168.1.2/").await);
+        assert!(url_is_private("http://100.64.0.1/").await);
+        assert!(url_is_private("http://[::1]:3000/").await);
+        assert!(url_is_private("http://localhost:8080/").await);
+        assert!(url_is_private("http://app.localhost/").await);
+        assert!(url_is_private("http://printer.lan/").await);
+        assert!(url_is_private("http://service.internal/").await);
+        assert!(!url_is_private("https://8.8.8.8/").await);
+        assert!(!url_is_private("https://93.184.216.34/").await);
+        assert!(!url_is_private("not a url").await);
     }
 }

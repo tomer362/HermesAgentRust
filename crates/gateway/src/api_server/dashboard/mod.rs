@@ -296,6 +296,10 @@ pub(super) struct DashboardState {
     profile_terminal: Mutex<Arc<dyn profiles_extras::ProfileTerminalLauncher>>,
     /// Injectable automatic profile-description generator seam.
     profile_describer: Mutex<Arc<dyn profiles_extras::ProfileDescriber>>,
+    /// Injectable wrapper alias lifecycle seam for dashboard profile create/rename/delete/import.
+    profile_aliases: Mutex<Arc<dyn profiles_admin::ProfileAliasManager>>,
+    /// Injectable async Skills Hub installer seam for `POST /api/profiles` (`hub_skills`).
+    profile_hub_skills: Mutex<Arc<dyn profiles_admin::ProfileHubSkillInstaller>>,
     /// Injectable computer-use permission grant launcher seam.
     computer_use_grant: Mutex<Arc<dyn browser_admin::ComputerUseGrantLauncher>>,
     /// Shared vault runtime (external manager sessions + injectable CLI runner seam).
@@ -457,6 +461,8 @@ impl DashboardState {
             import_runner: Mutex::new(import_admin::default_import_runner()),
             profile_terminal: Mutex::new(profiles_extras::default_profile_terminal_launcher()),
             profile_describer: Mutex::new(profiles_extras::default_profile_describer()),
+            profile_aliases: Mutex::new(profiles_admin::default_profile_alias_manager()),
+            profile_hub_skills: Mutex::new(profiles_admin::default_profile_hub_skill_installer()),
             computer_use_grant: Mutex::new(browser_admin::default_computer_use_grant_launcher()),
             vault_runtime: Mutex::new(Arc::new(hermes_config::vault::VaultRuntime::new())),
             vault_preview: Mutex::new(Arc::new(hermes_config::vault::UnavailablePreviewBackend)),
@@ -1007,6 +1013,46 @@ impl DashboardState {
             .profile_describer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = describer;
+    }
+
+    pub(in crate::api_server::dashboard) fn profile_alias_manager(
+        &self,
+    ) -> Arc<dyn profiles_admin::ProfileAliasManager> {
+        self.profile_aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_profile_alias_manager(
+        &self,
+        manager: Arc<dyn profiles_admin::ProfileAliasManager>,
+    ) {
+        *self
+            .profile_aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = manager;
+    }
+
+    pub(in crate::api_server::dashboard) fn profile_hub_skill_installer(
+        &self,
+    ) -> Arc<dyn profiles_admin::ProfileHubSkillInstaller> {
+        self.profile_hub_skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_profile_hub_skill_installer(
+        &self,
+        installer: Arc<dyn profiles_admin::ProfileHubSkillInstaller>,
+    ) {
+        *self
+            .profile_hub_skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = installer;
     }
 
     pub(in crate::api_server::dashboard) fn computer_use_grant_launcher(
@@ -3592,7 +3638,7 @@ async fn ws_ticket(
     let profile = match field("profile") {
         None => None,
         Some(raw) if raw.eq_ignore_ascii_case("current") => None,
-        Some(raw) => match scope::resolve_requested(&state, Some(&raw), false) {
+        Some(raw) => match scope::resolve_requested_gated(&state, Some(&raw), false) {
             Ok(resolved) => Some(resolved.name),
             Err(error) => return json_error(error.status(), error.detail()),
         },
@@ -4266,6 +4312,8 @@ async fn sessions_stats(State(state): State<GatewayState>) -> Response {
 
 #[cfg(test)]
 mod admin_tests;
+#[cfg(test)]
+mod profile_depth_tests;
 
 #[cfg(test)]
 mod admin_routers_tests;

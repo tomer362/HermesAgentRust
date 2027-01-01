@@ -419,6 +419,9 @@ pub struct EmbeddedDaemonConfig {
     /// Resolved MCP invocation args (`cua-driver manifest`'s `mcp_invocation.args`); the proxy
     /// invocation appends `--embedded --socket <socket>`.
     pub mcp_args: Vec<String>,
+    /// Append `--no-overlay` to the private daemon's serve args (cursor-overlay policy applied
+    /// by the host after probing driver support).
+    pub no_overlay: bool,
 }
 
 impl EmbeddedDaemonConfig {
@@ -486,6 +489,7 @@ impl EmbeddedDaemonConfig {
             platform: platform.to_owned(),
             app_path,
             mcp_args: Vec::new(),
+            no_overlay: false,
         })
     }
 
@@ -496,6 +500,11 @@ impl EmbeddedDaemonConfig {
 
     pub fn with_mcp_args(mut self, args: Vec<String>) -> Self {
         self.mcp_args = args;
+        self
+    }
+
+    pub fn with_no_overlay(mut self, no_overlay: bool) -> Self {
+        self.no_overlay = no_overlay;
         self
     }
 }
@@ -549,12 +558,16 @@ impl EmbeddedDaemon {
     }
 
     pub fn serve_args(&self) -> Result<Vec<String>, String> {
-        build_embedded_serve_args(
+        let mut args = build_embedded_serve_args(
             &self.config.permission_mode,
             &self.config.socket_path.to_string_lossy(),
             self.config.capability_manifest.as_deref(),
             self.config.manifest_applies,
-        )
+        )?;
+        if self.config.no_overlay {
+            args.push("--no-overlay".to_owned());
+        }
+        Ok(args)
     }
 
     pub fn spawn_command(&self) -> Result<Vec<String>, String> {
@@ -916,6 +929,7 @@ mod tests {
         )
         .unwrap()
         .with_socket_path(&socket)
+        .with_no_overlay(true)
         .with_mcp_args(vec![
             "mcp".to_owned(),
             "--socket".to_owned(),
@@ -940,6 +954,7 @@ mod tests {
             assert!(command.contains(&"--embedded".to_owned()));
             assert!(command.contains(&"--capability-manifest".to_owned()));
             assert!(command.contains(&"--approve-capability-manifest".to_owned()));
+            assert!(command.contains(&"--no-overlay".to_owned()));
             assert_eq!(
                 env.get("CUA_DRIVER_PERMISSION_MODE").map(String::as_str),
                 Some("bounded")

@@ -1195,6 +1195,15 @@ fn resolve_target(
 
 fn unfinished(host: &dyn MigrationHost, target: &Target) -> Option<Response> {
     let home = &target.root;
+    if let Some(elsewhere) = hermes_config::profiles_run_elsewhere::run_elsewhere_refusal(home) {
+        return Some(refuse(
+            home,
+            StatusCode::CONFLICT,
+            "blocked",
+            "Nothing was started.",
+            json!({"blockers": [format!("{elsewhere} Nothing changed.")]}),
+        ));
+    }
     if let Some(problem) = unreadable_manifest(home) {
         let command = command_for(home, target.profile.as_deref(), "--status");
         return Some(refuse(

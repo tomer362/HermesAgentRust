@@ -89,7 +89,6 @@ mod plugin_updates;
 mod plugin_validate;
 mod plugins_cmd;
 mod pm_cmd;
-mod profile_alias;
 mod profile_cmd;
 mod profile_info;
 mod profiles;

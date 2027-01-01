@@ -67,8 +67,13 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - Dashboard `POST /api/profiles` accepts `clone_channels`, `sync_imports`, `soul`, `model`, `provider`,
   `mcp_servers`, `keep_skills` and `hub_skills`; it validates provider names against the
   dashboard home's custom providers/built-in registry, validates MCP entries with the shared
-  security validator, seeds bundled skills for fresh profiles when available, and returns
+  security validator, seeds bundled skills for fresh profiles when available, runs each hub
+  identifier through the injectable `ProfileHubSkillInstaller` seam (default spawns detached
+  `hermes -p <name> skills install <identifier> --yes`, returning `{identifier, pid}` entries and
+  a warning when spawning fails), and returns
   `model_set`, `model_error`, `mcp_written`, `skills_disabled`, `hub_installs`, and `warnings`.
+  `--clone-channels` refusal reads the live multiplexer served set through
+  `crates/config/src/multiplexer_served.rs` (same live-pid guard as the dashboard/CLI).
 
 ### Launch credential mirroring (`--isolated-auth`, `--no-credentials`)
 
@@ -292,8 +297,10 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
   `--no-credentials` and clone refusal.
 - `crates/cli/tests/migrate_cli.rs`: updated bare `migrate` expectation (detection report).
 - `crates/gateway/src/api_server/dashboard/admin_tests.rs`: dashboard profile create
-  `clone_channels`, `soul`, model/provider, `mcp_servers`, `keep_skills`, `hub_skills` warning,
-  invalid-provider/invalid-MCP handling and dry-run fields.
+  `clone_channels`, `soul`, model/provider, `mcp_servers`, `keep_skills`, `hub_skills` installer
+  seam, invalid-provider/invalid-MCP handling and dry-run fields.
+- `crates/gateway/src/api_server/dashboard/profile_depth_tests.rs`: recording hub-skill installer
+  payloads/warnings, wrapper alias lifecycle and run-elsewhere refusals.
 - Existing profile lifecycle, config-depth CLI, dashboard admin, and session-import exact-ID
   tests were kept intact and re-run.
 
@@ -302,12 +309,14 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - The `soul` create field is accepted by the dashboard, not exposed as a CLI flag; model
   inheritance for unpinned clones and provider-specific credential pool merging beyond the
   single-use OAuth strip remain narrower than upstream.
-- Hub skill provisioning (`hub_skills` async local/remote installs) is reported as a warning and
-  not executed; bundled-skill sync only runs when a bundled skill source directory is configured.
+- Hub skill provisioning spawns asynchronous installs through the injectable dashboard seam and
+  returns their pids; bundled-skill sync only runs when a bundled skill source directory is
+  configured.
 - Channel inventory is the bounded static platform/prefix table (no dynamic plugin
   `shared_env_prefixes`/`credential_exclusive` registry evaluation). `--clone-channels` refusal
-  relies on the default root's live gateway pid + `gateway_state.json` `served_profiles`; the
-  Rust gateway does not yet record multiplexer-served lists or hot-serve new profiles.
+  reads the live default gateway's recorded `served_profiles` through `multiplexer_served`; the
+  Rust gateway does not yet answer control-socket hot-serve/unserve notifications for profile
+  create/rename/delete.
 - Config migration for library-only callers that bypass the CLI (for example dashboard unit tests
   constructing `Profiles` directly) requires the host process to install the migrator hook;
   `--clone-all` snapshots stay unmigrated by design.

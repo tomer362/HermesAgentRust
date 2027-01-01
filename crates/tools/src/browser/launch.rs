@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::browser::holders::{self, ProcessProbe, SystemProcessProbe};
+use crate::browser::lightpanda::{
+    HelpProbe, LIGHTPANDA_HTTP_CACHE_FLAG, SystemHelpProbe, binary_supports_http_cache,
+};
 use crate::media::profile_env;
 
 pub const CHROMIUM_SANDBOX_BYPASS_ARGS: [&str; 2] = ["--no-sandbox", "--disable-dev-shm-usage"];
@@ -38,7 +41,6 @@ const CHROMIUM_BASE_FLAGS: [&str; 7] = [
 ];
 const PACKAGED_ONLY_FLAGS: [&str; 1] = ["--password-store=basic"];
 const MACOS_PACKAGED_ONLY_FLAGS: [&str; 1] = ["--use-mock-keychain"];
-const LIGHTPANDA_HTTP_CACHE_FLAG: &str = "--http-cache-dir";
 const READINESS_POLL: Duration = Duration::from_millis(20);
 
 /// Injectable process handle. Production wraps `std::process::Child`; tests return a fake.
@@ -185,6 +187,66 @@ pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> 
     let port: u16 = lines.next()?.parse().ok()?;
     let path = lines.next()?;
     (port > 0 && path.starts_with("/devtools/browser/")).then(|| (port, path.to_owned()))
+}
+
+/// A DevTools HTTP discovery endpoint harvested from an `DevToolsActivePort` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarvestedDevtools {
+    pub url: String,
+    pub source: String,
+}
+
+/// Discover a running local browser's DevTools HTTP endpoint by harvesting `DevToolsActivePort`
+/// files in deterministic order: configured `browser.user_data_dir`, existing Chromium launch
+/// records (sorted by key), then real-profile snapshot directories under
+/// `<profile>/browser-profile/` (sorted). Used by `hermes doctor --live` when no explicit CDP
+/// endpoint is configured or overridden.
+pub fn harvest_devtools_endpoint(profile: &Path) -> Option<HarvestedDevtools> {
+    let source = crate::profile_config::read_config(profile).unwrap_or_default();
+    let settings = BrowserSettings::parse(&source).unwrap_or_default();
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    if !settings.user_data_dir.trim().is_empty() {
+        candidates.push((
+            "browser.user_data_dir".to_owned(),
+            expand_home(&settings.user_data_dir, profile),
+        ));
+    }
+    let mut records = list_launch_records(profile);
+    records.sort_by(|left, right| left.key.cmp(&right.key));
+    for record in records {
+        if !record.user_data_dir.trim().is_empty() {
+            candidates.push((
+                format!("launch record {}", record.key),
+                PathBuf::from(record.user_data_dir),
+            ));
+        }
+    }
+    let snapshot_root = profile.join("browser-profile");
+    if let Ok(entries) = std::fs::read_dir(&snapshot_root) {
+        let mut directories: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        directories.sort();
+        for directory in directories {
+            let name = directory
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("snapshot")
+                .to_owned();
+            candidates.push((format!("real-profile snapshot {name}"), directory));
+        }
+    }
+    for (source, directory) in candidates {
+        if let Some((port, _path)) = read_devtools_active_port(&directory) {
+            return Some(HarvestedDevtools {
+                url: format!("http://127.0.0.1:{port}"),
+                source,
+            });
+        }
+    }
+    None
 }
 
 pub fn log_tail(path: &Path) -> String {
@@ -416,6 +478,7 @@ pub struct LightpandaLaunchOptions {
     pub timeout: Duration,
     pub block_private_networks: bool,
     pub ready_check: Option<ReadyCheck>,
+    pub help_probe: Option<Arc<dyn HelpProbe>>,
 }
 
 impl LightpandaLaunchOptions {
@@ -426,6 +489,7 @@ impl LightpandaLaunchOptions {
             timeout: Duration::from_secs(10),
             block_private_networks: false,
             ready_check: None,
+            help_probe: None,
         }
     }
 }
@@ -834,15 +898,24 @@ pub async fn launch_lightpanda(
     };
     let session = safe_component(&options.session);
     let port = pick_free_loopback_port()?;
-    let state_dir = profile.join("cache").join("browser-use").join("lightpanda");
+    let state_dir = crate::browser::lightpanda::state_dir(profile);
     std::fs::create_dir_all(&state_dir).map_err(|error| error.to_string())?;
-    let cache_dir = state_dir.join("http-cache");
-    std::fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
+    let probe: Arc<dyn HelpProbe> = options
+        .help_probe
+        .clone()
+        .unwrap_or_else(|| Arc::new(SystemHelpProbe));
+    let cache_dir = if binary_supports_http_cache(&binary, probe.as_ref()) {
+        let directory = crate::browser::lightpanda::http_cache_dir(profile);
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        Some(directory)
+    } else {
+        None
+    };
     let log_path = state_dir.join(format!("{session}.log"));
     let argv = build_lightpanda_argv(
         &binary,
         port,
-        Some(&cache_dir),
+        cache_dir.as_deref(),
         options.block_private_networks,
     );
     let process = spawner
@@ -1221,6 +1294,18 @@ mod tests {
         assert!(list_launch_records(&profile).is_empty());
     }
 
+    struct FakeHelpProbe(bool);
+
+    impl HelpProbe for FakeHelpProbe {
+        fn help(&self, _binary: &Path) -> Result<String, String> {
+            Ok(if self.0 {
+                "Usage: lightpanda serve --http-cache-dir <dir>\n".to_owned()
+            } else {
+                "Usage: lightpanda serve --host --port\n".to_owned()
+            })
+        }
+    }
+
     #[tokio::test]
     async fn lightpanda_launch_builds_argv_writes_record_and_stops() {
         let temp = tempfile::tempdir().unwrap();
@@ -1234,6 +1319,7 @@ mod tests {
         options.binary = Some(PathBuf::from("/usr/local/bin/lightpanda"));
         options.block_private_networks = true;
         options.ready_check = Some(Arc::new(|_url| true));
+        options.help_probe = Some(Arc::new(FakeHelpProbe(true)));
         let launched = launch_lightpanda(&profile, &options, &spawner)
             .await
             .unwrap();
@@ -1248,9 +1334,99 @@ mod tests {
                 .contains(&"--block-private-networks".to_owned())
         );
         assert!(request.argv.contains(&"--http-cache-dir".to_owned()));
+        assert!(
+            crate::browser::lightpanda::http_cache_dir(&profile).is_dir(),
+            "supported binary gets the shared http cache dir"
+        );
         launched.stop();
         assert!(fake.was_terminated());
         assert!(!launched.record_path.exists());
+    }
+
+    #[tokio::test]
+    async fn lightpanda_launch_omits_http_cache_flag_when_help_probe_rejects_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let fake = Arc::new(FakeProcess::new(6161));
+        let spawned = Arc::clone(&fake);
+        let spawner =
+            FakeSpawner::new(move |_request| Ok(spawned.clone() as Arc<dyn SpawnedProcess>));
+        let mut options = LightpandaLaunchOptions::for_session("sess-2");
+        options.binary = Some(PathBuf::from("/usr/local/bin/lightpanda"));
+        options.ready_check = Some(Arc::new(|_url| true));
+        options.help_probe = Some(Arc::new(FakeHelpProbe(false)));
+        let launched = launch_lightpanda(&profile, &options, &spawner)
+            .await
+            .unwrap();
+        let request = &spawner.requests()[0];
+        assert!(!request.argv.contains(&"--http-cache-dir".to_owned()));
+        assert!(
+            !crate::browser::lightpanda::http_cache_dir(&profile).exists(),
+            "unsupported binary must not get a cache dir"
+        );
+        launched.stop();
+    }
+
+    #[test]
+    fn harvest_devtools_endpoint_walks_configured_records_and_real_profile_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let configured = temp.path().join("configured-profile");
+        let record_dir = temp.path().join("record-profile");
+        let snapshot = profile.join("browser-profile/chrome");
+        for (dir, port) in [(&configured, 9321), (&record_dir, 9322), (&snapshot, 9323)] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join(DEVTOOLS_FILE),
+                format!("{port}\n/devtools/browser/id-{port}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!("browser:\n  user_data_dir: {}\n", configured.display()),
+        )
+        .unwrap();
+        // Configured dir wins first.
+        let harvested = harvest_devtools_endpoint(&profile).unwrap();
+        assert_eq!(harvested.url, "http://127.0.0.1:9321");
+        assert_eq!(harvested.source, "browser.user_data_dir");
+
+        // Without the configured dir, launch records come next.
+        std::fs::remove_file(configured.join(DEVTOOLS_FILE)).unwrap();
+        let record = LaunchRecord {
+            key: "k-record".to_owned(),
+            engine: "chromium".to_owned(),
+            pid: Some(1),
+            start_time: Some(10),
+            owner_pid: Some(std::process::id()),
+            owner_start_time: Some(11),
+            cdp_url: "ws://127.0.0.1:9322/devtools/browser/id".to_owned(),
+            http_url: "http://127.0.0.1:9322".to_owned(),
+            user_data_dir: record_dir.display().to_string(),
+            log_path: String::new(),
+            owned: true,
+        };
+        write_record(
+            &profile.join("cache/browser/chromium-records/k-record.json"),
+            &record,
+        )
+        .unwrap();
+        let harvested = harvest_devtools_endpoint(&profile).unwrap();
+        assert_eq!(harvested.url, "http://127.0.0.1:9322");
+        assert_eq!(harvested.source, "launch record k-record");
+
+        // Malformed record files fall through to the real-profile snapshot.
+        std::fs::remove_file(record_dir.join(DEVTOOLS_FILE)).unwrap();
+        let harvested = harvest_devtools_endpoint(&profile).unwrap();
+        assert_eq!(harvested.url, "http://127.0.0.1:9323");
+        assert_eq!(harvested.source, "real-profile snapshot chrome");
+
+        // Nothing valid anywhere -> None.
+        std::fs::write(snapshot.join(DEVTOOLS_FILE), "not-a-port\n").unwrap();
+        assert!(harvest_devtools_endpoint(&profile).is_none());
     }
 
     #[test]

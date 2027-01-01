@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::gateway_service::paths::TargetOs;
-use crate::profile_alias;
 use crate::uninstall_windows::{self, WindowsCleanupPlan};
 #[cfg(test)]
 use crate::windows_env::RegExeStore;
 use crate::windows_env::RegistryStore;
+use hermes_config::profile_alias;
 
 /// Everything the cleanup pass would remove outside the selected home.
 #[derive(Debug, Default)]

@@ -403,8 +403,76 @@ pub fn cua_driver_runtime_contract_status(
     }
 }
 
+/// Platform/environment inputs for the cursor-overlay policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayEnvironment {
+    pub platform: String,
+    pub display: bool,
+    pub wayland_display: bool,
+    pub xdg_session_type: String,
+    pub wsl: bool,
+}
+
+impl OverlayEnvironment {
+    pub fn from_process() -> Self {
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(windows) {
+            "win32"
+        } else {
+            "linux"
+        };
+        let env_nonempty = |name: &str| {
+            std::env::var(name)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        };
+        let wsl = std::env::var("WSL_DISTRO_NAME").is_ok_and(|value| !value.trim().is_empty())
+            || std::fs::read_to_string("/proc/version")
+                .map(|text| {
+                    let lower = text.to_ascii_lowercase();
+                    lower.contains("microsoft") || lower.contains("wsl")
+                })
+                .unwrap_or(false);
+        Self {
+            platform: platform.to_owned(),
+            display: env_nonempty("DISPLAY"),
+            wayland_display: env_nonempty("WAYLAND_DISPLAY"),
+            xdg_session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+            wsl,
+        }
+    }
+}
+
+/// `computer_use.no_overlay`: explicit config wins; otherwise off on macOS (cursor-overlay
+/// redraw loop can peg a core), headless/WSL2/X11 Linux; on for Windows and Linux Wayland.
+pub fn should_disable_overlay(settings: &ComputerUseSettings, env: &OverlayEnvironment) -> bool {
+    if let Some(value) = settings.no_overlay {
+        return value;
+    }
+    if env.platform == "darwin" {
+        return true;
+    }
+    if env.platform == "linux" {
+        if env.wsl || !env.display {
+            return true;
+        }
+        return env.xdg_session_type != "wayland" && !env.wayland_display;
+    }
+    false
+}
+
+/// True when `<driver> --help` advertises `--no-overlay` (older drivers reject unknown flags).
+pub fn driver_supports_no_overlay(runner: &dyn DriverRunner, driver_cmd: &str) -> bool {
+    let Ok(output) = runner.run(driver_cmd, &["--help"], Duration::from_secs(5), &[]) else {
+        return false;
+    };
+    format!("{}\n{}", output.stdout, output.stderr).contains("--no-overlay")
+}
+
 /// Resolve the stdio MCP invocation `(command, args)` via `cua-driver manifest`, falling back to
-/// `(driver_cmd, ["mcp"])` on older drivers or discovery failures.
+/// `(driver_cmd, ["mcp"])` on older drivers or discovery failures. Appends `--no-overlay` when
+/// the overlay policy is on and the resolved driver's help advertises the flag.
 pub fn resolve_mcp_invocation(
     profile: &Path,
     runner: &Arc<dyn DriverRunner>,
@@ -422,13 +490,22 @@ pub fn resolve_mcp_invocation(
     let invocation = manifest
         .as_ref()
         .and_then(|value| value.get("mcp_invocation"));
-    let args = valid_mcp_invocation(invocation).unwrap_or_else(|| vec!["mcp".to_owned()]);
+    let mut args = valid_mcp_invocation(invocation).unwrap_or_else(|| vec!["mcp".to_owned()]);
     let command = invocation
         .and_then(|value| value.get("command"))
         .and_then(Value::as_str)
         .filter(|command| command.contains('/') || command.contains('\\'))
         .map(str::to_owned)
         .unwrap_or(driver_cmd);
+    let settings = ComputerUseSettings::parse(
+        &crate::profile_config::read_config(profile).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    if should_disable_overlay(&settings, &OverlayEnvironment::from_process())
+        && driver_supports_no_overlay(runner.as_ref(), &command)
+    {
+        args.push("--no-overlay".to_owned());
+    }
     Ok((command, args))
 }
 
@@ -704,6 +781,107 @@ mod tests {
             "{}",
             status.reason
         );
+    }
+
+    #[test]
+    fn overlay_policy_and_resolve_mcp_invocation_flag() {
+        let settings_auto = ComputerUseSettings::default();
+        let env = |platform: &str, display, wayland_display, xdg: &str, wsl| OverlayEnvironment {
+            platform: platform.to_owned(),
+            display,
+            wayland_display,
+            xdg_session_type: xdg.to_owned(),
+            wsl,
+        };
+        assert!(should_disable_overlay(
+            &settings_auto,
+            &env("darwin", true, false, "aqua", false)
+        ));
+        assert!(should_disable_overlay(
+            &settings_auto,
+            &env("linux", false, false, "wayland", false)
+        ));
+        assert!(should_disable_overlay(
+            &settings_auto,
+            &env("linux", true, true, "wayland", true)
+        ));
+        assert!(should_disable_overlay(
+            &settings_auto,
+            &env("linux", true, false, "x11", false)
+        ));
+        assert!(!should_disable_overlay(
+            &settings_auto,
+            &env("linux", true, true, "wayland", false)
+        ));
+        assert!(!should_disable_overlay(
+            &settings_auto,
+            &env("win32", true, false, "", false)
+        ));
+        let explicit_keep = ComputerUseSettings {
+            no_overlay: Some(false),
+            ..ComputerUseSettings::default()
+        };
+        assert!(!should_disable_overlay(
+            &explicit_keep,
+            &env("darwin", true, false, "aqua", false)
+        ));
+        let explicit_disable = ComputerUseSettings {
+            no_overlay: Some(true),
+            ..ComputerUseSettings::default()
+        };
+        assert!(should_disable_overlay(
+            &explicit_disable,
+            &env("win32", true, false, "", false)
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "computer_use:\n  no_overlay: true\n",
+        )
+        .unwrap();
+        let binary = temp.path().join("cua-driver");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let binary_text = binary.to_string_lossy().into_owned();
+        let runner: Arc<dyn DriverRunner> = Arc::new(FakeRunner::new(vec![
+            Ok(CommandOutput {
+                status: 0,
+                stdout: manifest("0.21.0").to_string(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: "usage: cua-driver mcp [--no-overlay]\n".to_owned(),
+                stderr: String::new(),
+            }),
+        ]));
+        let (_command, args) =
+            resolve_mcp_invocation(&profile, &runner, Some(&binary_text)).unwrap();
+        assert_eq!(args, vec!["mcp".to_owned(), "--no-overlay".to_owned()]);
+
+        // A driver that does not advertise the flag keeps the plain invocation.
+        let runner: Arc<dyn DriverRunner> = Arc::new(FakeRunner::new(vec![
+            Ok(CommandOutput {
+                status: 0,
+                stdout: manifest("0.21.0").to_string(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: "usage: cua-driver mcp\n".to_owned(),
+                stderr: String::new(),
+            }),
+        ]));
+        let (_command, args) =
+            resolve_mcp_invocation(&profile, &runner, Some(&binary_text)).unwrap();
+        assert_eq!(args, vec!["mcp".to_owned()]);
     }
 
     #[test]
