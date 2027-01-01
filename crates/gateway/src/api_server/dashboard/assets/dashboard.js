@@ -539,6 +539,8 @@
     state.chatRunId = null;
     addMessage(transcript, "user", text);
     const assistantEl = addMessage(transcript, "assistant", "");
+    let reasoning = "";
+    let reasoningEl = null;
     updateChatStatus("Starting…");
     const idempotencyKey = (window.crypto && typeof window.crypto.randomUUID === "function")
       ? window.crypto.randomUUID()
@@ -587,6 +589,15 @@
           }
         } else if (event === "message.started" && data) {
           updateChatStatus("Streaming…" + (state.chatRunId ? " · " + state.chatRunId : ""));
+        } else if (event === "reasoning.delta" && data && data.text) {
+          if (!reasoningEl) {
+            reasoningEl = addMessage(transcript, "reasoning", "");
+            reasoningEl.parentElement.classList.add("muted");
+            transcript.insertBefore(reasoningEl.parentElement, assistantEl.parentElement);
+          }
+          reasoning += data.text;
+          reasoningEl.textContent = reasoning;
+          transcript.scrollTop = transcript.scrollHeight;
         } else if (event === "assistant.delta" && data && data.delta) {
           content += data.delta;
           assistantEl.textContent = content;

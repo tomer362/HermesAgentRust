@@ -32,7 +32,7 @@ use hermes_runtime::subagent::{
 };
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
-    TurnError, TurnInput, TurnLimits, run_turn, run_turn_steered,
+    TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy, run_turn_with_policy,
 };
 use hermes_sqlite::{SessionNotFound, SqliteResponseStore, SqliteSession};
 use hermes_tools::profile_config as profiles;
@@ -1333,6 +1333,7 @@ fn chat_request_error(error: ChatRequestError) -> Response {
 }
 
 struct PreparedGatewayTurn {
+    profile_root: std::path::PathBuf,
     session_id: String,
     session: ClientHistory,
     model: ChatModel,
@@ -1382,6 +1383,16 @@ impl PreparedGatewayTurn {
                 self.session.inner.id(),
             );
     }
+}
+
+/// Legacy turn-reliability policy plus the profile's storage-boundary reasoning redactor
+/// (`security.redact_secrets`). Other gateway hosts opt into runtime ladders separately.
+pub(super) fn gateway_reliability_policy(
+    profile_root: &Path,
+) -> hermes_runtime::reliability::ReliabilityPolicy {
+    hermes_runtime::reliability::ReliabilityPolicy::legacy().with_reasoning_redactor(
+        hermes_tools::redact::reasoning_redactor_for_profile(profile_root),
+    )
 }
 
 /// Wall-clock bound for one gateway turn, including every tool round.
@@ -2426,6 +2437,7 @@ async fn prepare_gateway_turn_with_surfaces(
         }
     }
     Ok(PreparedGatewayTurn {
+        profile_root: profile_root.to_path_buf(),
         session_id: session.id().to_string(),
         session: ClientHistory {
             inner: session,
@@ -2492,7 +2504,7 @@ async fn run_gateway_turn_with_route_surfaces(
         .unwrap_or(0);
     let (sender, mut receiver) = mpsc::channel(16);
     let input = prepared.input_text(&turn.user_message);
-    let turn = run_turn(
+    let turn = run_turn_with_policy(
         &mut prepared.session,
         &mut prepared.model,
         &prepared.tools,
@@ -2505,6 +2517,7 @@ async fn run_gateway_turn_with_route_surfaces(
             compaction: Some(prepared.compaction.clone()),
             max_input_tokens: None,
         },
+        gateway_reliability_policy(profile_root),
     );
     let drain = async {
         let mut usage = TokenUsage::default();
@@ -2726,7 +2739,7 @@ impl AgentTurnRunner {
             .context("close interrupted tool calls")?;
         let (sender, mut receiver) = mpsc::channel(16);
         let input = prepared.input_text(&turn.user_message);
-        let outcome = run_turn_steered(
+        let outcome = run_turn_steered_with_policy(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -2740,6 +2753,7 @@ impl AgentTurnRunner {
                 max_input_tokens: None,
             },
             Some(&steer),
+            gateway_reliability_policy(&self.profile_root),
         );
         let drain = async { while receiver.recv().await.is_some() {} };
         let (outcome, ()) = tokio::join!(outcome, drain);
@@ -2994,11 +3008,12 @@ fn stream_gateway_turn(
         .as_secs();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let policy = gateway_reliability_policy(&prepared.profile_root);
     let (sender, receiver) = mpsc::channel(16);
     let task = tokio::spawn(async move {
         let _slot = slot;
         let input = prepared.input_text(&content);
-        let result = run_turn(
+        let result = run_turn_with_policy(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -3011,6 +3026,7 @@ fn stream_gateway_turn(
                 compaction: Some(prepared.compaction.clone()),
                 max_input_tokens: None,
             },
+            policy,
         )
         .await;
         if result.is_ok() {

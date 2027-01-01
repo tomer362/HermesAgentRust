@@ -1482,7 +1482,7 @@ async fn run_turn_core(
                 }
                 let message = Message::Assistant {
                     content: response.clone(),
-                    reasoning,
+                    reasoning: policy.redact_reasoning(reasoning),
                 };
                 session
                     .append(std::slice::from_ref(&message))
@@ -1568,7 +1568,7 @@ async fn run_turn_core(
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
                     content,
-                    reasoning,
+                    reasoning: policy.redact_reasoning(reasoning),
                 };
                 let calls = prepare_tools(calls, tools)?;
                 session

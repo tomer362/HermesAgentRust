@@ -214,7 +214,7 @@ fn usage_rows(state: &Path) -> Vec<(String, String, i64, i64)> {
 
 #[test]
 fn a_review_that_comes_due_while_one_runs_is_dropped_as_upstream_does() {
-    let provider = memory_provider(700);
+    let provider = memory_provider(3_000);
     let state = tempdir().unwrap();
     config(state.path(), provider.address, EVERY_TURN);
     chat(state.path(), &[], "first\nsecond\n");

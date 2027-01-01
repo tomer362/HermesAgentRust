@@ -489,7 +489,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
                     .get(&entry_index)
                     .filter(|reasoning| !reasoning.trim().is_empty())
                 {
-                    push_reasoning_lines(&mut lines, reasoning, width, palette);
+                    push_reasoning_lines(&mut lines, reasoning, width, palette, app.reasoning_full);
                 }
                 push_tool_lines(&mut lines, &entry.tools, width, palette);
                 if !entry.text.is_empty() {
@@ -542,7 +542,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
         }
     }
     if let Some(streaming) = &app.streaming {
-        push_reasoning_lines(&mut lines, &streaming.reasoning, width, palette);
+        push_reasoning_lines(&mut lines, &streaming.reasoning, width, palette, true);
         push_tool_lines(&mut lines, &streaming.tools, width, palette);
         if streaming.text.is_empty() && app.running {
             lines.push(Line::from(vec![
@@ -631,11 +631,14 @@ fn push_markdown_prefixed(
     }
 }
 
+const REASONING_PREVIEW_LINES: usize = 10;
+
 fn push_reasoning_lines(
     lines: &mut Vec<Line<'static>>,
     reasoning: &str,
     width: usize,
     palette: &crate::theme::Palette,
+    full: bool,
 ) {
     let text = reasoning.trim();
     if text.is_empty() {
@@ -644,13 +647,28 @@ fn push_reasoning_lines(
     let style = Style::default()
         .fg(palette.muted)
         .add_modifier(Modifier::ITALIC);
-    for (index, line) in text.lines().enumerate() {
+    let all_lines: Vec<&str> = text.lines().collect();
+    let (shown, hidden) = if full || all_lines.len() <= REASONING_PREVIEW_LINES {
+        (all_lines.as_slice(), 0)
+    } else {
+        (
+            &all_lines[..REASONING_PREVIEW_LINES],
+            all_lines.len() - REASONING_PREVIEW_LINES,
+        )
+    };
+    for (index, line) in shown.iter().enumerate() {
         let prefix = if index == 0 {
             "thinking › "
         } else {
             "           "
         };
         for wrapped in wrap_text(&format!("{prefix}{line}"), width.max(1)) {
+            lines.push(Line::from(Span::styled(wrapped, style)));
+        }
+    }
+    if hidden > 0 {
+        let summary = format!("... ({hidden} more lines — /reasoning full to show)");
+        for wrapped in wrap_text(&format!("           {summary}"), width.max(1)) {
             lines.push(Line::from(Span::styled(wrapped, style)));
         }
     }

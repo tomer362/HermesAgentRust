@@ -976,3 +976,82 @@ async fn empty_policy_can_be_disabled_independently_of_truncation() {
     assert_eq!(model.requests.len(), 1);
     assert!(clock.sleeps().is_empty());
 }
+
+#[tokio::test]
+async fn reasoning_storage_redaction_masks_unsigned_mirrors_and_keeps_signed_blobs_exact() {
+    let secret = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    let thought = format!("I will use the token {secret} to call the API.");
+    let signed = json!({"type": "reasoning.text", "text": thought, "signature": "sig-opaque"});
+    let encrypted = json!({"type": "reasoning.encrypted", "data": "opaque-blob"});
+    let carrier = vec![
+        json!({
+            "type": "hermes.imported_reasoning",
+            "reasoning_content": thought,
+            "reasoning_details": [
+                {"type": "reasoning.summary", "summary": thought},
+                signed.clone(),
+                encrypted.clone(),
+                {"type": "thinking", "thinking": thought},
+            ],
+        }),
+        json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": thought}]}),
+    ];
+    let mut model = ScriptModel::new(vec![Step::reply(ModelReply::Text {
+        chunks: vec!["Answer.".into()],
+        reasoning: carrier,
+    })]);
+    let (tools, _) = RecorderTools::new();
+    let redactor: Arc<dyn Fn(&str) -> String + Send + Sync> =
+        Arc::new(move |text: &str| text.replace(secret, "[REDACTED]"));
+    let policy = ReliabilityPolicy::legacy().with_reasoning_redactor(redactor);
+    let (result, state) = run_policy(&mut model, &tools, limits(2, None), policy).await;
+    assert_eq!(result.unwrap().response, "Answer.");
+    let saved = state.lock().unwrap();
+    let Some(Message::Assistant { reasoning, .. }) = saved.rows.last() else {
+        panic!("expected stored assistant row");
+    };
+    let serialized = serde_json::to_string(reasoning).unwrap();
+    assert_eq!(serialized.matches(secret).count(), 1, "{serialized}");
+    assert_eq!(
+        reasoning[0]["reasoning_content"],
+        "I will use the token [REDACTED] to call the API."
+    );
+    let details = reasoning[0]["reasoning_details"].as_array().unwrap();
+    assert_eq!(
+        details[0]["summary"],
+        "I will use the token [REDACTED] to call the API."
+    );
+    assert_eq!(details[1], signed);
+    assert_eq!(details[2], encrypted);
+    assert_eq!(
+        details[3]["thinking"],
+        "I will use the token [REDACTED] to call the API."
+    );
+    assert_eq!(
+        reasoning[1]["summary"][0]["text"],
+        "I will use the token [REDACTED] to call the API."
+    );
+}
+
+#[tokio::test]
+async fn reasoning_without_a_redactor_stays_verbatim() {
+    let carrier = vec![json!({"type": "thinking", "thinking": "raw thought"})];
+    let mut model = ScriptModel::new(vec![Step::reply(ModelReply::Text {
+        chunks: vec!["Answer.".into()],
+        reasoning: carrier.clone(),
+    })]);
+    let (tools, _) = RecorderTools::new();
+    let (result, state) = run_policy(
+        &mut model,
+        &tools,
+        limits(2, None),
+        ReliabilityPolicy::legacy(),
+    )
+    .await;
+    assert_eq!(result.unwrap().response, "Answer.");
+    let saved = state.lock().unwrap();
+    let Some(Message::Assistant { reasoning, .. }) = saved.rows.last() else {
+        panic!("expected stored assistant row");
+    };
+    assert_eq!(reasoning, &carrier);
+}
