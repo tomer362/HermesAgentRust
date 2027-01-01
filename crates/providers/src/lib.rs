@@ -30,6 +30,7 @@ pub mod live_catalog;
 pub mod live_pricing;
 pub mod model;
 pub mod model_normalize;
+pub mod model_picker_usage;
 pub mod models_dev;
 pub mod native;
 pub mod oauth;
