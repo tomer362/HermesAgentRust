@@ -337,7 +337,12 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
     let mut routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
     routes.set_write_sessions_json(settings.write_sessions_json);
-    let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
+    let dead_targets = Arc::new(crate::dead_targets::DeadTargetRegistry::at_profile(
+        &profile_root,
+    ));
+    let messenger = Arc::new(
+        crate::messaging::GatewayMessenger::default().with_dead_targets(Arc::clone(&dead_targets)),
+    );
     let runner = Arc::new(
         api_server::AgentTurnRunner::new(profile_root.clone())
             .with_platform_messenger(messenger.clone()),
@@ -349,14 +354,34 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         routes,
         runner,
         env,
-    );
+    )
+    .with_dead_targets(Arc::clone(&dead_targets));
     router.publish_served_profiles(roster);
+    let mut directory_platforms: Vec<Arc<dyn Platform>> = Vec::new();
     for (platform, authz) in platforms {
         platform.attach_messenger(messenger.clone());
         messenger.register(Arc::clone(&platform));
+        directory_platforms.push(Arc::clone(&platform));
         router.add_platform(platform, authz);
     }
     let router = Arc::new(router);
+    {
+        let root = profile_root.clone();
+        let platforms = directory_platforms;
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = interval.tick() => {
+                        crate::channel_directory::build_channel_directory(&root, &platforms).await;
+                    }
+                }
+            }
+        });
+    }
     spawn_kanban_watchers(
         profile_root.clone(),
         &kanban_settings,

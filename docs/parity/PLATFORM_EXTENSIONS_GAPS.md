@@ -395,6 +395,10 @@ tests.
   config-file watcher for authorization refresh, and per-channel prompt/no-thread channel config.
 - Slack: full `slack_tokens.json` metadata beyond token/team identity and native Slack voice-note
   upload; native task-card fallback text remains gateway-owned.
-- Cross-platform: channel-directory discovery/alias resolution and plugin standalone senders
-  remain open; `send_multiple_images` is not yet wired into the markdown-image extraction path
-  of turn replies.
+- Cross-platform: channel-directory discovery/alias resolution, Slack username/user-target
+  resolution, plugin target parser/validator/standalone sender seams, router turn-reply markdown
+  image batching, CLI session mirroring, cron duplicate-target skip and direct router/webhook
+  dead-target short-circuiting are implemented in the slice documented in
+  `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md` ("Channel directory, target resolution and
+  outbound reply delivery depth slice 4"); remaining gaps there cover live Discord/Telegram
+  channel enumeration, Python plugin discovery in the Rust CLI and streamed reply image rescan.
