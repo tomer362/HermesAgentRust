@@ -9,6 +9,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
+use hermes_tools::plugins::latest_pm_receipt;
 use hermes_tools::plugins::pm::{self, PmAction as CorePmAction, PmOptions, PmPlan};
 
 use crate::plugin_pm;
@@ -97,6 +98,20 @@ pub(crate) enum PmAction {
         packages: Vec<String>,
         #[arg(long)]
         offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the latest PM sync receipt.
+    Status,
+    /// Check PM state, lock, requirements and interpreter integrity.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove stale PM atomic-write temp files.
+    Gc {
+        #[arg(long, short = 'y')]
+        yes: bool,
         #[arg(long)]
         json: bool,
     },
@@ -238,6 +253,14 @@ pub(crate) fn run(root: &Path, action: PmAction) -> Result<()> {
             json,
         } => {
             let opts = options(root, offline, false);
+            if let Some(plugin_arg) = &plugin
+                && packages.is_empty()
+            {
+                let (name, dir) = plugin_pm::resolve_plugin_dir(root, plugin_arg)?;
+                let (plan, _admission) = pm::plan_plugin_install(root, &name, &dir, &opts)
+                    .map_err(plugin_pm::format_pm_error)?;
+                return print_plan(&plan, json);
+            }
             let (owner, requirements) = combine_requirements(root, &plugin, &packages)?;
             let plan = pm::plan_requirements(
                 root,
@@ -463,6 +486,58 @@ pub(crate) fn run(root: &Path, action: PmAction) -> Result<()> {
                 println!(
                     "\u{2713} PM verify: {} requirement(s) satisfied",
                     outcome.requirements.len()
+                );
+            }
+            Ok(())
+        }
+        PmAction::Status => {
+            match latest_pm_receipt(root) {
+                Some(receipt) => println!("{}", serde_json::to_string_pretty(&receipt)?),
+                None => println!("no pm sync receipt yet (no PM operation has run)"),
+            }
+            Ok(())
+        }
+        PmAction::Doctor { json } => {
+            let opts = options(root, false, false);
+            let report = pm::doctor_pm(root, &opts);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "PM doctor: {} owner(s), {} lock owner(s), interpreter {}",
+                    report.owners,
+                    report.lock_owners,
+                    report.interpreter.as_deref().unwrap_or("(not created)")
+                );
+                for finding in &report.findings {
+                    println!(
+                        "  [{}] {}: {}",
+                        finding.severity, finding.code, finding.message
+                    );
+                }
+                println!(
+                    "{} PM doctor found no errors",
+                    if report.ok { "\u{2713}" } else { "\u{2717}" }
+                );
+            }
+            if !report.ok {
+                bail!("PM doctor found errors");
+            }
+            Ok(())
+        }
+        PmAction::Gc { yes, json } => {
+            if !confirm("Remove stale PM temp files? [y/N]: ", yes)? {
+                bail!("PM gc requires explicit confirmation (pass --yes, or run interactively).");
+            }
+            let opts = options(root, false, true);
+            let report = pm::gc_pm(root, &opts).map_err(plugin_pm::format_pm_error)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "\u{2713} PM gc: removed {} temp file(s), kept {} owner(s)",
+                    report.removed_temp_files.len(),
+                    report.owners
                 );
             }
             Ok(())
