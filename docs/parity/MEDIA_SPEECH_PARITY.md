@@ -31,7 +31,9 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `stt.providers.<name>` command-provider declarations (type/command/timeout/format/output_format/
   max_text_length/voice_compatible/env_passthrough/normalize/language/model/voice/speed) and legacy
   `<section>.<name>` command blocks for non-builtin names. Built-in provider names are never
-  treated as command providers.
+  treated as command providers. Adds `image_gen.{openrouter,xai,deepinfra,meta-ai}` endpoint/model
+  sections and `image_gen.xai.storage` / `video_gen.xai.storage`
+  (`enabled`/`public_url`/`expires_after` with the upstream coercion and 30-day cap).
 - **Shared media policy** (`crates/tools/src/media.rs`): unchanged credential/SSRF/output-path
   guards plus a public `download_url` chokepoint used by local video output downloads.
 - **Pure-Rust image codec** (`crates/tools/src/image_codec.rs`): PNG (non-interlaced 8-bit gray/
@@ -74,6 +76,33 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   upstream FAL fallback seam when a managed/auto Krea submit is unreachable or answered 429
   before creating a job (`image_gen.krea.fallback_to_fal`, default on; `fallback_from`,
   `fallback_reason`, `note` envelope fields; source-image requests never fall back).
+- **Built-in external image providers + result cache** (`image_external.rs`): OpenRouter
+  chat-completions image protocol (reference `image_url` parts, `image_config.aspect_ratio`,
+  default/fallback model chain, attribution headers) and the Dedicated Image API
+  (`/images/generations` with curated model metadata, exact aspect-ratio mapping, resolution/
+  quality/background/output_format/compression/seed/n filtering, live `/images/models` surface
+  probe, usage/cost extras); xAI `/images/generations` + `/images/edits` with live
+  `/image-generation-models` catalog cache, image-capable edit-model validation, storage options
+  and `public_url` preference; DeepInfra live `image-gen`-tagged `/models` catalog selection and
+  text-only `/images/generations`; Meta Model API `muse-image` with auth aliases, known-model
+  validation and `revised_prompt`. Base64 results and best-effort URL results are materialized in
+  `<profile>/cache/generated/images` through the shared SSRF/size policy
+  (`media::save_generated_image_*`); Krea result URLs now use the same local cache with bare-URL
+  fallback.
+- **Managed audio gateway 429 retry** (`media_providers.rs`, `speech.rs`): managed OpenAI-audio
+  gateway 429 responses carrying a `Retry-After` header or `error.retryAfter` / `retry_after` /
+  `retry_after_ms` body field at or under the 30s cap retry once after sleeping through the
+  injectable `MediaSleeper` (`TextToSpeech::with_sleeper` / `TranscribeAudio::with_sleeper`),
+  for both `/audio/speech` and `/audio/transcriptions`.
+- **Transcription audio preprocessing** (`speech_audio.rs`): injectable `SttAudioProcessor`
+  seam (`TranscribeAudio::with_audio_processor`) with a production `ffmpeg`/`ffprobe`
+  implementation (16 kHz mono m4a encode, duration probe, segment split), `.silk` conversion
+  through the `HERMES_SILK_CONVERT_COMMAND` template or the upstream pilk guidance error,
+  `stt.providers.<name>.normalize: true` transcoding before command-provider dispatch,
+  container-rejection/5xx single transcode retry on OpenAI-compatible uploads, and the upstream
+  per-provider upload caps with re-encode-then-segment fallback (`segments` envelope field) for
+  files over 25 MB/500 MB/5 GB caps or OpenAI/Mistral duration caps; joined segment transcripts
+  preserve order and empty segments are skipped.
 - **Local speech runtime + tag rewrite/fallback seams** (`speech_local.rs`, `speech_tags.rs`):
   NeuTTS/KittenTTS/Piper now run through explicit staged-output runtime commands
   (`tts.<provider>.command` with `{text_path}`/`{output_path}`/`{voice}`/`{model}`/`{speed}`/
@@ -160,7 +189,10 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `source_image_role: "style"` in the dynamic schema, and provider error types such as
   `no_model_available`/`missing_dependency` are preserved.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
-  `crates/tools/tests/media_tools.rs` (22 tests covering native vision shapes, crop/scale notes,
+  `crates/tools/tests/media_tools.rs` (30 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
+  image wires and local result caching, Krea URL caching, transcription command normalize/.silk/
+  container-retry/oversize segmentation seams, managed audio gateway 429 retry with an injected
+  sleeper, plus native vision shapes, crop/scale notes,
   video metadata/frames, registry/plugin discovery/fake dispatch, managed FAL retry/billing/4xx
   and strict selection, managed Krea submit/poll/FAL fallback, local TTS/STT runtime commands
   and xAI tag rewrite fallback, xAI video edit/extend shapes/validation, dynamic provider
@@ -182,16 +214,19 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
 - **Managed gateway account checks**: `EnvManagedGateway` uses an explicit
   `TOOL_GATEWAY_USER_TOKEN` and vendor URL environment; Nous Portal OAuth token refresh,
   account entitlement probes and free-tier guest rules are not ported. Portal image gateway
-  wire bodies and the OpenAI Codex OAuth image route are absent; managed audio gateway 429
-  retry behavior is not added (translated error only). The built-in Krea provider covers the
-  direct/managed job flow and FAL fallback, but does not fetch live Krea model metadata.
+  wire bodies and the OpenAI Codex OAuth image route are absent. The built-in Krea provider
+  covers the direct/managed job flow and FAL fallback (and caches result URLs), but the pinned
+  upstream Krea plugin has no live model metadata endpoint, so model metadata remains the curated
+  table; managed audio 429 retry does not refresh OAuth tokens or retry `Retry-After` values over
+  the 30s cap.
 - **Image generation**: catalog remains a curated subset rather than every upstream FAL model;
-  OpenRouter/xAI/DeepInfra/Meta image provider plugins have no built-in wire implementations
-  (a host can register them); Krea live model metadata and exact local-cache saving of result
-  URLs are simplified (URL returned directly); built-in codec cannot decode/resize JPEG/WebP/HEIC/AVIF/GIF/SVG,
-  so those sources pass through or fail with a convert hint for crop/downscale; PNG-only
-  re-encoding can be larger than JPEG for photos; OpenAI image editing still uses repeated
-  multipart `image` parts rather than the SDK's array shape.
+  the built-in OpenRouter/xAI/DeepInfra/Meta providers use synchronous static `list_models`
+  snapshots (live catalogs are fetched during async generation, not for schema/picker listing)
+  and OpenRouter live `/models` chat-catalog rows are not merged into `list_models`; built-in
+  codec cannot decode/resize JPEG/WebP/HEIC/AVIF/GIF/SVG, so those sources pass through or fail
+  with a convert hint for crop/downscale; PNG-only re-encoding can be larger than JPEG for
+  photos; OpenAI image editing still uses repeated multipart `image` parts rather than the SDK's
+  array shape.
 - **Vision/video analysis**: `auxiliary.vision.max_tokens` is forwarded on all three wire shapes,
   but the auxiliary client's `fallback_chain`, transient retry/backoff ladder and OAuth refresh
   rungs are not wired into this tool's native wire implementation. Native multimodal
@@ -209,14 +244,16 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   packing/platform Opus conversion, OGG container repair and chunk combining remain gaps
   (chunked output stays as separate `chunkNNN` files).
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
-  provides the local runtime seam), `stt.providers.<name>.normalize` ffmpeg transcoding,
-  `.silk` conversion, cloud silence trimming, container-retry transcoding, streaming
-  transcription, gateway voice-note integration and audio >25 MB chunking remain unported;
-  DeepInfra model catalogs are not queried live (model must be pinned or supplied).
+  provides the local runtime seam), cloud silence trimming, streaming transcription, gateway
+  voice-note integration, silence-aware segment cut placement (segments split at duration targets
+  rather than silence midpoints), `pilk`-bundled `.silk` decoding (only the env-command seam is
+  wired) and CAF-to-WAV conversion remain unported; DeepInfra STT model catalogs are not
+  queried live (model must be pinned or supplied).
 - **Video generation**: FAL families and OpenRouter live catalog/capability clamping remain a
-  curated subset; OpenRouter model catalog endpoint is not queried; xAI reference-image model
-  validation and storage-options flows are simplified; edit/extend use `grok-imagine-video`
-  and do not wire xAI OAuth credential pooling; DeepInfra video provider is absent; local
-  output download is best-effort and keeps the URL on failure.
+  curated subset; xAI reference-image model validation and storage-options flows are simplified
+  (the shared `video_gen.xai.storage` config is parsed, but the video payload does not yet send
+  `storage_options`); edit/extend use `grok-imagine-video` and do not wire xAI OAuth credential
+  pooling; DeepInfra video provider is absent; local output download is best-effort and keeps
+  the URL on failure; OpenRouter video downloads do not reuse pooled credential rotation.
 - **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
   unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.

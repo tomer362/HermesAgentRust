@@ -95,6 +95,17 @@ impl ImageGenerate {
         {
             return true;
         }
+        if !config.image_gen.openrouter.base_url.is_empty()
+            || !config.image_gen.openrouter.model.is_empty()
+            || !config.image_gen.xai.base_url.is_empty()
+            || !config.image_gen.xai.model.is_empty()
+            || !config.image_gen.deepinfra.base_url.is_empty()
+            || !config.image_gen.deepinfra.model.is_empty()
+            || !config.image_gen.meta_ai.base_url.is_empty()
+            || !config.image_gen.meta_ai.model.is_empty()
+        {
+            return true;
+        }
         if !media_providers::discover_media_plugins(profile).is_empty()
             && media_providers::enabled_media_plugin(
                 profile,
@@ -116,6 +127,20 @@ impl ImageGenerate {
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_IMAGE_MODEL",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+            "OPENROUTER_IMAGE_MODEL",
+            "XAI_API_KEY",
+            "XAI_BASE_URL",
+            "XAI_IMAGE_MODEL",
+            "DEEPINFRA_API_KEY",
+            "DEEPINFRA_BASE_URL",
+            "DEEPINFRA_IMAGE_MODEL",
+            "MODEL_API_KEY",
+            "META_API_KEY",
+            "META_MODEL_API_KEY",
+            "META_BASE_URL",
+            "META_IMAGE_MODEL",
         ]
         .iter()
         .any(|name| media::profile_env(profile, name).is_some())
@@ -181,7 +206,11 @@ impl ImageGenerate {
                 (can_edit, max_refs, true, lead.to_owned())
             }
             other => {
-                if let Some(provider_impl) = self.providers.image(other) {
+                if let Some(provider_impl) = self
+                    .providers
+                    .image(other)
+                    .or_else(|| crate::image_external::builtin_provider(&self.profile, other))
+                {
                     let capabilities = provider_impl.capabilities();
                     let can_edit = capabilities
                         .get("modalities")
@@ -346,12 +375,35 @@ impl ImageGenerate {
                 self.generate_krea_or_fallback(arguments, &config.image_gen, &prompt, &aspect_ratio)
                     .await
             }
+            other if crate::image_external::is_external_image_provider(other) => {
+                match crate::image_external::builtin_provider(&self.profile, other) {
+                    Some(provider_impl) => {
+                        self.generate_external(
+                            arguments,
+                            &config.image_gen,
+                            provider_impl,
+                            &prompt,
+                            &aspect_ratio,
+                        )
+                        .await
+                    }
+                    None => Err((
+                        format!("image_gen.provider='{other}' is not registered"),
+                        "provider_not_registered",
+                        other.to_owned(),
+                    )),
+                }
+            }
             "nous" => {
                 self.generate_managed_image(arguments, &config.image_gen, &prompt, &aspect_ratio)
                     .await
             }
             other => {
-                if let Some(provider_impl) = self.providers.image(other) {
+                if let Some(provider_impl) = self
+                    .providers
+                    .image(other)
+                    .or_else(|| crate::image_external::builtin_provider(&self.profile, other))
+                {
                     self.generate_external(
                         arguments,
                         &config.image_gen,
@@ -1107,6 +1159,10 @@ fn static_error_type(error_type: &str) -> &'static str {
         "connection_error" => "connection_error",
         "job_failed" => "job_failed",
         "invalid_response" => "invalid_response",
+        "missing_api_key" | "auth_error" => "auth_required",
+        "too_many_references" => "too_many_references",
+        "invalid_image_url" => "invalid_image_url",
+        "model_access" => "model_access",
         _ => "provider_error",
     }
 }
@@ -1226,6 +1282,33 @@ pub fn resolve_provider(config: &ImageGenConfig, profile: &Path) -> String {
         || !config.openai.key_env.is_empty();
     if openai {
         return "openai".to_owned();
+    }
+    for (provider, envs) in [
+        ("xai", &["XAI_API_KEY", "XAI_BASE_URL"][..]),
+        (
+            "openrouter",
+            &["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"][..],
+        ),
+        (
+            "deepinfra",
+            &["DEEPINFRA_API_KEY", "DEEPINFRA_BASE_URL"][..],
+        ),
+        (
+            "meta-ai",
+            &[
+                "MODEL_API_KEY",
+                "META_API_KEY",
+                "META_MODEL_API_KEY",
+                "META_BASE_URL",
+            ][..],
+        ),
+    ] {
+        if envs
+            .iter()
+            .any(|name| media::profile_env(profile, name).is_some())
+        {
+            return provider.to_owned();
+        }
     }
     "fal".to_owned()
 }

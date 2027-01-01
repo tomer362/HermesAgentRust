@@ -676,6 +676,104 @@ impl DownloadFailure {
     }
 }
 
+/// Filename-safe fragment for generated media cache prefixes (`openai/gpt-image-2` ->
+/// `openai_gpt-image-2`). Mirrors upstream `_model_slug`.
+pub fn cache_file_fragment(value: &str) -> String {
+    let fragment: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = fragment.trim_matches('_');
+    if trimmed.is_empty() {
+        "image".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Write generated image bytes into `<profile>/cache/generated/images/`, sniffing the
+/// extension from the bytes and returning the canonical path. Mirrors upstream
+/// `save_b64_image` / `save_bytes` used by every bundled image provider.
+pub fn save_generated_image_bytes(
+    profile: &Path,
+    bytes: &[u8],
+    prefix: &str,
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("generated image was empty".to_owned());
+    }
+    let mime = sniff_image_mime(bytes).unwrap_or("image/png");
+    let extension = match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    };
+    let directory = profile.join("cache/generated/images");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create image cache directory: {error}"))?;
+    let path = directory.join(format!(
+        "{}_{}.{extension}",
+        cache_file_fragment(prefix),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&path, bytes)
+        .map_err(|error| format!("Could not save image to cache: {error}"))?;
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// Decode a base64 image payload and cache it locally.
+pub fn save_generated_image_b64(
+    profile: &Path,
+    encoded: &str,
+    prefix: &str,
+) -> Result<PathBuf, String> {
+    let bytes = BASE64
+        .decode(encoded.trim())
+        .map_err(|error| format!("Could not decode generated image data: {error}"))?;
+    save_generated_image_bytes(profile, &bytes, prefix)
+}
+
+/// Download a generated image URL through the shared SSRF/size/redirect policy into
+/// `<profile>/cache/generated/images/` so ephemeral provider URLs survive expiry.
+pub async fn save_generated_image_url(
+    profile: &Path,
+    url: &str,
+    prefix: &str,
+) -> Result<PathBuf, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("generated image URL is not HTTP(S)".to_owned());
+    }
+    let (bytes, _content_type) =
+        download_url(profile, url, MAX_INGEST_BYTES, Duration::from_secs(60)).await?;
+    if bytes.is_empty() {
+        return Err("generated image URL was empty".to_owned());
+    }
+    save_generated_image_bytes(profile, &bytes, prefix)
+}
+
+/// Best-effort URL cache: returns the local path when saving succeeds, otherwise the bare URL
+/// (upstream `cache_url_best_effort`, used by xAI/DeepInfra delivery URLs that may 404 fast).
+pub async fn cache_generated_image_url_best_effort(
+    profile: &Path,
+    url: &str,
+    prefix: &str,
+) -> String {
+    match save_generated_image_url(profile, url, prefix).await {
+        Ok(path) => path.display().to_string(),
+        Err(_) => url.to_owned(),
+    }
+}
+
 /// Download a bounded HTTP(S) media URL through the shared SSRF/redirect/size policy.
 pub async fn download_url(
     profile: &Path,
