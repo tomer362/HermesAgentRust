@@ -36,6 +36,7 @@
 //! provider class/ABC adaptation for the remaining native registries, bundled plugin translation,
 //! dashboard routes, session RPC/callable references and the remote Git/catalog package manager
 //! remain recorded gaps in `GAPS.md`.
+pub mod blueprints;
 mod config_facade;
 pub mod host;
 pub mod in_process;
@@ -44,6 +45,7 @@ pub mod llm;
 pub mod manifest;
 pub mod media_bridge;
 pub mod pm;
+pub mod portable;
 mod process;
 pub mod runtime;
 pub mod shell_hooks;
@@ -52,10 +54,12 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
+pub use blueprints::{PluginAutomationBlueprint, PluginBlueprintSlot};
 pub use host::{
     DiagnosticLevel, HostToolDispatch, MAX_PLUGIN_TOOL_RESULT_CHARS, MiddlewareOutcome,
-    PluginCommandRegistration, PluginDiagnostic, PluginHost, PluginObjectProviderRegistration,
-    PluginProviderRegistration, PluginRuntimeOptions, PluginSkillRegistration,
+    PluginCliCommandRegistration, PluginCommandRegistration, PluginDiagnostic, PluginHost,
+    PluginMcpServerRegistration, PluginObjectProviderRegistration, PluginProviderRegistration,
+    PluginRuntimeOptions, PluginSessionEnvRegistration, PluginSkillRegistration,
     PluginSystemPromptSection, PluginTool, PluginToolRegistration, attach_host_to_tools,
     attach_profile_plugins, is_builtin_tool_name,
 };
@@ -69,7 +73,7 @@ pub use manifest::{
     current_platform, dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
     discover_plugins_with_options, enabled_selection, is_enabled, is_skipped_plugin_dir,
     load_order, manifest_file, normalize_platform, parse_manifest, platform_matches,
-    validate_plugin_dir,
+    running_hermes_version, validate_plugin_dir, version_satisfies, version_spec_valid,
 };
 pub use pm::{
     PmAction, PmAdmission, PmCommand, PmCommandOutput, PmError, PmLock, PmLockOwner, PmOptions,
@@ -81,6 +85,10 @@ pub use pm::{
     read_pm_lock, read_python_declaration, remove_requirements, requirement_set_hash,
     update_plugin_dependencies, update_requirements, validate_requirement_spec,
     verify_plugin_dependencies, verify_requirements_only,
+};
+pub use portable::{
+    MCP_SCHEMA_V1, PLUGIN_SCHEMA_V1, PortableMcpServer, PortablePackage, PortableSkill,
+    load_portable_package, portable_data_namespace, portable_slug,
 };
 pub use process::process_exists;
 pub use runtime::ProfileHookRuntime;

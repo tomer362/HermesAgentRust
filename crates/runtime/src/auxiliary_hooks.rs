@@ -39,6 +39,45 @@ pub fn invoke_observer_fail_open(
     let _ = catch_unwind(AssertUnwindSafe(|| observer.invoke(event, payload)));
 }
 
+/// Adapts the async [`crate::TurnHooks`] chain to the synchronous auxiliary-call observer
+/// interface (`agent/auxiliary_hooks.py` -> `hermes_cli.lifecycle.invoke_hook`). Events are
+/// fire-and-forget on the current Tokio runtime (or a short-lived thread when called outside
+/// one); observer failures never affect the auxiliary call.
+pub struct TurnHooksAuxiliaryObserver {
+    hooks: Arc<dyn crate::TurnHooks>,
+}
+
+impl TurnHooksAuxiliaryObserver {
+    pub fn new(hooks: Arc<dyn crate::TurnHooks>) -> Self {
+        Self { hooks }
+    }
+}
+
+impl AuxiliaryCallObserver for TurnHooksAuxiliaryObserver {
+    fn invoke(&self, event: &str, payload: Value) {
+        let hooks = Arc::clone(&self.hooks);
+        let event = event.to_owned();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = hooks.invoke_hook(&event, payload).await;
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("hermes-aux-hook".into())
+                .spawn(move || {
+                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        runtime.block_on(async move {
+                            let _ = hooks.invoke_hook(&event, payload).await;
+                        });
+                    }
+                });
+        }
+    }
+}
+
 /// Parent turn identity (`session_id`, `task_id`, `turn_id`, `platform`); empty strings for
 /// turn-less callers (cron, gateway idle work).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -362,5 +401,36 @@ mod tests {
         let panicking: Arc<dyn AuxiliaryCallObserver> =
             Arc::new(|_: &str, _: Value| panic!("observer boom"));
         invoke_observer_fail_open(&panicking, POST_AUXILIARY_CALL, json!({}));
+    }
+
+    struct RecordingTurnHooks {
+        sender: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::TurnHooks for RecordingTurnHooks {
+        async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+            let _ = self.sender.send((name.to_owned(), payload));
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_hooks_observer_bridges_auxiliary_events_off_path() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let hooks: Arc<dyn crate::TurnHooks> = Arc::new(RecordingTurnHooks { sender });
+        let observer = Arc::new(TurnHooksAuxiliaryObserver::new(hooks));
+        invoke_observer_fail_open(
+            &(Arc::clone(&observer) as Arc<dyn AuxiliaryCallObserver>),
+            PRE_AUXILIARY_CALL,
+            json!({"aux_task": "title_generation"}),
+        );
+        let (event, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .expect("event delivered");
+        assert_eq!(event, PRE_AUXILIARY_CALL);
+        assert_eq!(payload["aux_task"], "title_generation");
     }
 }

@@ -8,10 +8,11 @@
 //! `decision` dialects, exit code 2 blocks, `fail_closed` for `pre_tool_call`). Observer hooks fail
 //! open; a blocked `pre_tool_call` or `pre_llm_call` directive is returned to the native turn loop.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_config::document as doc;
@@ -74,6 +75,8 @@ pub const VALID_HOOKS: [&str; 50] = [
 ];
 
 pub const ALLOWLIST_FILENAME: &str = "shell-hooks-allowlist.json";
+/// Upstream gateway re-sync cadence for config/allowlist changes (`about every 30 s`).
+pub const DEFAULT_RESYNC_SECONDS: u64 = 30;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 pub const MAX_TIMEOUT_SECONDS: u64 = 300;
 pub const BLOCK_EXIT_CODE: i32 = 2;
@@ -127,14 +130,28 @@ impl ShellHookRun {
 
 /// Upstream `_parse_hooks`: malformed entries warn and are skipped, never fatal. Events are
 /// ordered alphabetically and entries keep config order (deterministic runtime order).
-pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<ShellHookSpec> {
+pub fn parse_shell_hooks(config: &Value, warn: impl FnMut(String)) -> Vec<ShellHookSpec> {
+    parse_shell_hooks_checked(config, warn).0
+}
+
+/// [`parse_shell_hooks`] plus upstream's `complete` flag: `false` when any configured entry
+/// was dropped as malformed, so a live re-sync adds new hooks without disarming existing ones.
+pub fn parse_shell_hooks_checked(
+    config: &Value,
+    mut warn: impl FnMut(String),
+) -> (Vec<ShellHookSpec>, bool) {
     let Some(block) = doc::get_path(config, "hooks").ok().flatten() else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
+    if block.is_null() {
+        return (Vec::new(), true);
+    }
     let Some(events) = block.as_object() else {
-        return Vec::new();
+        warn("hooks must be a mapping of hook events to lists of hook definitions".to_owned());
+        return (Vec::new(), false);
     };
     let mut hooks = Vec::new();
+    let mut complete = true;
     for (event, entries) in events {
         if RESERVED_HOOK_BLOCKS.contains(&event.as_str())
             || SHELL_UNSUPPORTED_HOOKS.contains(&event.as_str())
@@ -143,6 +160,7 @@ pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<Sh
         }
         if !VALID_HOOKS.contains(&event.as_str()) {
             warn(format!("unknown hook event {event:?} in hooks: config"));
+            complete = false;
             continue;
         }
         if entries.is_null() {
@@ -150,6 +168,7 @@ pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<Sh
         }
         let Some(entries) = entries.as_array() else {
             warn(format!("hooks.{event} must be a list of hook definitions"));
+            complete = false;
             continue;
         };
         for (index, entry) in entries.iter().enumerate() {
@@ -157,6 +176,7 @@ pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<Sh
                 warn(format!(
                     "hooks.{event}[{index}] must be a mapping with a 'command' key"
                 ));
+                complete = false;
                 continue;
             };
             let Some(command) = entry
@@ -168,6 +188,7 @@ pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<Sh
                 warn(format!(
                     "hooks.{event}[{index}] is missing a non-empty 'command' field"
                 ));
+                complete = false;
                 continue;
             };
             let matcher = entry
@@ -204,7 +225,7 @@ pub fn parse_shell_hooks(config: &Value, mut warn: impl FnMut(String)) -> Vec<Sh
         }
     }
     hooks.sort_by(|left, right| left.event.cmp(&right.event));
-    hooks
+    (hooks, complete)
 }
 
 pub fn allowlist_path(root: &Path) -> PathBuf {
@@ -213,13 +234,97 @@ pub fn allowlist_path(root: &Path) -> PathBuf {
 
 /// Approved `(event, command)` records from the profile allowlist (empty on missing/broken file).
 pub fn load_allowlist(root: &Path) -> Vec<Value> {
-    fs::read_to_string(allowlist_path(root))
-        .ok()
-        .and_then(|text| {
-            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim()).ok()
-        })
-        .and_then(|value| value.get("approvals").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
+    load_allowlist_checked(root).0
+}
+
+/// [`load_allowlist`] plus upstream's `readable` flag: a missing file is readable (nothing
+/// approved yet); an unreadable or corrupt file is not, so live re-sync never disarms on it.
+pub fn load_allowlist_checked(root: &Path) -> (Vec<Value>, bool) {
+    let path = allowlist_path(root);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(_) => return (Vec::new(), false),
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim())
+    else {
+        return (Vec::new(), false);
+    };
+    let Some(object) = value.as_object() else {
+        return (Vec::new(), false);
+    };
+    match object.get("approvals") {
+        None => (Vec::new(), true),
+        Some(Value::Array(items)) => (
+            items
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .is_some_and(|event| !event.is_empty())
+                        && entry
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|command| !command.is_empty())
+                })
+                .cloned()
+                .collect(),
+            true,
+        ),
+        Some(_) => (Vec::new(), false),
+    }
+}
+
+/// Persist one approval into the profile allowlist under a cross-process sibling lock, replacing
+/// any existing record for the same `(event, command)`. Returns whether the write succeeded.
+pub fn record_approval(root: &Path, event: &str, command: &str) -> bool {
+    let path = allowlist_path(root);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let lock_path = parent.join(format!("{ALLOWLIST_FILENAME}.lock"));
+    let Ok(_lock) = hermes_config::file_lock::FileLock::acquire(&lock_path) else {
+        return false;
+    };
+    let mut approvals = load_allowlist(root);
+    approvals.retain(|entry| {
+        !(entry.get("event").and_then(Value::as_str) == Some(event)
+            && entry.get("command").and_then(Value::as_str) == Some(command))
+    });
+    let approved_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut entry = serde_json::Map::new();
+    entry.insert("event".to_owned(), json!(event));
+    entry.insert("command".to_owned(), json!(command));
+    entry.insert("approved_at".to_owned(), json!(approved_at));
+    entry.insert(
+        "script_mtime_at_approval".to_owned(),
+        script_mtime(command).map_or(Value::Null, Value::String),
+    );
+    approvals.push(Value::Object(entry));
+    let store = json!({ "approvals": approvals });
+    let Ok(encoded) = serde_json::to_vec_pretty(&store) else {
+        return false;
+    };
+    let temporary = parent.join(format!(
+        ".{ALLOWLIST_FILENAME}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    if fs::write(&temporary, encoded).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    if fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    true
 }
 
 pub fn find_approval<'a>(approvals: &'a [Value], event: &str, command: &str) -> Option<&'a Value> {
@@ -748,12 +853,26 @@ pub async fn run_once(hook: &ShellHookSpec, payload: &Value) -> ShellHookRun {
     run
 }
 
+struct ShellHookState {
+    profile_root: PathBuf,
+    profile_label: String,
+    accept_hooks: bool,
+    resync_interval: Duration,
+    hooks: RwLock<Arc<Vec<ShellHookSpec>>>,
+    last_sync: Mutex<Instant>,
+    sync_lock: Mutex<()>,
+    /// In-memory consent for hooks whose allowlist write failed (upstream `_launch_consent`).
+    unsaved_accept: Mutex<BTreeSet<(String, String)>>,
+}
+
 /// Runtime shell-hook layer for `TurnHooks` and gateway/RPC lifecycle hooks. Only allowlisted
 /// (or explicitly auto-accepted) hooks are active; `HERMES_SAFE_MODE` disables all of them.
+/// A long-lived layer re-syncs its profile config/allowlist every 30 seconds by default
+/// (upstream gateway cadence): added/approved hooks register, removed/revoked hooks stop firing,
+/// and malformed config/allowlist input adds but never disarms.
 #[derive(Clone)]
 pub struct ShellHookHooks {
-    profile_label: String,
-    hooks: Arc<Vec<ShellHookSpec>>,
+    inner: Arc<ShellHookState>,
 }
 
 impl ShellHookHooks {
@@ -769,49 +888,198 @@ impl ShellHookHooks {
     }
 
     /// Build from an already parsed profile config (config is also consulted for
-    /// `hooks_auto_accept`).
+    /// `hooks_auto_accept`). Explicit/env/config acceptance persists each unseen configured hook
+    /// into the profile allowlist, like upstream `--accept-hooks`.
     pub fn from_config(profile_root: &Path, config: &Value, accept_hooks: bool) -> Option<Self> {
+        Self::from_config_with_interval(
+            profile_root,
+            config,
+            accept_hooks,
+            Duration::from_secs(DEFAULT_RESYNC_SECONDS),
+        )
+    }
+
+    /// [`Self::from_config`] with an explicit live re-sync interval (tests use a zero duration
+    /// and inject a synthetic [`Instant`] into [`Self::resync_if_due`]).
+    pub fn from_config_with_interval(
+        profile_root: &Path,
+        config: &Value,
+        accept_hooks: bool,
+        resync_interval: Duration,
+    ) -> Option<Self> {
         if safe_mode_enabled() {
             return None;
         }
-        let specs = parse_shell_hooks(config, |message| {
+        let (specs, _complete) = parse_shell_hooks_checked(config, |message| {
             eprintln!("warning: shell hook: {message}");
         });
         if specs.is_empty() {
             return None;
         }
         let accept = resolve_effective_accept(config, accept_hooks);
-        let approvals = load_allowlist(profile_root);
-        let active: Vec<ShellHookSpec> = specs
-            .into_iter()
-            .filter(|spec| {
-                accept || find_approval(&approvals, &spec.event, &spec.command).is_some()
-            })
-            .collect();
+        let (approvals, _readable) = load_allowlist_checked(profile_root);
+        let mut active = Vec::new();
+        let mut unsaved = BTreeSet::new();
+        for spec in specs {
+            let approved = find_approval(&approvals, &spec.event, &spec.command).is_some();
+            if accept && !approved && !record_approval(profile_root, &spec.event, &spec.command) {
+                unsaved.insert((spec.event.clone(), spec.command.clone()));
+            }
+            if accept || approved {
+                active.push(spec);
+            }
+        }
         if active.is_empty() {
             return None;
         }
         Some(Self {
-            profile_label: profile_name(profile_root),
-            hooks: Arc::new(active),
+            inner: Arc::new(ShellHookState {
+                profile_root: profile_root.to_path_buf(),
+                profile_label: profile_name(profile_root),
+                accept_hooks,
+                resync_interval,
+                hooks: RwLock::new(Arc::new(active)),
+                last_sync: Mutex::new(Instant::now()),
+                sync_lock: Mutex::new(()),
+                unsaved_accept: Mutex::new(unsaved),
+            }),
         })
     }
 
-    pub fn specs(&self) -> &[ShellHookSpec] {
-        &self.hooks
+    fn current_hooks(&self) -> Arc<Vec<ShellHookSpec>> {
+        Arc::clone(
+            &self
+                .inner
+                .hooks
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    pub fn specs(&self) -> Vec<ShellHookSpec> {
+        self.current_hooks().as_ref().clone()
     }
 
     pub fn has_hook(&self, name: &str) -> bool {
-        self.hooks.iter().any(|hook| hook.event == name)
+        self.current_hooks().iter().any(|hook| hook.event == name)
+    }
+
+    /// Re-sync the profile config and allowlist when `resync_interval` has elapsed since the
+    /// previous sync. Returns whether a sync actually ran (deterministic tests pass a synthetic
+    /// `now` instead of sleeping).
+    pub fn resync_if_due(&self, now: Instant) -> bool {
+        let _sync = self
+            .inner
+            .sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let last = self
+                .inner
+                .last_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if now.saturating_duration_since(*last) < self.inner.resync_interval {
+                return false;
+            }
+        }
+        *self
+            .inner
+            .last_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = now;
+        self.resync_locked();
+        true
+    }
+
+    fn resync_locked(&self) {
+        if safe_mode_enabled() {
+            return;
+        }
+        let Ok(source) = profile_config::read_config(&self.inner.profile_root) else {
+            return;
+        };
+        let Ok(config) = doc::merged_config(&source) else {
+            return;
+        };
+        let (specs, complete) = parse_shell_hooks_checked(&config, |message| {
+            eprintln!("warning: shell hook: {message}");
+        });
+        let (approvals, readable) = load_allowlist_checked(&self.inner.profile_root);
+        let accept = resolve_effective_accept(&config, self.inner.accept_hooks);
+        let allowed: BTreeSet<(String, String)> = approvals
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.get("event")?.as_str()?.to_owned(),
+                    entry.get("command")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        // A launch approval the allowlist now holds is the allowlist's to keep (or revoke).
+        if readable {
+            let mut unsaved = self
+                .inner
+                .unsaved_accept
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            unsaved.retain(|pair| !allowed.contains(pair));
+        }
+        let unsaved = self
+            .inner
+            .unsaved_accept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let configured: BTreeSet<(String, String)> = specs
+            .iter()
+            .map(|spec| (spec.event.clone(), spec.command.clone()))
+            .collect();
+        let wanted: Vec<ShellHookSpec> = specs
+            .into_iter()
+            .filter(|spec| {
+                let pair = (spec.event.clone(), spec.command.clone());
+                accept || allowed.contains(&pair) || unsaved.contains(&pair)
+            })
+            .collect();
+        let next = if readable && complete {
+            wanted
+        } else {
+            // Malformed config or unreadable allowlist adds new consented hooks but never
+            // disarms an existing fail-closed guard.
+            let mut merged = self.current_hooks().as_ref().clone();
+            for spec in wanted {
+                if !merged.iter().any(|existing| {
+                    existing.event == spec.event && existing.command == spec.command
+                }) {
+                    merged.push(spec);
+                }
+            }
+            merged
+        };
+        if readable && complete {
+            let mut unsaved = self
+                .inner
+                .unsaved_accept
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            unsaved.retain(|pair| configured.contains(pair));
+        }
+        *self
+            .inner
+            .hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
     }
 
     pub async fn invoke(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.resync_if_due(Instant::now());
+        let hooks = self.current_hooks();
         let tool_name = payload
             .get("tool_name")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let selected: Vec<ShellHookSpec> = self
-            .hooks
+        let selected: Vec<ShellHookSpec> = hooks
             .iter()
             .filter(|hook| {
                 hook.event == name
@@ -823,7 +1091,7 @@ impl ShellHookHooks {
         if selected.is_empty() {
             return Vec::new();
         }
-        let wire = wire_payload_with_profile(name, &payload, &self.profile_label);
+        let wire = wire_payload_with_profile(name, &payload, &self.inner.profile_label);
         let mut results = Vec::new();
         for hook in &selected {
             let run = run_once(hook, &wire).await;
@@ -955,5 +1223,175 @@ mod tests {
         assert_eq!(payload["session_id"], "s1");
         assert_eq!(payload["profile"], "coder");
         assert_eq!(payload["extra"]["platform"], "cli");
+    }
+
+    fn write_profile_config(root: &Path, config: &Value) {
+        fs::write(root.join("config.yaml"), doc::render_value(config, false)).unwrap();
+    }
+
+    #[test]
+    fn accept_hooks_persists_allowlist_consent_for_later_processes() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = json!({
+            "hooks": {
+                "pre_tool_call": [{"command": "echo first"}],
+                "post_llm_call": [{"command": "echo second"}]
+            }
+        });
+        let accepted =
+            ShellHookHooks::from_config(temp.path(), &config, true).expect("auto-accepted hooks");
+        assert_eq!(accepted.specs().len(), 2);
+        let stored = load_allowlist(temp.path());
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        assert!(find_approval(&stored, "pre_tool_call", "echo first").is_some());
+        assert!(
+            find_approval(&stored, "pre_tool_call", "echo first")
+                .unwrap()
+                .get("approved_at")
+                .and_then(Value::as_str)
+                .is_some_and(|stamp| stamp.ends_with('Z'))
+        );
+        // A later process with no opt-in still sees the persisted approvals.
+        let later =
+            ShellHookHooks::from_config(temp.path(), &config, false).expect("persisted consent");
+        assert_eq!(later.specs().len(), 2);
+        assert!(later.has_hook("pre_tool_call"));
+        // Re-running accept does not duplicate allowlist records.
+        ShellHookHooks::from_config(temp.path(), &config, true).unwrap();
+        assert_eq!(load_allowlist(temp.path()).len(), 2);
+    }
+
+    #[test]
+    fn resync_follows_config_and_allowlist_without_disarming_on_bad_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let hook = |command: &str| json!({"hooks": {"pre_tool_call": [{"command": command}]}});
+        write_profile_config(root, &hook("echo a"));
+        assert!(record_approval(root, "pre_tool_call", "echo a"));
+        let hooks = ShellHookHooks::from_config_with_interval(
+            root,
+            &hook("echo a"),
+            false,
+            Duration::from_secs(30),
+        )
+        .expect("consented hooks");
+        assert_eq!(hooks.specs().len(), 1);
+        let base = Instant::now();
+        assert!(!hooks.resync_if_due(base));
+
+        // A newly configured + allowlisted hook registers on the next sync.
+        write_profile_config(root, &hook("echo b"));
+        assert!(record_approval(root, "pre_tool_call", "echo b"));
+        assert!(hooks.resync_if_due(base + Duration::from_secs(31)));
+        assert_eq!(
+            hooks
+                .specs()
+                .iter()
+                .map(|s| s.command.as_str())
+                .collect::<Vec<_>>(),
+            ["echo b"]
+        );
+
+        // A corrupt allowlist never disarms the existing hook.
+        fs::write(allowlist_path(root), "{corrupt").unwrap();
+        assert!(hooks.resync_if_due(base + Duration::from_secs(62)));
+        assert_eq!(
+            hooks
+                .specs()
+                .iter()
+                .map(|s| s.command.as_str())
+                .collect::<Vec<_>>(),
+            ["echo b"]
+        );
+        // Restoring the allowlist with a new approved hook still removes the old one.
+        fs::write(
+            allowlist_path(root),
+            serde_json::to_string(&json!({"approvals": [
+                {"event": "pre_tool_call", "command": "echo a"},
+                {"event": "pre_tool_call", "command": "echo b"}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        write_profile_config(
+            root,
+            &json!({"hooks": {
+                "pre_tool_call": [
+                    {"command": "echo a"},
+                    {"command": "echo b"}
+                ]
+            }}),
+        );
+        assert!(hooks.resync_if_due(base + Duration::from_secs(93)));
+        assert_eq!(hooks.specs().len(), 2);
+
+        // A malformed hooks entry adds nothing but keeps both existing hooks armed.
+        write_profile_config(
+            root,
+            &json!({"hooks": {"pre_tool_call": {"command": "echo a"}}}),
+        );
+        assert!(hooks.resync_if_due(base + Duration::from_secs(124)));
+        assert_eq!(hooks.specs().len(), 2);
+
+        // Revoking a hook's allowlist record removes it on the next sync.
+        write_profile_config(root, &hook("echo a"));
+        fs::write(
+            allowlist_path(root),
+            serde_json::to_string(&json!({"approvals": [
+                {"event": "pre_tool_call", "command": "echo a"}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(hooks.resync_if_due(base + Duration::from_secs(155)));
+        assert_eq!(
+            hooks
+                .specs()
+                .iter()
+                .map(|s| s.command.as_str())
+                .collect::<Vec<_>>(),
+            ["echo a"]
+        );
+
+        // Removing the config entry removes the hook when config/allowlist are readable.
+        write_profile_config(root, &json!({"hooks": {}}));
+        assert!(hooks.resync_if_due(base + Duration::from_secs(186)));
+        assert!(hooks.specs().is_empty());
+        assert!(!hooks.has_hook("pre_tool_call"));
+
+        // A hook removed and re-added after its allowlist entry is revoked needs consent again
+        // (in-memory acceptance does not survive removal).
+        fs::write(
+            allowlist_path(root),
+            serde_json::to_string(&json!({"approvals": []})).unwrap(),
+        )
+        .unwrap();
+        write_profile_config(root, &hook("echo a"));
+        assert!(hooks.resync_if_due(base + Duration::from_secs(217)));
+        assert!(hooks.specs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resync_changes_live_invocation_without_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let script = "printf '{}'";
+        let config = json!({"hooks": {"pre_tool_call": [{"command": script}]}});
+        write_profile_config(root, &config);
+        let hooks = ShellHookHooks::from_config_with_interval(
+            root,
+            &config,
+            true,
+            Duration::from_millis(0),
+        )
+        .expect("accepted");
+        assert!(hooks.has_hook("pre_tool_call"));
+        // Remove the config entry; `invoke` resyncs because the interval is zero.
+        write_profile_config(root, &json!({"hooks": {}}));
+        let results = hooks
+            .invoke("pre_tool_call", json!({"tool_name": "terminal"}))
+            .await;
+        assert!(results.is_empty(), "{results:?}");
+        assert!(!hooks.has_hook("pre_tool_call"));
     }
 }

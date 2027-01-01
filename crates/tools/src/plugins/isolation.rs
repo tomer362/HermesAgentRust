@@ -114,11 +114,6 @@ const UNSUPPORTED_CTX_METHODS: [(&str, &str); 13] = [
     ),
 ];
 
-const SKIPPED_CTX_METHODS: [(&str, &str); 1] = [(
-    "register_cli_command",
-    "`hermes <command>` subcommands are wired into the local CLI parser",
-)];
-
 const DEGRADED_HOOKS: [(&str, &str); 1] = [(
     "pre_gateway_dispatch",
     "receives the live gateway runner and session store",
@@ -409,11 +404,6 @@ fn scan_source(
                 .find(|(method, _)| *method == name)
             {
                 reasons.push(format!("{relative}:{line_number} ctx.{name}(): {reason}"));
-            } else if let Some((_, reason)) = SKIPPED_CTX_METHODS
-                .iter()
-                .find(|(method, _)| *method == name)
-            {
-                notes.push(format!("ctx.{name}() is skipped in the host ({reason})"));
             }
             if name.starts_with("register_")
                 || matches!(
@@ -478,7 +468,7 @@ fn with_any_unsupported_call(
     line_number: usize,
     relative: &str,
     reasons: &mut Vec<String>,
-    notes: &mut Vec<String>,
+    _notes: &mut Vec<String>,
 ) {
     let any_call = Regex::new(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("attribute call regex");
     for captures in any_call.captures_iter(line) {
@@ -488,14 +478,6 @@ fn with_any_unsupported_call(
             .find(|(method, _)| *method == name)
         {
             reasons.push(format!("{relative}:{line_number} ctx.{name}(): {reason}"));
-        } else if let Some((_, reason)) = SKIPPED_CTX_METHODS
-            .iter()
-            .find(|(method, _)| *method == name)
-        {
-            let note = format!("ctx.{name}() is skipped in the host ({reason})");
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
         }
     }
 }
@@ -736,12 +718,7 @@ mod tests {
                 .any(|reason| reason.contains("setattr() on agent.redact")),
             "{report:?}"
         );
-        assert!(
-            report
-                .notes
-                .iter()
-                .any(|note| note.contains("register_cli_command"))
-        );
+        assert!(report.ctx_methods.contains("register_cli_command"));
         assert!(
             report
                 .notes
