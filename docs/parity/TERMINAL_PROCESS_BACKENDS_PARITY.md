@@ -392,6 +392,44 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   cache + next prompt skip; configured `.env` password wins with no prompt; password never in
   command text and only on stdin).
 
+### Extension: verification-on-stop closed loop and process-config consumption
+
+- **Automatic workspace-edit staleness** (`crates/tools/src/dispatcher.rs`): successful
+  `write_file` and `patch` results record their resolved/created/modified paths into the
+  dispatcher's per-turn mutation set (`begin_turn` clears it) and call
+  `mark_workspace_edited` (when the ledger is enabled) using the first recognized project
+  parent, else the workspace root, else the first parent. Failed/blocked/errored results and
+  prose-only edits do not mark stale. One-shot CLI sessions now scope the process registry with
+  the session id before their turn so terminal evidence and file-tool staleness share the
+  session key.
+- **Verify-on-stop guard** (`crates/sqlite/src/{verification_evidence,verification_stop}.rs`,
+  `crates/runtime/src/lib.rs`, `crates/tools/src/dispatcher.rs`, forwarded through the CLI, RPC
+  and gateway dispatcher wrappers): `verify_on_stop_enabled` now handles env precedence, bool,
+  truthy/falsy and surface-aware `"auto"` (messaging platforms/sources disable it, matching
+  upstream's non-messaging surface set). `build_verify_on_stop_nudge` ports prose/prose-filename
+  suppression, all-edited-workspace snapshots, status detail with bounded evidence summary,
+  changed-path formatting (8 + remainder), canonical verifier command guidance (first 3),
+  manifest/static recipe start detection (`hermes verify --json` hint), canonical-temp ad-hoc
+  script guidance, bounded attempts (2), and the unattributed-run warning. `last_unattributed_run`
+  tracks verify commands whose exit status the shell could not attribute (masking operators or a
+  pipeline without `PIPESTATUS`), clears on scored evidence/verify runs, and suppresses the
+  warning once newer evidence exists. The native turn loop exposes
+  `ToolDispatcher::verification_stop_nudge`; when a text answer has a nudge and calls remain,
+  the candidate answer + synthetic user nudge become transient next-request rows and the loop
+  continues (bounded attempts + remaining model-call budget; on the last allowed call the
+  candidate commits instead of hitting a budget error). Resolved `verification_evidence` paths
+  canonicalize the nearest existing ancestor so symlinked temp roots keep matching state rows.
+- **Config consumption** (`crates/config/src/terminal.rs`, `crates/exec/src/registry.rs`,
+  `crates/tools/src/terminal/background.rs`, `crates/cli/src/main.rs`):
+  `terminal.daemon_term_grace_seconds` (negative floored to 0) feeds the profile process
+  registry's SIGTERM→SIGKILL grace; 0 disables escalation (SIGTERM only).
+  `terminal.oneshot_completion_wait_seconds` feeds `Registry::wait_for_pending_completions`
+  (bounded linger over only `notify_on_complete` processes, optional task-owner filter, shared
+  deadline, `waited`/`completed`/`timed_out`, `<= 0` disables, deterministic completion/timeout
+  tests) and the one-shot CLI calls the linger before registry teardown. One-shot sessions keep
+  the existing async-unsupported notification envelope, so processes without a completion
+  contract are not waited on.
+
 ## Deterministic tests
 
 All new tests avoid wall-clock sleeps for correctness; fake clocks/probes/backends/runners and
@@ -472,6 +510,16 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   export across Terminal rebuild, `degraded_mode=fail` error envelope, terminal
   `verification_evidence` + persisted status), `crates/cli/tests/verify_cli.rs` (`hermes verify`
   ledger record), `crates/cli/src/tools_cmd.rs` (terminal summary config lines).
+- Extension validation (verify-on-stop closed loop + config consumption):
+  `crates/sqlite/src/verification_stop.rs` (auto/bool/token/surface enablement, prose filtering,
+  nudge commands/recipe/paths/bounds, multi-workspace snapshots, shared verify clearing,
+  unattributed-run warning and clear, canonical temp hint, recipe detection);
+  `crates/runtime/tests/verification_stop.rs` (continuation with transient candidate+nudge rows,
+  attempt bounds, last-call candidate commit without budget error, durable history excludes
+  scaffolding); `crates/tools/tests/verification_stop.rs` (successful write_file/patch auto stale
+  marking, prose-only skip, scored pipeline clearing, profile config kill-grace/one-shot getters
+  and negative floor); `crates/exec/src/registry.rs` (`kill_grace_zero` SIGTERM-only escalation
+  disable and clamps, `oneshot_linger` completion wait/timeout/owner filter/zero disable/no-op).
 
 ## Parity notes and documented gaps
 
@@ -541,13 +589,15 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
 - **Extension gaps**: real Cloud SDK/CLI adapters remain injectable seams only (the `prepare`
   lifecycle/retry/classification helpers are host-side contracts, not bundled vendor clients).
   SSH sync-back/scp execution and remote-home detection are implemented as backend/manager seams
-  but not auto-wired to profile credential traversal. The verification ledger is persisted and
-  wired into terminal results and `hermes verify`, but file-tool writes do not yet call
-  `mark_workspace_edited` automatically (the function is exposed for hosts) and the verify-on-stop
-  turn nudge/continuation guard itself is not ported. `daemon_term_grace_seconds`,
-  `oneshot_completion_wait_seconds` and `font_family` are parsed config defaults only (not yet
-  consumed by process-kill/one-shot linger/UI). Pipeline/verification classification is a
-  bounded parser (not every shell construct upstream accepts).
+  but not auto-wired to profile credential traversal. File-tool writes now call
+  `mark_workspace_edited` automatically and the verify-on-stop nudge/continuation guard runs in
+  the native turn loop (transient synthetic rows; bounded attempts), with surface-aware `"auto"`
+  and unattributed-run warning. `daemon_term_grace_seconds` and
+  `oneshot_completion_wait_seconds` now feed the process registry's kill-grace and
+  one-shot-linger seams; one-shot sessions still keep the async-unsupported notification
+  envelope, so only completion-contract processes are lingered, and `font_family` remains a
+  parsed UI default only. Pipeline/verification classification is a bounded parser (not every
+  shell construct upstream accepts).
 
 ## Added / moved / deleted files
 
@@ -609,6 +659,17 @@ Moved/deleted: none. Modified `crates/exec/src/lib.rs`, `crates/exec/src/local.r
 `crates/exec/src/shell_state.rs`, `crates/exec/src/remote/mod.rs`,
 `crates/exec/src/remote/{modal,daytona,vercel}.rs`, `crates/tools/src/terminal.rs`, and this
 document. No `PORT_SPEC` files were edited.
+
+- Latest verification/process-config pass added:
+- `crates/sqlite/src/verification_stop.rs`
+- `crates/tools/tests/verification_stop.rs`
+- `crates/runtime/tests/verification_stop.rs`
+
+Moved/deleted: none. Modified `crates/sqlite/src/{lib,verification_evidence}.rs`,
+`crates/runtime/src/lib.rs`, `crates/tools/src/{dispatcher,terminal/background}.rs`,
+`crates/exec/src/registry.rs`, `crates/config/src/terminal.rs`,
+`crates/cli/src/{main,interactive,verify_cmd}.rs`, `crates/rpc/src/backend.rs`,
+`crates/gateway/src/api_server/mod.rs`, and this document. No `PORT_SPEC` files were edited.
 
 Latest interactive-sudo pass added:
 - `crates/exec/src/sudo_prompt.rs`
