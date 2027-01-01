@@ -1306,7 +1306,19 @@ impl TextToSpeech {
             .ok_or_else(|| {
                 "DEEPINFRA_API_KEY not set. Run `hermes tools` → Text-to-Speech → DeepInfra to configure, or set DEEPINFRA_API_KEY.".to_owned()
             })?;
-        let model = config.deepinfra.model.trim();
+        let mut model = config.deepinfra.model.trim().to_owned();
+        if model.is_empty() {
+            model = crate::deepinfra_catalog::model_ids(
+                &base_url,
+                Some(&api_key),
+                "tts",
+                Duration::from_secs(5),
+            )
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        }
         if model.is_empty() {
             return Err(
                 "No DeepInfra TTS model available. Pin one in config.yaml under tts.deepinfra.model, or check connectivity to api.deepinfra.com so the live catalog can be fetched.".to_owned(),
@@ -1324,7 +1336,7 @@ impl TextToSpeech {
             _ => "mp3",
         };
         let mut body = Map::new();
-        body.insert("model".to_owned(), json!(model));
+        body.insert("model".to_owned(), json!(&model));
         body.insert("voice".to_owned(), json!(voice));
         body.insert("input".to_owned(), json!(text));
         body.insert("response_format".to_owned(), json!(response_format));
@@ -1927,7 +1939,7 @@ impl TranscribeAudio {
                 "Unsupported format: {extension}. Supported: {SUPPORTED_AUDIO_DISPLAY}"
             ));
         }
-        let effective_len = std::fs::metadata(&effective_path)
+        let mut effective_len = std::fs::metadata(&effective_path)
             .map(|entry| entry.len())
             .unwrap_or(metadata.len());
         if effective_len == 0 {
@@ -2050,6 +2062,31 @@ impl TranscribeAudio {
             return Err(format!(
                 "STT provider '{provider}' is not registered. Run `hermes tools` → Speech-to-Text to configure one, or install a provider plugin."
             ));
+        }
+        // Best-effort pre-upload silence trim for built-in cloud providers (command/plugin paths
+        // returned above deliberately keep the original bytes).
+        let _cloud_trim_temp: Option<tempfile::TempDir>;
+        if config.cloud_trim_silence
+            && let Ok(temp) = tempfile::tempdir()
+            && let Some(trimmed) = self
+                .audio_processor
+                .trim_silence_for_cloud(
+                    self.command_runner.as_ref(),
+                    &self.profile,
+                    &effective_path,
+                    temp.path(),
+                    speech_audio::CloudTrimSettings::from_config(&config),
+                )
+                .await
+        {
+            effective_len = std::fs::metadata(&trimmed)
+                .map(|entry| entry.len())
+                .unwrap_or(effective_len);
+            effective_path = trimmed;
+            extension = ".m4a".to_owned();
+            _cloud_trim_temp = Some(temp);
+        } else {
+            _cloud_trim_temp = None;
         }
         let selection = media_providers::selection_name(&config.provider, config.use_gateway);
         let managed_openai = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);
@@ -2473,6 +2510,18 @@ impl TranscribeAudio {
             }
         });
         if provider == "deepinfra" && model.trim().is_empty() {
+            model = crate::deepinfra_catalog::model_ids(
+                &base_url,
+                Some(&api_key),
+                "stt",
+                Duration::from_secs(5),
+            )
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        }
+        if provider == "deepinfra" && model.trim().is_empty() {
             return Err(
                 "No DeepInfra STT model available. Pin one in config.yaml under stt.deepinfra.model, or check connectivity to api.deepinfra.com so the live catalog can be fetched.".to_owned(),
             );
@@ -2850,7 +2899,7 @@ impl TranscribeAudio {
     }
 }
 
-fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
+pub(crate) fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
     let explicit = config.provider_configured;
     let selection = media_providers::selection_name(&config.provider, config.use_gateway);
     let managed_selection = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);

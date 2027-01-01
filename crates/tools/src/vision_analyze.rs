@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
@@ -41,6 +42,35 @@ struct MediaPart {
     base64: String,
 }
 
+/// Injectable image-format conversion seam for codecs the built-in pure-Rust PNG/BMP codec
+/// cannot decode (JPEG, WebP, HEIC, AVIF, TIFF, SVG, interlaced PNG). Implementations rasterize
+/// the input into PNG bytes so region crop, downscale and embed budgeting run on the converted
+/// image; the default leaves the original bytes untouched.
+#[async_trait]
+pub trait VisionImageConverter: Send + Sync {
+    async fn to_png(
+        &self,
+        _profile: &Path,
+        _bytes: &[u8],
+        _mime: &str,
+    ) -> Result<(Vec<u8>, String), String>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoVisionImageConverter;
+
+#[async_trait]
+impl VisionImageConverter for NoVisionImageConverter {
+    async fn to_png(
+        &self,
+        _profile: &Path,
+        _bytes: &[u8],
+        mime: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        Err(format!("no image converter configured for {mime}"))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct VisionPayload {
     prompt: String,
@@ -55,6 +85,7 @@ pub struct VisionAnalyze {
     session_id: Option<String>,
     sleeper: Arc<dyn media::MediaSleeper>,
     history_budget: Arc<dyn VisionHistoryBudget>,
+    image_converter: Arc<dyn VisionImageConverter>,
     native_attach: Option<bool>,
     native_turn_images: Vec<String>,
     delegated_child: Option<bool>,
@@ -68,6 +99,7 @@ impl VisionAnalyze {
             session_id: None,
             sleeper: Arc::new(media::TokioSleeper),
             history_budget: Arc::new(vision_history::GlobalVisionHistory),
+            image_converter: Arc::new(NoVisionImageConverter),
             native_attach: None,
             native_turn_images: Vec::new(),
             delegated_child: None,
@@ -81,6 +113,7 @@ impl VisionAnalyze {
             session_id: self.session_id.clone(),
             sleeper: Arc::clone(&self.sleeper),
             history_budget: Arc::clone(&self.history_budget),
+            image_converter: Arc::clone(&self.image_converter),
             native_attach: self.native_attach,
             native_turn_images: self.native_turn_images.clone(),
             delegated_child: self.delegated_child,
@@ -95,9 +128,39 @@ impl VisionAnalyze {
             session_id: self.session_id.clone(),
             sleeper,
             history_budget: Arc::clone(&self.history_budget),
+            image_converter: Arc::clone(&self.image_converter),
             native_attach: self.native_attach,
             native_turn_images: self.native_turn_images.clone(),
             delegated_child: self.delegated_child,
+        }
+    }
+
+    /// Inject the image-format converter seam (JPEG/WebP/HEIC/AVIF crop/downscale support).
+    pub fn with_image_converter(mut self, converter: Arc<dyn VisionImageConverter>) -> Self {
+        self.image_converter = converter;
+        self
+    }
+
+    async fn convert_for_codec(&self, bytes: &mut Vec<u8>, mime: &mut String) {
+        if image_codec::decode_image(bytes).is_ok() {
+            return;
+        }
+        if let Ok((converted, converted_mime)) = self
+            .image_converter
+            .to_png(&self.profile, bytes, mime)
+            .await
+            && !converted.is_empty()
+            && image_codec::decode_image(&converted).is_ok()
+        {
+            *bytes = converted;
+            *mime = {
+                let candidate = converted_mime.trim().to_ascii_lowercase();
+                if candidate.is_empty() {
+                    "image/png".to_owned()
+                } else {
+                    candidate
+                }
+            };
         }
     }
 
@@ -278,6 +341,7 @@ impl VisionAnalyze {
         };
         let mut bytes = resolved.bytes;
         let mut mime = resolved.mime;
+        self.convert_for_codec(&mut bytes, &mut mime).await;
         match mime.as_str() {
             "image/bmp" | "image/x-icon" => {
                 if let Ok((image, _)) = image_codec::decode_image(&bytes)
@@ -756,6 +820,7 @@ impl VisionAnalyze {
         let original_size = resolved.bytes.len();
         let mut bytes = resolved.bytes;
         let mut mime = resolved.mime;
+        self.convert_for_codec(&mut bytes, &mut mime).await;
         match mime.as_str() {
             "image/bmp" | "image/x-icon" => {
                 if let Ok((image, _)) = image_codec::decode_image(&bytes)

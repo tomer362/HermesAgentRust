@@ -482,6 +482,12 @@ pub struct VideoOpenRouterConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoDeepInfraConfig {
+    pub model: String,
+    pub base_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoGenConfig {
     pub provider: String,
     pub model: String,
@@ -489,6 +495,7 @@ pub struct VideoGenConfig {
     pub fal: VideoFalConfig,
     pub xai: VideoXaiConfig,
     pub openrouter: VideoOpenRouterConfig,
+    pub deepinfra: VideoDeepInfraConfig,
 }
 
 impl VideoGenConfig {
@@ -499,6 +506,7 @@ impl VideoGenConfig {
         let fal = mapping(section, "fal");
         let xai = mapping(section, "xai");
         let openrouter = mapping(section, "openrouter");
+        let deepinfra = mapping(section, "deepinfra");
         Self {
             provider: string_or(field(section, "provider"), ""),
             model: string_or(field(section, "model"), ""),
@@ -517,6 +525,10 @@ impl VideoGenConfig {
             openrouter: VideoOpenRouterConfig {
                 model: string_or(openrouter.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(openrouter.and_then(|node| field(node, "base_url")), ""),
+            },
+            deepinfra: VideoDeepInfraConfig {
+                model: string_or(deepinfra.and_then(|node| field(node, "model")), ""),
+                base_url: string_or(deepinfra.and_then(|node| field(node, "base_url")), ""),
             },
         }
     }
@@ -1007,6 +1019,8 @@ pub struct SttOpenAiConfig {
     pub key_env: String,
     pub timeout_secs: u64,
     pub max_retries: u32,
+    /// `stt.openai.streaming_model`: Realtime transcription model (blank -> `gpt-live-transcribe`).
+    pub streaming_model: String,
 }
 
 impl Default for SttOpenAiConfig {
@@ -1019,6 +1033,7 @@ impl Default for SttOpenAiConfig {
             key_env: String::new(),
             timeout_secs: 60,
             max_retries: 1,
+            streaming_model: String::new(),
         }
     }
 }
@@ -1040,6 +1055,14 @@ pub struct SttConfig {
     pub use_gateway: bool,
     pub language: String,
     pub prompt: String,
+    /// `stt.streaming`: opt-in live transcription sessions (default off).
+    pub streaming: bool,
+    /// `stt.cloud_trim_silence`: best-effort pre-upload silence trim for built-in cloud STT.
+    pub cloud_trim_silence: bool,
+    /// `stt.cloud_trim_threshold_db`: silence threshold in dB (default -40).
+    pub cloud_trim_threshold_db: i64,
+    /// `stt.cloud_trim_keep_ms`: pause length kept between words (default 300 ms).
+    pub cloud_trim_keep_ms: u64,
     pub local: SttProviderConfig,
     pub local_timeout_secs: Option<f64>,
     pub openai: SttOpenAiConfig,
@@ -1060,6 +1083,10 @@ impl Default for SttConfig {
             use_gateway: false,
             language: "en".to_owned(),
             prompt: "Hermes, Teknium, Nous Research, kanban".to_owned(),
+            streaming: false,
+            cloud_trim_silence: true,
+            cloud_trim_threshold_db: -40,
+            cloud_trim_keep_ms: 300,
             local: SttProviderConfig {
                 model: "base".to_owned(),
                 ..SttProviderConfig::default()
@@ -1109,6 +1136,10 @@ impl SttConfig {
                 "use_gateway",
                 "language",
                 "prompt",
+                "streaming",
+                "cloud_trim_silence",
+                "cloud_trim_threshold_db",
+                "cloud_trim_keep_ms",
                 "local",
                 "openai",
                 "groq",
@@ -1119,6 +1150,12 @@ impl SttConfig {
                 "providers",
             ],
         );
+        let threshold_raw = match field(section, "cloud_trim_threshold_db").and_then(scalar) {
+            Some(Scalar::Integer(number)) => Some(number),
+            Some(Scalar::FloatingPoint(number)) => Some(number.into_inner() as i64),
+            Some(Scalar::String(text)) => text.trim().parse::<i64>().ok(),
+            _ => None,
+        };
         Self {
             enabled: bool_or(field(section, "enabled"), true),
             provider,
@@ -1126,6 +1163,13 @@ impl SttConfig {
             use_gateway: bool_or(field(section, "use_gateway"), false),
             language: string_or(field(section, "language"), &default.language),
             prompt: string_or(field(section, "prompt"), &default.prompt),
+            streaming: bool_or(field(section, "streaming"), false),
+            cloud_trim_silence: bool_or(field(section, "cloud_trim_silence"), true),
+            cloud_trim_threshold_db: threshold_raw.unwrap_or(default.cloud_trim_threshold_db),
+            cloud_trim_keep_ms: u64_or(
+                field(section, "cloud_trim_keep_ms"),
+                default.cloud_trim_keep_ms,
+            ),
             local: SttProviderConfig {
                 model: string_or(
                     local.and_then(|node| field(node, "model")),
@@ -1163,6 +1207,10 @@ impl SttConfig {
                     openai.and_then(|node| field(node, "max_retries")),
                     u64::from(default.openai.max_retries),
                 ) as u32,
+                streaming_model: string_or(
+                    openai.and_then(|node| field(node, "streaming_model")),
+                    "",
+                ),
             },
             groq: SttProviderConfig {
                 model: string_or(
@@ -1561,6 +1609,9 @@ video_gen:
     download_output: false
   xai:
     download_output: false
+  deepinfra:
+    model: deepinfra/wan
+    base_url: http://127.0.0.1:9/video
 tts:
   provider: piper-cli
   deepinfra:
@@ -1583,6 +1634,12 @@ tts:
 stt:
   provider: fake-stt
   use_gateway: true
+  streaming: true
+  cloud_trim_silence: false
+  cloud_trim_threshold_db: -45
+  cloud_trim_keep_ms: 250
+  openai:
+    streaming_model: gpt-live-transcribe
   providers:
     fake-stt:
       type: command
@@ -1597,6 +1654,11 @@ stt:
         assert!(!config.video_gen.fal.download_output);
         assert!(!config.video_gen.xai.download_output);
         assert!(config.video_gen.openrouter.base_url.is_empty());
+        assert_eq!(config.video_gen.deepinfra.model, "deepinfra/wan");
+        assert_eq!(
+            config.video_gen.deepinfra.base_url,
+            "http://127.0.0.1:9/video"
+        );
         assert_eq!(config.tts.deepinfra.model, "chatterbox");
         assert_eq!(config.tts.deepinfra.voice_id, "clone");
         assert_eq!(config.tts.deepinfra.base_url, "http://127.0.0.1:9");
@@ -1613,6 +1675,11 @@ stt:
         assert_eq!(config.tts.max_text_length("legacy-cli"), 5000);
         assert!(config.stt.enabled);
         assert!(config.stt.use_gateway);
+        assert!(config.stt.streaming);
+        assert!(!config.stt.cloud_trim_silence);
+        assert_eq!(config.stt.cloud_trim_threshold_db, -45);
+        assert_eq!(config.stt.cloud_trim_keep_ms, 250);
+        assert_eq!(config.stt.openai.streaming_model, "gpt-live-transcribe");
         let fake_stt = config.stt.providers.get("fake-stt").unwrap();
         assert!(fake_stt.is_command());
         assert_eq!(fake_stt.language.as_deref(), Some("es"));
