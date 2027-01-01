@@ -446,6 +446,7 @@ const PERPLEXITY_MISSING_KEY: &str =
     "PERPLEXITY_API_KEY is not set. Get a key at https://www.perplexity.ai/account/api";
 
 async fn perplexity_post(
+    settings: &Settings,
     base_url: &str,
     key: &str,
     managed: bool,
@@ -458,7 +459,7 @@ async fn perplexity_post(
         .bearer_auth(key)
         .header(
             "User-Agent",
-            format!("HermesAgent/{}", env!("CARGO_PKG_VERSION")),
+            super::version::user_agent(settings.user_agent_version.as_deref()),
         );
     if managed {
         // Nous-owned key behind the gateway: harness identity only, no per-user integration.
@@ -513,7 +514,7 @@ async fn perplexity_search(settings: &Settings, query: &str, limit: usize) -> Va
     } else {
         return search_failure(PERPLEXITY_MISSING_KEY);
     };
-    match perplexity_post(&base_url, &key, managed, "search", &payload).await {
+    match perplexity_post(settings, &base_url, &key, managed, "search", &payload).await {
         Ok(Ok(response)) => search_ok(
             objects(response.get("results"))
                 .iter()
@@ -533,22 +534,91 @@ async fn perplexity_search(settings: &Settings, query: &str, limit: usize) -> Va
     }
 }
 
-/// An SDK-style failure: `<Vendor> <kind> failed: HTTP <code>: <body>`.
-async fn sdk_post(
-    request: Result<reqwest::RequestBuilder, String>,
+/// SDK-style failure prefix (`_failure_message`): `<Vendor> <kind> failed: <detail>`.
+fn sdk_failed(vendor: &str, kind: &str, detail: &str) -> String {
+    format!("{vendor} {kind} failed: {detail}")
+}
+
+/// `sdk::ImportError` wording (`_failure_message`: no `failed` suffix, verbatim): the lazy vendor
+/// SDK could not be imported.
+fn sdk_missing(vendor: &str, detail: &str) -> String {
+    format!("{vendor} SDK not installed: {detail}")
+}
+
+fn sdk_retry_delay(settings: &Settings) -> Duration {
+    Duration::from_millis(settings.sdk_retry_delay_ms.unwrap_or(250))
+}
+
+/// Bounded SDK-style POST with one retry on transient transport failures and HTTP 429/5xx
+/// (matching the lazy Python SDKs' internal retry edge) and the injectable retry-delay seam.
+async fn sdk_post<F>(
+    mut make: F,
     vendor: &str,
     kind: &str,
-) -> Result<Value, String> {
-    let failed = |detail: String| format!("{vendor} {kind} failed: {detail}");
-    let reply = send(request.map_err(&failed)?).await.map_err(&failed)?;
-    if !reply.ok() {
-        return Err(failed(format!(
-            "HTTP {}: {}",
-            reply.status,
-            reply.body.trim()
-        )));
+    retry_delay: Duration,
+) -> Result<Value, String>
+where
+    F: FnMut() -> Result<reqwest::RequestBuilder, String>,
+{
+    let failed = |detail: String| sdk_failed(vendor, kind, &detail);
+    for attempt in 0..2usize {
+        let request = make().map_err(&failed)?;
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let transient = error.is_timeout() || error.is_connect();
+                if transient && attempt == 0 {
+                    if !retry_delay.is_zero() {
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                    continue;
+                }
+                return Err(failed(request_error(error)));
+            }
+        };
+        let status = response.status().as_u16();
+        let mut bytes = Vec::new();
+        let mut body_error = None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                        return Err(failed(format!(
+                            "response exceeded {MAX_RESPONSE_BYTES} bytes"
+                        )));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    body_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = body_error {
+            let transient = error.is_timeout() || error.is_connect();
+            if transient && attempt == 0 {
+                if !retry_delay.is_zero() {
+                    tokio::time::sleep(retry_delay).await;
+                }
+                continue;
+            }
+            return Err(failed(request_error(error)));
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        if (status == 429 || status >= 500) && attempt == 0 {
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
+            }
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(failed(format!("HTTP {status}: {}", body.trim())));
+        }
+        return serde_json::from_str(&body).map_err(|error| failed(error.to_string()));
     }
-    reply.json().map_err(failed)
+    Err(failed("request failed after retry".to_owned()))
 }
 
 fn exa_post(
@@ -571,8 +641,12 @@ async fn exa_search(settings: &Settings, query: &str, limit: usize) -> Value {
     let Some(key) = &settings.exa_key else {
         return search_failure(EXA_MISSING_KEY);
     };
+    if let Some(detail) = settings.exa_sdk_missing.as_deref() {
+        return search_failure(&sdk_missing("Exa", detail));
+    }
     let body = json!({"query": query, "numResults": limit, "contents": {"highlights": true}});
-    match sdk_post(exa_post(settings, key, "/search", &body), "Exa", "search").await {
+    let make = || exa_post(settings, key, "/search", &body);
+    match sdk_post(make, "Exa", "search", sdk_retry_delay(settings)).await {
         Ok(response) => search_ok(
             objects(response.get("results"))
                 .iter()
@@ -627,14 +701,17 @@ async fn parallel_search(settings: &Settings, query: &str, limit: usize) -> Valu
     let Some(key) = &settings.parallel_key else {
         return search_failure(PARALLEL_MISSING_KEY);
     };
+    if let Some(detail) = settings.parallel_sdk_missing.as_deref() {
+        return search_failure(&sdk_missing("Parallel", detail));
+    }
     let body = json!({
         "search_queries": [query],
         "objective": query,
         "mode": parallel_mode(settings),
         "max_results": limit.min(SEARCH_LIMIT_CAP),
     });
-    let request = parallel_post(settings, key, "/v1beta/search", &body);
-    match sdk_post(request, "Parallel", "search").await {
+    let make = || parallel_post(settings, key, "/v1beta/search", &body);
+    match sdk_post(make, "Parallel", "search", sdk_retry_delay(settings)).await {
         Ok(response) => search_ok(
             objects(response.get("results"))
                 .iter()
@@ -984,12 +1061,20 @@ async fn perplexity_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> 
         "max_tokens_per_page": PERPLEXITY_MAX_TOKENS_PER_PAGE,
     });
     let base_url = base(settings.perplexity_url.as_ref(), PERPLEXITY_URL);
-    let response =
-        match perplexity_post(&base_url, key, false, "sdk/content/snippets", &payload).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(detail)) => return fail_all(urls, &detail),
-            Err(error) => return fail_all(urls, &format!("Perplexity extract failed: {error}")),
-        };
+    let response = match perplexity_post(
+        settings,
+        &base_url,
+        key,
+        false,
+        "sdk/content/snippets",
+        &payload,
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(detail)) => return fail_all(urls, &detail),
+        Err(error) => return fail_all(urls, &format!("Perplexity extract failed: {error}")),
+    };
     let rows = objects(response.get("results"));
     urls.iter()
         .map(|url| {
@@ -1032,9 +1117,12 @@ async fn exa_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
     let Some(key) = &settings.exa_key else {
         return fail_all(urls, EXA_MISSING_KEY);
     };
+    if let Some(detail) = settings.exa_sdk_missing.as_deref() {
+        return fail_all(urls, &sdk_missing("Exa", detail));
+    }
     let body = json!({"urls": urls, "text": true});
-    let request = exa_post(settings, key, "/contents", &body);
-    let response = match sdk_post(request, "Exa", "extract").await {
+    let make = || exa_post(settings, key, "/contents", &body);
+    let response = match sdk_post(make, "Exa", "extract", sdk_retry_delay(settings)).await {
         Ok(response) => response,
         Err(error) => return fail_all(urls, &error),
     };
@@ -1078,9 +1166,12 @@ async fn parallel_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
     let Some(key) = &settings.parallel_key else {
         return fail_all(urls, PARALLEL_MISSING_KEY);
     };
+    if let Some(detail) = settings.parallel_sdk_missing.as_deref() {
+        return fail_all(urls, &sdk_missing("Parallel", detail));
+    }
     let body = json!({"urls": urls, "full_content": true});
-    let request = parallel_post(settings, key, "/v1beta/extract", &body);
-    let response = match sdk_post(request, "Parallel", "extract").await {
+    let make = || parallel_post(settings, key, "/v1beta/extract", &body);
+    let response = match sdk_post(make, "Parallel", "extract", sdk_retry_delay(settings)).await {
         Ok(response) => response,
         Err(error) => return fail_all(urls, &error),
     };
