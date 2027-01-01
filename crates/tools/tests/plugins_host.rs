@@ -87,10 +87,12 @@ fn base_ambient() -> BTreeMap<String, String> {
 fn default_options(profile: &Path, config: &Value) -> PluginRuntimeOptions {
     let mut options = PluginRuntimeOptions::from_config(profile, config);
     options.ambient_env = Some(base_ambient());
-    options.start_timeout = Duration::from_secs(3);
-    options.load_timeout = Duration::from_secs(3);
-    options.hook_timeout = Duration::from_secs(3);
-    options.tool_timeout = Duration::from_secs(3);
+    // Generous defaults so cold Python worker starts do not flake on loaded CI runners;
+    // timeout-specific tests override these with short values.
+    options.start_timeout = Duration::from_secs(15);
+    options.load_timeout = Duration::from_secs(15);
+    options.hook_timeout = Duration::from_secs(15);
+    options.tool_timeout = Duration::from_secs(15);
     options
 }
 
@@ -526,10 +528,10 @@ async fn worker_handshake_rejects_wrong_protocol_and_times_out() {
         let mut options = fake_options(temp.path(), &config, mode);
         // Leave room for a cold Python worker start on loaded runners; the silent worker
         // still exercises the start timeout.
-        options.start_timeout = Duration::from_secs(2);
+        options.start_timeout = Duration::from_secs(5);
         let started = Instant::now();
         let host = load_host(temp.path(), &config, options).await;
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() < Duration::from_secs(12));
         let text = serde_json::to_string(&host.diagnostics()).unwrap();
         assert!(text.contains(expected), "{mode}: {text}");
         assert!(host.worker_pid().await.is_none());

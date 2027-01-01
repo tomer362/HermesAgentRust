@@ -16,7 +16,7 @@ pub mod supervision;
 
 pub use runtime::{
     ServiceRunner, default_runner, gateway_service_installed, restart_after_update,
-    uninstall_gateway_service,
+    revive_gateway_after_restore, uninstall_gateway_service,
 };
 
 use std::fs;
@@ -357,6 +357,12 @@ fn launchd_plan(
                     steps: Vec::new(),
                 });
             }
+            if !options.force {
+                println!(
+                    "↻ Repairing outdated launchd service at: {}",
+                    plist_path.display()
+                );
+            }
         }
         steps.push(PlanStep::CreateDir {
             path: plist_path
@@ -662,6 +668,154 @@ fn s6_plan(
     }
 }
 
+fn expected_definition(ctx: &ServiceContext) -> String {
+    match ctx.backend {
+        ServiceBackend::Systemd => definitions::systemd_unit(ctx),
+        ServiceBackend::Launchd => definitions::launchd_plist(ctx),
+        ServiceBackend::Windows => definitions::windows_vbs_script(ctx),
+        ServiceBackend::S6 => definitions::s6_run_script(ctx),
+    }
+}
+
+/// Whether the installed definition matches what this context would generate now.
+pub fn definition_is_current(ctx: &ServiceContext) -> bool {
+    existing_definition(ctx)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, content)| content == expected_definition(ctx))
+}
+
+/// Build a declarative refresh/repair plan for an existing outdated definition, or `None` when
+/// the definition is absent/current. Refuses to rewrite a definition pinned to another home.
+pub fn plan_refresh(ctx: &ServiceContext) -> Result<Option<ServicePlan>, String> {
+    let Some((path, content)) = existing_definition(ctx)? else {
+        return Ok(None);
+    };
+    let expected = expected_definition(ctx);
+    if content == expected {
+        return Ok(None);
+    }
+    refuse_foreign_definition(ctx, ctx.backend, &path, &content, false)?;
+    let mut steps = Vec::new();
+    let summary = match ctx.backend {
+        ServiceBackend::Systemd => {
+            steps.push(PlanStep::WriteFile {
+                path: path.clone(),
+                content: expected,
+                executable: false,
+            });
+            steps.push(systemd_command(
+                ctx,
+                "daemon-reload",
+                false,
+                "reload systemd units",
+            ));
+            format!(
+                "Update gateway service definition to match the current Hermes install: {}",
+                path.display()
+            )
+        }
+        ServiceBackend::Launchd => {
+            steps.push(PlanStep::WriteFile {
+                path: path.clone(),
+                content: expected,
+                executable: false,
+            });
+            let target = launchd_service_target(ctx);
+            steps.push(PlanStep::run(
+                "launchctl",
+                &["bootout", &target],
+                true,
+                "unload launchd job",
+            ));
+            steps.push(PlanStep::run(
+                "launchctl",
+                &[
+                    "bootstrap",
+                    &format!("gui/{}", ctx.uid.unwrap_or(501)),
+                    &path.display().to_string(),
+                ],
+                false,
+                "load launchd job",
+            ));
+            format!(
+                "Update gateway launchd service definition to match the current Hermes install: {}",
+                path.display()
+            )
+        }
+        ServiceBackend::Windows => {
+            steps.push(PlanStep::WriteFile {
+                path: ctx.windows_cmd_path(),
+                content: definitions::windows_cmd_script(ctx),
+                executable: false,
+            });
+            steps.push(PlanStep::WriteFile {
+                path: ctx.windows_vbs_path(),
+                content: definitions::windows_vbs_script(ctx),
+                executable: false,
+            });
+            steps.push(PlanStep::WriteFile {
+                path: ctx.windows_task_xml_path(),
+                content: definitions::windows_task_xml(ctx),
+                executable: false,
+            });
+            let task = ctx.windows_task_name();
+            steps.push(PlanStep::run(
+                "schtasks",
+                &[
+                    "/Create",
+                    "/F",
+                    "/TN",
+                    &task,
+                    "/XML",
+                    &ctx.windows_task_xml_path().display().to_string(),
+                ],
+                false,
+                "register Scheduled Task",
+            ));
+            format!("Update Windows Scheduled Task definition: {task:?}")
+        }
+        ServiceBackend::S6 => {
+            let service_dir = ctx.s6_service_dir();
+            steps.push(PlanStep::WriteFile {
+                path: service_dir.join("type"),
+                content: "longrun\n".to_owned(),
+                executable: false,
+            });
+            steps.push(PlanStep::WriteFile {
+                path: service_dir.join("run"),
+                content: definitions::s6_run_script(ctx),
+                executable: true,
+            });
+            steps.push(PlanStep::WriteFile {
+                path: service_dir.join("finish"),
+                content: definitions::s6_finish_script(),
+                executable: true,
+            });
+            steps.push(PlanStep::WriteFile {
+                path: service_dir.join("log").join("run"),
+                content: definitions::s6_log_run_script(ctx),
+                executable: true,
+            });
+            steps.push(PlanStep::run(
+                "/command/s6-svscanctl",
+                &["-a", &ctx.s6_scandir.display().to_string()],
+                false,
+                "rescan s6 service directory",
+            ));
+            format!("Update s6 service definition: {}", service_dir.display())
+        }
+    };
+    Ok(Some(ServicePlan {
+        action: "repair".to_owned(),
+        backend: ctx.backend,
+        system: ctx.system,
+        dry_run: true,
+        summary,
+        steps,
+    }))
+}
+
 /// Build the declarative install plan for the context's backend.
 pub fn plan_install(ctx: &ServiceContext, options: InstallOptions) -> Result<ServicePlan, String> {
     let mut plan = match ctx.backend {
@@ -700,6 +854,12 @@ fn systemd_install_plan(
                 ),
                 steps: Vec::new(),
             });
+        }
+        if !options.force {
+            println!(
+                "↻ Repairing outdated systemd service at: {}",
+                unit_path.display()
+            );
         }
     }
     let mut steps = Vec::new();
@@ -772,7 +932,12 @@ pub fn plan_uninstall(ctx: &ServiceContext) -> Result<ServicePlan, String> {
 
 /// Start an already-installed service through its manager.
 pub fn plan_start(ctx: &ServiceContext) -> Result<ServicePlan, String> {
-    let mut steps = Vec::new();
+    if let Some((path, content)) = existing_definition(ctx)? {
+        refuse_foreign_definition(ctx, ctx.backend, &path, &content, false)?;
+    }
+    let mut steps = plan_refresh(ctx)?
+        .map(|plan| plan.steps)
+        .unwrap_or_default();
     let summary = match ctx.backend {
         ServiceBackend::Systemd => {
             steps.push(systemd_command(ctx, "start", false, "start service"));
@@ -827,6 +992,81 @@ pub fn plan_start(ctx: &ServiceContext) -> Result<ServicePlan, String> {
         summary,
         steps,
     })
+}
+
+/// Windows installer fallback triggers: access-denied (localized) or a wedged `schtasks`.
+pub fn windows_install_should_fall_back(detail: &str) -> bool {
+    let lower = detail.to_lowercase();
+    [
+        "access is denied",
+        "acceso denegado",
+        "přístup byl odepřen",
+        "拒绝访问",
+        "拒絕存取",
+        "アクセスが拒否されました",
+        "액세스가 거부되었습니다",
+        "permission denied",
+        "schtasks timed out",
+        "schtasks produced no output",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// UAC-elevation hint for a Windows Scheduled Task update that failed on permissions.
+pub fn windows_access_denied(detail: &str) -> bool {
+    let lower = detail.to_lowercase();
+    [
+        "access is denied",
+        "acceso denegado",
+        "přístup byl odepřen",
+        "拒绝访问",
+        "拒絕存取",
+        "アクセスが拒否されました",
+        "액세스가 거부되었습니다",
+        "permission denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Startup-folder fallback plan when Scheduled Task creation is denied by UAC/policy.
+pub fn plan_windows_startup_fallback(ctx: &ServiceContext) -> ServicePlan {
+    let entry = ctx.windows_startup_entry_path();
+    let steps = vec![
+        PlanStep::CreateDir {
+            path: ctx.windows_script_dir(),
+        },
+        PlanStep::WriteFile {
+            path: ctx.windows_cmd_path(),
+            content: definitions::windows_cmd_script(ctx),
+            executable: false,
+        },
+        PlanStep::WriteFile {
+            path: ctx.windows_vbs_path(),
+            content: definitions::windows_vbs_script(ctx),
+            executable: false,
+        },
+        PlanStep::CreateDir {
+            path: ctx.windows_startup_dir(),
+        },
+        PlanStep::WriteFile {
+            path: entry.clone(),
+            content: definitions::windows_startup_launcher(ctx),
+            executable: false,
+        },
+    ];
+    ServicePlan {
+        action: "install".to_owned(),
+        backend: ctx.backend,
+        system: ctx.system,
+        dry_run: true,
+        summary: format!(
+            "Install Windows Startup-folder fallback: {}",
+            entry.display()
+        ),
+        steps,
+    }
 }
 
 /// Whether a service definition exists for this profile.
@@ -1232,5 +1472,98 @@ mod tests {
             assert_eq!(service_running(&ctx, &runner), Some(true), "{backend:?}");
             assert_eq!(runner.calls()[0].0, program);
         }
+    }
+
+    #[test]
+    fn refresh_plan_repairs_stale_systemd_and_launchd_definitions_and_start_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(ServiceBackend::Systemd, dir.path(), Some("coder"), false);
+        fs::create_dir_all(ctx.systemd_unit_dir()).unwrap();
+        fs::write(
+            ctx.systemd_unit_path(),
+            "[Service]\nExecStart=/old/hermes gateway run\n",
+        )
+        .unwrap();
+        assert!(!definition_is_current(&ctx));
+        let plan = plan_refresh(&ctx).unwrap().expect("stale unit repaired");
+        assert_eq!(plan.action, "repair");
+        assert!(plan.summary.contains("Update gateway service definition"));
+        let runner = FakeRunner::default();
+        apply_plan(&plan, &runner).unwrap();
+        assert!(definition_is_current(&ctx));
+        assert!(runner.calls()[0].1.contains(&"daemon-reload".to_owned()));
+        assert!(plan_refresh(&ctx).unwrap().is_none());
+
+        // start prepends the refresh steps before starting.
+        fs::write(
+            ctx.systemd_unit_path(),
+            "[Service]\nExecStart=/old/hermes gateway run\n",
+        )
+        .unwrap();
+        let start = plan_start(&ctx).unwrap();
+        let runner = FakeRunner::default();
+        apply_plan(&start, &runner).unwrap();
+        let calls = runner.calls();
+        assert!(
+            calls.iter().any(|(program, args)| {
+                program == "systemctl" && args.contains(&"daemon-reload".to_owned())
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(program, args)| program == "systemctl"
+                && args.contains(&"start".to_owned())
+                && args.contains(&"hermes-gateway-coder".to_owned())),
+            "{calls:?}"
+        );
+
+        // foreign pinned homes are still refused by refresh.
+        fs::write(
+            ctx.systemd_unit_path(),
+            "[Service]\nEnvironment=\"HERMES_HOME=/somewhere/else\"\n",
+        )
+        .unwrap();
+        assert!(
+            plan_refresh(&ctx)
+                .unwrap_err()
+                .contains("Refusing to modify")
+        );
+
+        let launch_dir = tempfile::tempdir().unwrap();
+        let launch = context(ServiceBackend::Launchd, launch_dir.path(), None, false);
+        fs::create_dir_all(launch.launchd_plist_path().parent().unwrap()).unwrap();
+        fs::write(launch.launchd_plist_path(), "<plist>old</plist>").unwrap();
+        let plan = plan_refresh(&launch).unwrap().expect("stale plist");
+        let runner = FakeRunner::default();
+        apply_plan(&plan, &runner).unwrap();
+        assert!(definition_is_current(&launch));
+        let programs: Vec<String> = runner.calls().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(programs, vec!["launchctl", "launchctl"]);
+    }
+
+    #[test]
+    fn windows_fallback_plan_and_uac_access_denied_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(ServiceBackend::Windows, dir.path(), Some("coder"), false);
+        assert!(windows_install_should_fall_back(
+            "register Scheduled Task failed (schtasks exited 1): ERROR: Access is denied."
+        ));
+        assert!(windows_install_should_fall_back(
+            "register Scheduled Task failed: schtasks timed out after 30s"
+        ));
+        assert!(windows_access_denied("Access is denied"));
+        assert!(!windows_install_should_fall_back("some other failure"));
+        let plan = plan_windows_startup_fallback(&ctx);
+        assert_eq!(plan.action, "install");
+        assert!(plan.summary.contains("Startup-folder fallback"));
+        let runner = FakeRunner::default();
+        apply_plan(&plan, &runner).unwrap();
+        let entry = ctx.windows_startup_entry_path();
+        let text = fs::read_to_string(&entry).unwrap();
+        assert!(text.contains("wscript.exe"), "{text}");
+        assert!(text.contains("Hermes_Gateway_coder.vbs"), "{text}");
+        assert!(ctx.windows_cmd_path().is_file());
+        assert!(ctx.windows_vbs_path().is_file());
+        assert!(runner.calls().is_empty());
     }
 }

@@ -305,16 +305,101 @@ fn write_atomic_preserving_mode(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_path_or_tree(path: &Path) -> bool {
+#[cfg(windows)]
+fn is_windows_reparse_dir(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_dir(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+#[allow(clippy::permissions_set_readonly_false)] // Windows readonly bit clearing; Unix uses chmod above.
+fn clear_readonly_tree(path: &Path) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
+        return;
     };
-    let result = if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        fs::remove_file(path)
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    if metadata.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            let _ = fs::set_permissions(path, permissions);
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_tree(&entry.path());
+            }
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(permissions.mode() | 0o600);
+            let _ = fs::set_permissions(path, permissions);
+        }
+        #[cfg(not(unix))]
+        {
+            if metadata.permissions().readonly() {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+        }
+    }
+}
+
+fn remove_path_once(path: &Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        match fs::remove_file(path) {
+            #[cfg(windows)]
+            Err(_) if metadata.is_dir() => fs::remove_dir(path),
+            result => result,
+        }
+    } else if is_windows_reparse_dir(metadata) {
+        fs::remove_dir(path)
     } else {
         fs::remove_dir_all(path)
+    }
+}
+
+/// Remove a path tree, clearing read-only bits (Git objects, Windows installs) and never
+/// traversing symlinks/junctions. Returns `Ok(false)` when the path was already absent.
+pub fn remove_path_force(path: &Path) -> std::io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
-    result.is_ok()
+    match remove_path_once(path, &metadata) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_readonly_tree(path);
+            remove_path_once(path, &metadata)?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_path_or_tree(path: &Path) -> bool {
+    remove_path_force(path).unwrap_or(false)
 }
 
 /// Execute the cleanup plan, printing one line per removed artifact; returns removed count.
@@ -434,5 +519,34 @@ mod tests {
         let keep_plan = plan(&home, &state, &state, false, false);
         assert_eq!(keep_plan.preserved.len(), 1);
         assert!(keep_plan.preserved[0].exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_remove_clears_readonly_bits_and_unlinks_symlinks_without_touching_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let tree = temporary.path().join("readonly-tree");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::write(tree.join("nested/file.txt"), "locked").unwrap();
+        fs::set_permissions(
+            tree.join("nested/file.txt"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(tree.join("nested"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(remove_path_force(&tree).unwrap());
+        assert!(!tree.exists());
+
+        let target = temporary.path().join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("precious.txt"), "keep").unwrap();
+        let link = temporary.path().join("linked-dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(remove_path_force(&link).unwrap());
+        assert!(!link.exists());
+        assert!(target.join("precious.txt").is_file());
+        assert!(!remove_path_force(&temporary.path().join("missing")).unwrap());
     }
 }

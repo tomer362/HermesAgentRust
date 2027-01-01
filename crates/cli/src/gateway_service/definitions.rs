@@ -185,6 +185,24 @@ pub fn windows_vbs_script(ctx: &ServiceContext) -> String {
     lines.join("\r\n") + "\r\n"
 }
 
+/// Startup-folder fallback launcher: chains the console-less `.vbs` with `wscript.exe`, quitting
+/// silently when the target disappeared (upstream `_build_startup_launcher`).
+pub fn windows_startup_launcher(ctx: &ServiceContext) -> String {
+    let target = ctx.windows_vbs_path().display().to_string();
+    let command = format!("wscript.exe \"{}\"", target.replace('"', "\"\""));
+    let lines = [
+        "' Hermes Agent Gateway - Messaging Platform Integration".to_owned(),
+        "Option Explicit".to_owned(),
+        "Dim fso, sh, target".to_owned(),
+        format!("target = {}", vbs_quote(&target)),
+        "Set fso = CreateObject(\"Scripting.FileSystemObject\")".to_owned(),
+        "If Not fso.FileExists(target) Then WScript.Quit 0".to_owned(),
+        "Set sh = CreateObject(\"WScript.Shell\")".to_owned(),
+        format!("sh.Run {}, 0, False", vbs_quote(&command)),
+    ];
+    lines.join("\r\n") + "\r\n"
+}
+
 pub fn windows_task_xml(ctx: &ServiceContext) -> String {
     let user = windows_task_user();
     let user_principal = user
