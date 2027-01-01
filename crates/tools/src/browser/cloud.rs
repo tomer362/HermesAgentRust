@@ -217,6 +217,20 @@ pub fn provider_available(profile: &Path, provider: &str) -> bool {
     }
 }
 
+/// True when session creation would select a cloud provider for `profile` (explicit non-local
+/// provider or auto-detected credentials), without making any provider API call.
+pub fn provider_configured(profile: &Path) -> bool {
+    match configured_provider(profile).as_str() {
+        "local" => false,
+        "" => {
+            provider_available(profile, "browser-use") || provider_available(profile, "browserbase")
+        }
+        // An unknown explicit provider is still "cloud configured": session creation surfaces its
+        // typed error instead of silently routing private URLs to a local sidecar.
+        _ => true,
+    }
+}
+
 /// Rows for `/browser status` / dashboard status payloads.
 pub fn provider_status(profile: &Path) -> Vec<Value> {
     ["browser-use", "browserbase", "firecrawl"]
@@ -674,6 +688,28 @@ impl CloudSessionLifecycle {
         }
     }
 
+    /// Retire a cached session (best-effort release) and create a fresh one for `task_id`.
+    /// Used when a cached cloud endpoint stops accepting connections (provider-closed session or
+    /// rotated signed URL): the stale handle is released before a new session is provisioned.
+    /// Returns `Ok(None)` for local browsing.
+    pub fn refresh(
+        &self,
+        profile: &Path,
+        task_id: &str,
+        api: &dyn CloudApi,
+    ) -> Result<Option<CloudSession>, String> {
+        let mut guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.take() {
+            let _ = close_session(profile, &existing, api);
+        }
+        let created = create_session(profile, task_id, api)?;
+        *guard = created.clone();
+        Ok(created)
+    }
+
     /// Release only when the cached session has crossed `now`. Returns `Ok(None)` when no
     /// session was cached, `Ok(Some(verdict))` when an expired session was released.
     pub fn expire(
@@ -1047,5 +1083,50 @@ mod tests {
         *lifecycle.session.lock().unwrap() = Some(session);
         lifecycle.forget();
         assert!(lifecycle.current(100.0).is_none());
+    }
+
+    #[test]
+    fn cloud_lifecycle_refresh_releases_stale_session_and_creates_replacement() {
+        let (_temp, profile) = profile(
+            "browser:\n  cloud_provider: browserbase\n",
+            "BROWSERBASE_API_KEY=bb-key\nBROWSERBASE_PROJECT_ID=proj-1\n",
+        );
+        let api = FakeCloudApi::new(vec![
+            ApiResponse::ok_json(json!({
+                "id": "bb-1",
+                "connectUrl": "wss://cloud.example/one"
+            })),
+            ApiResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: "{}".to_owned(),
+            },
+            ApiResponse::ok_json(json!({
+                "id": "bb-2",
+                "connectUrl": "wss://cloud.example/two"
+            })),
+        ]);
+        let lifecycle = CloudSessionLifecycle::new();
+        let first = lifecycle
+            .ensure(&profile, "task", &api, 100.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.session_id, "bb-1");
+        assert!(provider_configured(&profile));
+        let refreshed = lifecycle.refresh(&profile, "task", &api).unwrap().unwrap();
+        assert_eq!(refreshed.session_id, "bb-2");
+        assert_eq!(refreshed.cdp_url, "wss://cloud.example/two");
+        let requests = api.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[1].method, "POST");
+        assert!(requests[1].url.ends_with("/v1/sessions/bb-1"));
+        assert_eq!(requests[2].method, "POST");
+        assert!(requests[2].url.ends_with("/v1/sessions"));
+        assert_eq!(lifecycle.current(100.0).unwrap().session_id, "bb-2");
+        // Refresh without a cached session still creates a fresh one.
+        lifecycle.forget();
+        let fresh = lifecycle.refresh(&profile, "task", &api).unwrap().unwrap();
+        assert_eq!(fresh.session_id, "bb-2");
     }
 }
