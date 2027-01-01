@@ -70,7 +70,7 @@ impl WorkerProcessProbe for UnavailableProcessProbe {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemProcessProbe;
 
-fn pid_exists(pid: i64) -> bool {
+pub(crate) fn pid_exists(pid: i64) -> bool {
     if pid <= 0 {
         return false;
     }
