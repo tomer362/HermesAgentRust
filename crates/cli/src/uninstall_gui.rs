@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::gateway_service::CommandRunner;
 use crate::gateway_service::paths::TargetOs;
+use crate::uninstall_cleanup::remove_path_force;
 
 const LINUX_DESKTOP_ENTRIES: [&str; 3] = [
     "com.nousresearch.hermes.desktop",
@@ -207,34 +209,82 @@ pub fn uninstall_paths(root: &Path, env: &GuiEnvironment, remove_userdata: bool)
     paths
 }
 
-fn remove_path(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+fn remove_path(path: &Path, platform: TargetOs) -> bool {
+    if fs::symlink_metadata(path).is_err() {
         return false;
-    };
-    let result = if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        fs::remove_file(path)
-    } else {
-        fs::remove_dir_all(path)
-    };
-    match result {
-        Ok(()) => {
+    }
+    match remove_path_force(path) {
+        Ok(true) => {
             println!("\u{2713} Removed {}", path.display());
             true
         }
+        Ok(false) => false,
         Err(error) => {
             println!("\u{26a0} Could not remove {}: {error}", path.display());
+            if platform == TargetOs::Windows {
+                println!(
+                    "  If this is a per-machine Windows install, approve the UAC prompt or run the uninstaller as administrator."
+                );
+            }
             false
         }
     }
 }
 
-/// Remove the planned GUI paths; returns how many paths were actually removed.
-pub fn execute(paths: &[PathBuf]) -> usize {
-    let mut removed = 0usize;
-    for path in paths {
-        if remove_path(path) {
-            removed += 1;
+/// Reindex Linux application-menu caches after a `.desktop` entry was removed (best-effort,
+/// injectable command runner so tests never invoke host tools).
+pub fn refresh_desktop_databases(applications_dir: &Path, runner: &dyn CommandRunner) {
+    let dir = applications_dir.display().to_string();
+    if let Ok(output) = runner.run("update-desktop-database", std::slice::from_ref(&dir))
+        && output.success
+    {
+        println!("Refreshed the application menu cache (update-desktop-database)");
+    }
+    for tool in ["kbuildsycoca6", "kbuildsycoca5"] {
+        let args = vec!["--noincremental".to_owned()];
+        if let Ok(output) = runner.run(tool, &args)
+            && output.success
+        {
+            println!("Refreshed the application menu cache ({tool})");
+            break;
         }
+    }
+}
+
+/// Remove the planned GUI paths; returns how many paths were actually removed.
+#[cfg(test)]
+pub fn execute(paths: &[PathBuf]) -> usize {
+    execute_with_runner(
+        paths,
+        TargetOs::detect(),
+        &crate::gateway_service::SystemCommandRunner,
+    )
+}
+
+/// Remove the planned GUI paths with an injected platform/command runner, refreshing the Linux
+/// desktop menu cache when a desktop entry was removed.
+pub fn execute_with_runner(
+    paths: &[PathBuf],
+    platform: TargetOs,
+    runner: &dyn CommandRunner,
+) -> usize {
+    let mut removed = 0usize;
+    let mut removed_paths = Vec::new();
+    for path in paths {
+        if remove_path(path, platform) {
+            removed += 1;
+            removed_paths.push(path.clone());
+        }
+    }
+    if platform == TargetOs::Linux
+        && let Some(entry) = removed_paths.iter().find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".desktop"))
+        })
+        && let Some(applications_dir) = entry.parent()
+    {
+        refresh_desktop_databases(applications_dir, runner);
     }
     removed
 }
@@ -388,5 +438,50 @@ mod tests {
         assert!(!root.join("hermes-agent/apps/desktop/node_modules").exists());
         assert!(!env.userdata_dir().exists());
         assert!(!discover(&root, &env).gui_installed);
+    }
+
+    struct RecordingRunner {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[String],
+        ) -> Result<crate::gateway_service::CommandOutput, String> {
+            self.calls.lock().unwrap().push(program.to_owned());
+            if program == "kbuildsycoca6" {
+                return Err("not installed".to_owned());
+            }
+            Ok(crate::gateway_service::CommandOutput {
+                code: Some(0),
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn linux_desktop_entry_removal_refreshes_menu_cache_through_injected_runner() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("hermes");
+        let home = temporary.path().join("user-home");
+        let env = env(TargetOs::Linux, &home);
+        let apps = home.join(".local/share/applications");
+        let entry = apps.join("com.nousresearch.hermes.desktop");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(&entry, "[Desktop Entry]\nName=Hermes\n").unwrap();
+        let runner = RecordingRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let paths = uninstall_paths(&root, &env, true);
+        assert_eq!(execute_with_runner(&paths, TargetOs::Linux, &runner), 1);
+        assert!(!entry.exists());
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls[0], "update-desktop-database", "{calls:?}");
+        assert!(calls.contains(&"kbuildsycoca6".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"kbuildsycoca5".to_owned()), "{calls:?}");
     }
 }

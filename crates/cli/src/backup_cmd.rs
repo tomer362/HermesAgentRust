@@ -22,6 +22,30 @@ use crate::backup_archive::{
 use crate::backup_external::collect_external_entries;
 pub use crate::backup_restore::{RestoreOptions, restore_with_options};
 
+/// Host-managed root directories (Hermes Cloud portal recovery and volume `lost+found`).
+pub(crate) const HOST_MANAGED_ROOT_DIRS: [&str; 2] = ["portal-recovery", "lost+found"];
+/// Root-only regenerable credential cache files upstream `SECRET_CACHE_FILES` keeps out of backups.
+const SECRET_CACHE_FILES: [&str; 4] = [
+    "bws_cache.json",
+    "bws_cache.enc.json",
+    "op_cache.json",
+    "photon-sidecar.json",
+];
+/// Per-profile runtime paths that never belong in a portable archive (gateway control socket,
+/// provider plugin snapshots, WhatsApp bridge logs).
+const RUNTIME_ROOT_ENTRIES: [&str; 4] = [
+    "gateway.sock",
+    "gateway.sock.path",
+    "spawn-ledger.json",
+    ".local",
+];
+const BRIDGE_LOG_PARTS: [(&str, &str); 4] = [
+    ("platforms", "bridge.log"),
+    ("platforms", "bridge.log.1"),
+    ("whatsapp", "bridge.log"),
+    ("whatsapp", "bridge.log.1"),
+];
+
 /// Files the quick snapshot protects, mapped to the Rust profile store and upstream
 /// `_QUICK_STATE_FILES`.
 const QUICK_FILES: [&str; 18] = [
@@ -465,7 +489,13 @@ const KEPT_CACHE_SUBDIRS: [&str; 7] = [
     "citations",
     "generated",
 ];
-pub(crate) const EXCLUDED_NAMES: [&str; 3] = [".backup.lock", "gateway.pid", "cron.pid"];
+pub(crate) const EXCLUDED_NAMES: [&str; 5] = [
+    ".backup.lock",
+    "gateway.pid",
+    "cron.pid",
+    "gateway.sock",
+    "gateway.sock.path",
+];
 const EXCLUDED_PREFIXES: [&str; 3] = [
     "state.db.pre-update-emergency-",
     "state.db.replaced-",
@@ -473,16 +503,18 @@ const EXCLUDED_PREFIXES: [&str; 3] = [
 ];
 pub(crate) const EXCLUDED_SUFFIXES: [&str; 5] =
     [".pyc", ".pyo", ".db-wal", ".db-shm", ".db-journal"];
-pub(crate) const IMPORT_SKIP_NAMES: [&str; 5] = [
+pub(crate) const IMPORT_SKIP_NAMES: [&str; 7] = [
     "gateway_state.json",
     "gateway.pid",
     "cron.pid",
     "gateway.lock",
     "processes.json",
+    "gateway.sock",
+    "gateway.sock.path",
 ];
 const BACKUP_PREFIX: &str = "hermes-backup-";
 
-fn should_exclude(relative: &Path) -> bool {
+pub(crate) fn should_exclude(relative: &Path) -> bool {
     let parts: Vec<String> = relative
         .components()
         .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
@@ -490,18 +522,53 @@ fn should_exclude(relative: &Path) -> bool {
     if parts.is_empty() {
         return false;
     }
+    // Host-managed trees live only at the Hermes root; same-named folders inside a skill or
+    // named profile are user data.
+    if HOST_MANAGED_ROOT_DIRS.contains(&parts[0].as_str()) {
+        return true;
+    }
     let mut root_parts: &[String] = &parts;
     if parts.len() >= 3 && parts[0] == "profiles" {
         root_parts = &parts[2..];
     }
     if let Some(first) = root_parts.first() {
-        if EXCLUDED_ROOT_DIRS.contains(&first.as_str()) {
+        // Root-only regenerable credential caches (`SECRET_CACHE_FILES`) are excluded at every
+        // profile home root, matching upstream `_in_excluded_root_dir`.
+        if SECRET_CACHE_FILES.contains(&first.as_str()) {
+            return true;
+        }
+        if EXCLUDED_ROOT_DIRS.contains(&first.as_str())
+            || RUNTIME_ROOT_ENTRIES.contains(&first.as_str())
+        {
+            return true;
+        }
+        if first == "runtime"
+            && root_parts
+                .get(1)
+                .is_some_and(|part| part == "provider-plugins")
+        {
             return true;
         }
         if first == "cache"
             && !root_parts
                 .get(1)
                 .is_some_and(|sub| KEPT_CACHE_SUBDIRS.contains(&sub.as_str()))
+        {
+            return true;
+        }
+        if root_parts.len() == 2
+            && root_parts[0] == "cron"
+            && matches!(
+                root_parts[1].as_str(),
+                "ticker_last_success" | "ticker_heartbeat"
+            )
+        {
+            return true;
+        }
+        if root_parts.len() == 2
+            && BRIDGE_LOG_PARTS
+                .iter()
+                .any(|(parent, name)| root_parts[0] == *parent && root_parts[1] == *name)
         {
             return true;
         }
@@ -726,24 +793,29 @@ fn prune_default_zips(directory: &Path, keep: usize) -> Result<usize> {
     Ok(excess)
 }
 
-/// Create a full ZIP backup of the profile tree with a SHA-256 manifest.
-pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
-    if !root.is_dir() {
-        bail!("Hermes home directory not found at {}", root.display());
-    }
-    let _lock = BackupLock::acquire(root)?;
-    let out_path = resolve_backup_output(output)?;
-    println!("Scanning {} ...", root.display());
+/// Built in-memory full backup archive (manifest + ZIP bytes).
+pub(crate) struct BuiltFullArchive {
+    pub manifest: BackupManifest,
+    pub archive: Vec<u8>,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub skipped_external: Vec<String>,
+}
+
+/// Build a full backup archive of `root` without writing it; `extra_entries` are appended to the
+/// manifest and archive (used by keep-host undo points for their profile list and external files).
+pub(crate) fn build_full_archive(
+    root: &Path,
+    out_path: &Path,
+    extra_entries: &[(String, Vec<u8>)],
+) -> Result<Option<BuiltFullArchive>> {
     let mut files = Vec::new();
-    collect_backup_files(root, root, &out_path, &mut files)?;
+    collect_backup_files(root, root, out_path, &mut files)?;
     let (external, skipped_external) = collect_external_entries(root)?;
-    if files.is_empty() && external.is_empty() {
-        println!("No files to back up.");
-        return Ok(());
+    if files.is_empty() && external.is_empty() && extra_entries.is_empty() {
+        return Ok(None);
     }
-    let total_files = files.len() + external.len();
-    println!("Backing up {total_files} files ...");
-    let started = Instant::now();
+    let total_files = files.len() + external.len() + extra_entries.len();
     let scratch = tempfile::tempdir().context("create backup staging directory")?;
     let mut manifest_files = Vec::with_capacity(total_files);
     let mut entries = Vec::with_capacity(total_files + 1);
@@ -791,6 +863,30 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
             symlink: false,
         });
     }
+    let mut seen: std::collections::BTreeSet<String> = manifest_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    for (name, data) in extra_entries {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        total_bytes += data.len() as u64;
+        manifest_files.push(ManifestFile {
+            path: name.clone(),
+            size: data.len() as u64,
+            sha256: sha256_hex(data),
+            mode: Some(0o600),
+            symlink: None,
+        });
+        entries.push(ArchiveEntry {
+            name: name.clone(),
+            data: data.clone(),
+            mode: Some(0o600),
+            symlink: false,
+        });
+    }
+    let total_files = manifest_files.len();
     let manifest = BackupManifest::new(chrono::Utc::now().to_rfc3339(), manifest_files);
     let mut with_manifest = vec![ArchiveEntry::file(
         MANIFEST_NAME,
@@ -798,6 +894,36 @@ pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
     )];
     with_manifest.extend(entries);
     let archive = encode_zip(&with_manifest)?;
+    Ok(Some(BuiltFullArchive {
+        manifest,
+        archive,
+        total_files,
+        total_bytes,
+        skipped_external,
+    }))
+}
+
+/// Create a full ZIP backup of the profile tree with a SHA-256 manifest.
+pub fn full(root: &Path, output: Option<PathBuf>, keep: usize) -> Result<()> {
+    if !root.is_dir() {
+        bail!("Hermes home directory not found at {}", root.display());
+    }
+    let _lock = BackupLock::acquire(root)?;
+    let out_path = resolve_backup_output(output)?;
+    println!("Scanning {} ...", root.display());
+    let Some(built) = build_full_archive(root, &out_path, &[])? else {
+        println!("No files to back up.");
+        return Ok(());
+    };
+    let BuiltFullArchive {
+        manifest,
+        archive,
+        total_files,
+        total_bytes,
+        skipped_external,
+    } = built;
+    println!("Backing up {total_files} files ...");
+    let started = Instant::now();
     atomic_write(&out_path, &archive, Some(0o600))?;
     let elapsed = started.elapsed().as_secs_f64();
     println!(
@@ -880,11 +1006,34 @@ pub(crate) fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
 }
 
 pub(crate) fn import_skipped(relative: &str) -> bool {
-    let name = Path::new(relative)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(relative);
-    IMPORT_SKIP_NAMES.contains(&name)
+    let normalized = relative.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let name = parts.last().copied().unwrap_or(relative);
+    let home_parts: &[&str] = if parts.len() >= 3 && parts[0] == "profiles" {
+        &parts[2..]
+    } else {
+        &parts[..]
+    };
+    let root_host_managed = parts
+        .first()
+        .is_some_and(|part| HOST_MANAGED_ROOT_DIRS.contains(part));
+    let pm_runtime_root = home_parts
+        .first()
+        .is_some_and(|part| matches!(*part, "installs" | "tools" | "cache"));
+    let provider_plugin_snapshot =
+        home_parts.len() >= 2 && home_parts[0] == "runtime" && home_parts[1] == "provider-plugins";
+    let bridge_log = home_parts.len() == 2
+        && BRIDGE_LOG_PARTS
+            .iter()
+            .any(|(parent, log)| home_parts[0] == *parent && home_parts[1] == *log);
+    root_host_managed
+        || pm_runtime_root
+        || provider_plugin_snapshot
+        || bridge_log
+        || IMPORT_SKIP_NAMES.contains(&name)
         || EXCLUDED_SUFFIXES
             .iter()
             .any(|suffix| relative.ends_with(suffix))

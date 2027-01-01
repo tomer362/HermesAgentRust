@@ -881,12 +881,23 @@ fn readiness_probe(authority: &str, path: &str) -> Result<u16, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
-    response
+    let status_line = response
         .lines()
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| "server closed without an HTTP status line".to_owned())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/") {
+        return Err("server closed without an HTTP status line".to_owned());
+    }
+    let value = parts
+        .next()
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| "server closed without an HTTP status line".to_owned())
+        .ok_or_else(|| "server closed without an HTTP status line".to_owned())?;
+    if !(100..=599).contains(&value) {
+        return Err(format!("invalid HTTP status code {value}"));
+    }
+    Ok(value)
 }
 
 fn run_start_phase(
@@ -1094,6 +1105,26 @@ fn print_human_report(recipe: &Recipe, source: &str, result: &VerifyResult) {
     }
 }
 
+/// Fold `detect_project_facts` verify commands into a detected recipe (best-effort union).
+/// Never applied to a saved manifest — the user-edited manifest is the source of truth.
+fn merge_project_facts_commands(root: &Path, recipe: &mut Recipe) {
+    let facts = hermes_runtime::coding_context::detect_project_facts(root);
+    let mut existing: std::collections::BTreeSet<String> = recipe
+        .bootstrap
+        .iter()
+        .chain(&recipe.build)
+        .chain(&recipe.test)
+        .map(|command| command.trim().to_owned())
+        .filter(|command| !command.is_empty())
+        .collect();
+    for command in facts.verify_commands {
+        let command = command.trim().to_owned();
+        if !command.is_empty() && existing.insert(command.clone()) {
+            recipe.test.push(command);
+        }
+    }
+}
+
 /// Run `hermes verify`; returns the process exit code.
 pub fn run(args: VerifyArgs) -> i32 {
     let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -1120,6 +1151,9 @@ pub fn run(args: VerifyArgs) -> i32 {
         }
         return 1;
     };
+    if source == "detected" {
+        merge_project_facts_commands(&root, &mut recipe);
+    }
     if let Some(port) = args.port {
         recipe.port = Some(port);
     }
@@ -1228,5 +1262,72 @@ mod tests {
         assert_eq!(infer_port_from_command("vite --port 4321"), Some(4321));
         assert_eq!(infer_port_from_command("PORT=8080 node app.js"), Some(8080));
         assert_eq!(infer_port_from_command("vite"), None);
+    }
+
+    #[test]
+    fn detected_recipe_merges_project_facts_verify_commands_without_duplicates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"echo test","lint":"echo lint"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+        fs::write(root.join("Makefile"), "check:\n\techo check\n").unwrap();
+        let (recipe, source) = load_or_detect(root);
+        assert_eq!(source, "detected");
+        let mut recipe = recipe.unwrap();
+        merge_project_facts_commands(root, &mut recipe);
+        let joined = recipe.test.join(" | ");
+        assert!(joined.contains("npm run test"), "{joined}");
+        assert!(joined.contains("npm run lint"), "{joined}");
+        assert!(joined.contains("pytest"), "{joined}");
+        assert!(joined.contains("make check"), "{joined}");
+        assert_eq!(
+            recipe
+                .test
+                .iter()
+                .filter(|cmd| *cmd == "npm run test")
+                .count(),
+            1,
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn readiness_probe_treats_http_error_status_as_ready_and_rejects_garbage() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 256];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let (ready, status, error) = poll_readiness(&format!("http://{address}/health"), 2.0);
+        server.join().unwrap();
+        assert!(ready);
+        assert_eq!(status, Some(503));
+        assert!(error.is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 256];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"NOTHTTP 200 OK\r\nContent-Length: 0\r\n\r\n",
+            );
+        });
+        let error = readiness_probe(&address.to_string(), "/").unwrap_err();
+        server.join().unwrap();
+        assert!(error.contains("status line"), "{error}");
     }
 }

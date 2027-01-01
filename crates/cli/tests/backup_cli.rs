@@ -1323,3 +1323,370 @@ fn manifestless_auth_restore_merges_live_single_use_oauth_grants() {
         );
     }
 }
+
+#[test]
+fn host_managed_root_dirs_and_runtime_sockets_are_excluded_and_not_imported() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let profile = seed_rich(&state);
+    std::fs::create_dir_all(state.join("portal-recovery/snapshots")).unwrap();
+    std::fs::write(
+        state.join("portal-recovery/snapshots/last-ready.yaml"),
+        "host: true\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("lost+found")).unwrap();
+    std::fs::write(state.join("lost+found/orphan.bin"), "orphan").unwrap();
+    std::fs::create_dir_all(profile.join("portal-recovery")).unwrap();
+    std::fs::write(profile.join("portal-recovery/notes.md"), "user").unwrap();
+    std::fs::create_dir_all(profile.join("runtime/provider-plugins/abc")).unwrap();
+    std::fs::write(
+        profile.join("runtime/provider-plugins/abc/snapshot.bin"),
+        "x",
+    )
+    .unwrap();
+    std::fs::write(profile.join("gateway.sock.path"), "/tmp/sock").unwrap();
+    std::fs::write(profile.join("bws_cache.json"), "{}").unwrap();
+
+    let archive = temporary.path().join("host-dirs.zip");
+    let backup = cli_plain_home(
+        &state,
+        &home,
+        &["backup", "--output", archive.to_str().unwrap()],
+    );
+    assert!(backup.status.success(), "{}", stderr(&backup));
+    let bytes = std::fs::read(&archive).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("portal-recovery/snapshots"), "{text}");
+    assert!(!text.contains("lost+found/orphan"), "{text}");
+    assert!(
+        text.contains("profiles/coder/portal-recovery/notes.md"),
+        "{text}"
+    );
+    assert!(!text.contains("provider-plugins"), "{text}");
+    assert!(!text.contains("gateway.sock.path"), "{text}");
+    assert!(!text.contains("bws_cache.json"), "{text}");
+
+    // An older archive that still carries host-managed root paths must not write them.
+    let older = temporary.path().join("older.zip");
+    std::fs::write(
+        &older,
+        stored_zip(&[
+            ("config.yaml", b"model: {}\n"),
+            ("portal-recovery/portal-selected-model", b"from-archive\n"),
+            ("lost+found/from-archive.bin", b"from-archive\n"),
+            ("profiles/work/portal-recovery/notes.md", b"user content\n"),
+        ]),
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("portal-recovery")).unwrap();
+    std::fs::write(
+        state.join("portal-recovery/portal-selected-model"),
+        "host\n",
+    )
+    .unwrap();
+    let imported = cli_plain_home(
+        &state,
+        &home,
+        &["import", older.to_str().unwrap(), "--force"],
+    );
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    assert_eq!(
+        std::fs::read_to_string(state.join("portal-recovery/portal-selected-model")).unwrap(),
+        "host\n"
+    );
+    assert!(!state.join("lost+found/from-archive.bin").exists());
+    assert_eq!(
+        std::fs::read_to_string(state.join("profiles/work/portal-recovery/notes.md")).unwrap(),
+        "user content\n"
+    );
+}
+
+#[test]
+fn keep_host_replaces_files_and_undo_point_removes_transfer_profiles() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(state.join("skills/cloud-only")).unwrap();
+    std::fs::create_dir_all(state.join("memories")).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "# Provisioned by host\nmodel:\n  provider: nous\nnous:\n  guest: false\ndisplay:\n  skin: mono\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state.join(".env"),
+        "NOUS_API_KEY=DST-NOUS\nAPI_SERVER_KEY=DST-API\nOPENROUTER_API_KEY=DST-OR\n",
+    )
+    .unwrap();
+    let host_auth = serde_json::json!({
+        "version": 1,
+        "active_provider": "nous",
+        "providers": {
+            "nous": {"access_token": "DST-NOUS"},
+            "openai-codex": {"tokens": {"access_token": "DST-CODEX"}}
+        }
+    });
+    std::fs::write(state.join("auth.json"), host_auth.to_string()).unwrap();
+    std::fs::write(state.join("SOUL.md"), "cloud persona\n").unwrap();
+    std::fs::write(state.join("memories/MEMORY.md"), "cloud memory\n").unwrap();
+    std::fs::write(state.join("skills/cloud-only/SKILL.md"), "# cloud\n").unwrap();
+    let src_auth = serde_json::json!({
+        "version": 1,
+        "active_provider": "openrouter",
+        "providers": {
+            "nous": {"access_token": "SRC-NOUS"},
+            "anthropic": {"access_token": "SRC-ANT"}
+        }
+    });
+    let src_auth_bytes = serde_json::to_vec(&src_auth).unwrap();
+    let archive = temporary.path().join("source.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            (
+                "config.yaml",
+                b"# source agent\nmodel:\n  provider: openrouter\ndisplay:\n  skin: ares\n",
+            ),
+            ("SOUL.md", b"source persona\n"),
+            ("memories/MEMORY.md", b"source memory\n"),
+            ("skills/mine/SKILL.md", b"# mine\n"),
+            ("profiles/writer/config.yaml", b"display:\n  skin: ares\n"),
+            ("auth.json", src_auth_bytes.as_slice()),
+        ]),
+    )
+    .unwrap();
+    let imported = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+        ],
+    );
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    let output = stdout(&imported);
+    assert!(output.contains("Undo point:"), "{output}");
+    assert!(
+        output.contains("Removed 1 file(s) the backup does not have."),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "source persona\n"
+    );
+    assert!(!state.join("skills/cloud-only").exists());
+    assert!(state.join("profiles/writer/config.yaml").is_file());
+    assert!(!state.join("backups/.transfer-unfinished").exists());
+    let undo_points: Vec<PathBuf> = std::fs::read_dir(state.join("backups"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("pre-transfer-"))
+        })
+        .collect();
+    assert_eq!(undo_points.len(), 1);
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["providers"]["nous"]["access_token"], "DST-NOUS");
+    assert_eq!(auth["providers"]["anthropic"]["access_token"], "SRC-ANT");
+    assert!(auth["providers"].get("openai-codex").is_none());
+
+    let undo = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            undo_points[0].to_str().unwrap(),
+            "--force",
+            "--keep-host",
+        ],
+    );
+    assert!(undo.status.success(), "{}", stderr(&undo));
+    assert!(
+        stdout(&undo).contains("Removed profile writer (the transfer brought it)."),
+        "{}",
+        stdout(&undo)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "cloud persona\n"
+    );
+    assert!(state.join("skills/cloud-only/SKILL.md").is_file());
+    assert!(!state.join("skills/mine").exists());
+    assert!(!state.join("profiles/writer").exists());
+    assert!(state.join("profiles/.deleted/writer").is_file());
+    assert_eq!(
+        std::fs::read_to_string(state.join("config.yaml")).unwrap(),
+        "# Provisioned by host\nmodel:\n  provider: nous\nnous:\n  guest: false\ndisplay:\n  skin: mono\n"
+    );
+    let restored_auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        restored_auth["providers"]["openai-codex"]["tokens"]["access_token"],
+        "DST-CODEX"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_host_replaces_profile_files_and_prunes_only_archive_profiles() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("config.yaml"), "model: host\n").unwrap();
+    std::fs::write(
+        state.join(".env"),
+        "NOUS_API_KEY=HOST\nOPENROUTER_API_KEY=DROP-ME\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("profiles/writer/logs")).unwrap();
+    std::fs::write(state.join("profiles/writer/config.yaml"), "display: old\n").unwrap();
+    std::fs::write(state.join("profiles/writer/stale.txt"), "stale\n").unwrap();
+    std::fs::write(state.join("profiles/writer/logs/keep.log"), "log\n").unwrap();
+    std::fs::create_dir_all(state.join("profiles/keep")).unwrap();
+    std::fs::write(state.join("profiles/keep/config.yaml"), "model: keep\n").unwrap();
+    let archive = temporary.path().join("source.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("config.yaml", b"display:\n  skin: ares\n"),
+            ("profiles/writer/config.yaml", b"display:\n  skin: source\n"),
+        ]),
+    )
+    .unwrap();
+    let imported = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+        ],
+    );
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    assert!(
+        stdout(&imported).contains("Removed 1 file(s) the backup does not have."),
+        "{}",
+        stdout(&imported)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("profiles/writer/config.yaml")).unwrap(),
+        "display:\n  skin: source\n"
+    );
+    assert!(!state.join("profiles/writer/stale.txt").exists());
+    assert!(state.join("profiles/writer/logs/keep.log").is_file());
+    assert!(state.join("profiles/keep/config.yaml").is_file());
+    // Root .env absent from the archive keeps only host-owned names.
+    assert_eq!(
+        std::fs::read_to_string(state.join(".env")).unwrap(),
+        "NOUS_API_KEY=HOST\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_host_messaging_off_uses_archive_env_not_host_env() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("config.yaml"), "model: host\n").unwrap();
+    std::fs::write(state.join(".env"), "DISCORD_BOT_TOKEN=HOST-ONLY\n").unwrap();
+    let archive = temporary.path().join("source.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            (
+                "config.yaml",
+                b"platforms:\n  telegram:\n    enabled: true\n    token: T\n",
+            ),
+            ("README.md", b"source\n"),
+        ]),
+    )
+    .unwrap();
+    let imported = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+            "--messaging-off",
+        ],
+    );
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    let text = stdout(&imported);
+    assert!(text.contains("Messaging switched off: Telegram"), "{text}");
+    assert!(!text.contains("Discord"), "{text}");
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(state.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["platforms"]["telegram"]["enabled"],
+        serde_json::json!(false)
+    );
+    assert!(config["platforms"].get("discord").is_none(), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_host_refuses_linked_folder_before_any_write() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let home = temporary.path().join("home");
+    std::fs::create_dir_all(state.join("skills")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(state.join("config.yaml"), "model: host\n").unwrap();
+    std::fs::write(state.join("SOUL.md"), "cloud\n").unwrap();
+    let outside = temporary.path().join("outside-skills");
+    std::fs::create_dir_all(outside.join("precious")).unwrap();
+    std::fs::write(outside.join("precious/SKILL.md"), "# precious\n").unwrap();
+    std::fs::remove_dir(state.join("skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("skills")).unwrap();
+    let archive = temporary.path().join("source.zip");
+    std::fs::write(
+        &archive,
+        stored_zip(&[
+            ("config.yaml", b"model: source\n"),
+            ("skills/new/SKILL.md", b"# new\n"),
+        ]),
+    )
+    .unwrap();
+    let refused = cli_plain_home(
+        &state,
+        &home,
+        &[
+            "import",
+            archive.to_str().unwrap(),
+            "--force",
+            "--keep-host",
+        ],
+    );
+    assert!(!refused.status.success());
+    let error = stderr(&refused);
+    assert!(error.contains("skills is a linked folder"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("precious/SKILL.md")).unwrap(),
+        "# precious\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("SOUL.md")).unwrap(),
+        "cloud\n"
+    );
+    assert!(!state.join("backups").exists());
+}

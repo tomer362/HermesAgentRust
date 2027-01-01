@@ -699,16 +699,9 @@ fn confirm_typed(suffix: &str) -> bool {
 }
 
 fn remove_entry(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                fs::remove_file(path).with_context(|| format!("remove {}", path.display()))
-            } else {
-                fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    match uninstall_cleanup::remove_path_force(path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
     }
 }
 
@@ -864,7 +857,14 @@ fn run_gui_mode(
     println!();
     println!("Uninstalling Chat GUI...");
     println!();
-    uninstall_gui::execute(&paths);
+    uninstall_gui::execute_with_runner(&paths, env.platform, &gateway_service::SystemCommandRunner);
+    if env.platform == crate::gateway_service::paths::TargetOs::Linux {
+        println!(
+            "If you installed the desktop via a .deb / .rpm package, remove it with your package manager \
+             (e.g. 'sudo apt remove hermes' or 'sudo dnf remove hermes'). AppImage builds are a single file \
+             you can delete from wherever you saved it."
+        );
+    }
     println!();
     println!("┌─────────────────────────────────────────────────────────┐");
     println!("│            ✓ Chat GUI Uninstalled!                      │");
@@ -1049,7 +1049,17 @@ pub fn run(state_root: &Path, home: &Path, args: UninstallArgs) -> Result<()> {
             uninstall_cleanup::execute_with(&cleanup, platform, &registry as &dyn RegistryStore);
         }
         if !gui_paths.is_empty() {
-            uninstall_gui::execute(&gui_paths);
+            uninstall_gui::execute_with_runner(
+                &gui_paths,
+                platform,
+                &gateway_service::SystemCommandRunner,
+            );
+            if platform == crate::gateway_service::paths::TargetOs::Linux {
+                println!(
+                    "If you installed the desktop via a .deb / .rpm package, remove it with your package manager \
+                     (e.g. 'sudo apt remove hermes' or 'sudo dnf remove hermes')."
+                );
+            }
         }
     }
     if guarded.exists() || !plan.remove.is_empty() {
