@@ -734,11 +734,13 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[cfg(unix)]
     struct FakeDownloader {
         response: Result<Vec<u8>, String>,
         requests: Mutex<Vec<(String, usize)>>,
     }
 
+    #[cfg(unix)]
     impl BwsDownloader for FakeDownloader {
         fn download(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             self.requests
@@ -749,11 +751,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct FakeExtractor {
         response: Result<Vec<u8>, String>,
         calls: Mutex<Vec<(String, usize)>>,
     }
 
+    #[cfg(unix)]
     impl BwsArchiveExtractor for FakeExtractor {
         fn extract_binary(
             &self,
