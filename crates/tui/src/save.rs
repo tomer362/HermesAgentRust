@@ -86,7 +86,11 @@ pub fn resolve_save_destination(
         } else {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
-        return base.join(expanded);
+        let mut destination = base;
+        for component in expanded.components() {
+            destination.push(component);
+        }
+        return destination;
     }
     let root = state_dir
         .map(Path::to_path_buf)
