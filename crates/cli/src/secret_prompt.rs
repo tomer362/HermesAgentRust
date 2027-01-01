@@ -12,9 +12,12 @@ use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const BACKSPACE_CHARS: [char; 2] = ['\u{0008}', '\u{007f}'];
+#[cfg_attr(not(unix), allow(dead_code))]
 const ENTER_CHARS: [char; 2] = ['\r', '\n'];
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptError {
     Interrupted,
@@ -36,6 +39,7 @@ impl std::error::Error for PromptError {}
 
 /// Read one masked secret line through injectable character/output closures. Returns the secret
 /// without echoing it (only `mask` characters are written per typed character).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn collect_masked_input(
     mut read_char: impl FnMut() -> Option<char>,
     mut write: impl FnMut(&str),
@@ -81,10 +85,12 @@ pub fn collect_masked_input(
 }
 
 /// Collapse POSIX terminal key sequences (read one char at a time) into a single ESC.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct PosixKeyReader {
     pending: VecDeque<char>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl PosixKeyReader {
     pub fn new() -> Self {
         Self {
