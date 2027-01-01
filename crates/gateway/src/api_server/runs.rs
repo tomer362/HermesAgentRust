@@ -28,7 +28,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
-use hermes_runtime::{SteerQueue, TurnError, TurnInput, TurnLimits, run_turn_steered};
+use hermes_runtime::{SteerQueue, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy};
 use hermes_sqlite::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -712,10 +712,12 @@ impl RunRegistry {
         let Some(run) = inner.runs.get_mut(run_id) else {
             return;
         };
-        if let Some(name) = event["event"]
-            .as_str()
-            .filter(|name| !matches!(*name, "message.delta" | "assistant.delta"))
-        {
+        if let Some(name) = event["event"].as_str().filter(|name| {
+            !matches!(
+                *name,
+                "message.delta" | "assistant.delta" | "reasoning.delta"
+            )
+        }) {
             let name = name.to_owned();
             run.status.insert("last_event".to_owned(), json!(name));
             run.status.insert("updated_at".to_owned(), json!(now()));
@@ -1744,13 +1746,15 @@ async fn execute(
     let results = Arc::clone(&prepared.tools.results);
     let served_model = prepared.model_name.clone();
     let model_calls = prepared.max_model_calls;
+    let show_reasoning = prepared.show_reasoning;
+    let policy = super::gateway_reliability_policy(&prepared.profile_root);
     let (sender, mut receiver) = mpsc::channel(16);
     let task_cancel = cancel.clone();
     let content = turn.user_message;
     let steer = runs.steer_queue(&run_id).unwrap_or_default();
     let task = tokio::spawn(async move {
         let content = prepared.input_text(&content);
-        let result = run_turn_steered(
+        let result = run_turn_steered_with_policy(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -1764,6 +1768,7 @@ async fn execute(
                 max_input_tokens: None,
             },
             Some(&steer),
+            policy,
         )
         .await;
         if result.is_ok() {
@@ -1803,6 +1808,12 @@ async fn execute(
                 runs.emit(
                     &run_id,
                     run_event(&run_id, "message.delta", fields([("delta", json!(delta))])),
+                );
+            }
+            TurnEvent::Reasoning { delta } if show_reasoning && !delta.is_empty() => {
+                runs.emit(
+                    &run_id,
+                    run_event(&run_id, "reasoning.delta", fields([("text", json!(delta))])),
                 );
             }
             TurnEvent::Reasoning { .. } => {}

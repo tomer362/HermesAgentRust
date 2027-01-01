@@ -917,4 +917,44 @@ async fn reasoning_delta_and_show_reasoning_config_round_trip() {
     assert_eq!(shown["result"]["value"], "show");
     let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
     assert!(config.contains("show_reasoning: true"), "{config}");
+
+    let got = server
+        .dispatch(json!({
+            "id": 10, "method": "config.get",
+            "params": {"session_id": sid, "key": "reasoning"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["reasoning_full"], false, "{got}");
+    let full = server
+        .dispatch(json!({
+            "id": 11, "method": "config.set",
+            "params": {"key": "reasoning", "value": "full"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(full["result"]["value"], "full", "{full}");
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(config.contains("reasoning_full: true"), "{config}");
+    let got = server
+        .dispatch(json!({
+            "id": 12, "method": "config.get",
+            "params": {"session_id": sid, "key": "reasoning"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["reasoning_full"], true, "{got}");
+    let clamped = server
+        .dispatch(json!({
+            "id": 13, "method": "slash.exec",
+            "params": {"session_id": sid, "command": "reasoning clamp"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        clamped["result"]["output"], "Reasoning display set to clamp",
+        "{clamped}"
+    );
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(config.contains("reasoning_full: false"), "{config}");
 }

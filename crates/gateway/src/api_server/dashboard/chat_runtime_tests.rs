@@ -40,6 +40,10 @@ async fn body(response: reqwest::Response) -> (StatusCode, Value) {
 #[derive(Clone)]
 enum ScriptedReply {
     Text(String),
+    Reasoning {
+        reasoning: String,
+        text: String,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -50,6 +54,12 @@ enum ScriptedReply {
 fn stream_chunks(reply: &ScriptedReply) -> String {
     let chunks = match reply {
         ScriptedReply::Text(text) => vec![
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                   "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
+        ],
+        ScriptedReply::Reasoning { reasoning, text } => vec![
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":reasoning},"finish_reason":null}]}),
             json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
@@ -81,6 +91,16 @@ fn json_reply(reply: &ScriptedReply) -> Value {
             "created": 1,
             "model": "mock",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        }),
+        ScriptedReply::Reasoning { reasoning, text } => json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "mock",
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": text, "reasoning_content": reasoning
+            }, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         }),
         ScriptedReply::ToolCall {
@@ -809,6 +829,7 @@ async fn dashboard_stream_clarify_card_answer_and_asset_controls() {
         "chat-reasoning",
         "chat-service-tier",
         "chat-lock",
+        "reasoning.delta",
     ] {
         assert!(js.contains(needle), "dashboard.js missing {needle}");
     }
@@ -942,4 +963,162 @@ async fn dashboard_session_model_lock_persists_top_level_reasoning_and_service_t
         assert_eq!(recorded[1]["reasoning_effort"], "none");
         assert_eq!(recorded[1]["service_tier"], "priority");
     }
+}
+
+#[tokio::test]
+async fn dashboard_chat_stream_and_runs_emit_reasoning_delta_events() {
+    let (_dir, root) = test_root();
+    let (base_url, _requests) = scripted_provider(vec![
+        ScriptedReply::Reasoning {
+            reasoning: "plan".to_owned(),
+            text: "Answer.".to_owned(),
+        },
+        ScriptedReply::Reasoning {
+            reasoning: "plan".to_owned(),
+            text: "Answer.".to_owned(),
+        },
+        ScriptedReply::Reasoning {
+            reasoning: "plan".to_owned(),
+            text: "Answer.".to_owned(),
+        },
+        ScriptedReply::Reasoning {
+            reasoning: "plan".to_owned(),
+            text: "Answer.".to_owned(),
+        },
+    ])
+    .await;
+    write_config(&root, &base_url, "platform_toolsets:\n  api_server: []\n");
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = client();
+
+    let (status, created) = body(
+        client
+            .post(format!("{base}/api/sessions"))
+            .json(&json!({"id": "chat-reasoning-stream", "source": "dashboard"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut response = client
+        .post(format!(
+            "{base}/api/sessions/chat-reasoning-stream/chat/stream"
+        ))
+        .header("Idempotency-Key", "dash-reasoning-stream")
+        .json(&json!({"message": "Hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    let events = parse_sse(&seen);
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(names.contains(&"reasoning.delta"), "{names:?}\n{seen}");
+    let reasoning = events
+        .iter()
+        .find(|(name, _)| name == "reasoning.delta")
+        .map(|(_, data)| data.clone())
+        .unwrap();
+    assert_eq!(reasoning["text"], "plan", "{reasoning}");
+    let assistant_delta = events
+        .iter()
+        .find(|(name, _)| name == "assistant.delta")
+        .map(|(_, data)| data.clone())
+        .unwrap();
+    assert_eq!(assistant_delta["delta"], "Answer.");
+
+    let response = client
+        .post(format!("{base}/v1/runs"))
+        .bearer_auth("synthetic-gateway-key-32-characters")
+        .json(&json!({"input": "Hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let accepted: Value = response.json().await.unwrap();
+    let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+    let mut events_response = client
+        .get(format!("{base}/v1/runs/{run_id}/events"))
+        .bearer_auth("synthetic-gateway-key-32-characters")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events_response.status(), StatusCode::OK);
+    let mut events_seen = String::new();
+    read_to_end(&mut events_response, &mut events_seen).await;
+    let run_events: Vec<Value> = events_seen
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect();
+    let reasoning_event = run_events
+        .iter()
+        .find(|event| event["event"] == "reasoning.delta")
+        .unwrap_or_else(|| panic!("reasoning.delta missing from {events_seen}"));
+    assert_eq!(reasoning_event["event"], "reasoning.delta");
+    assert_eq!(reasoning_event["text"], "plan");
+    assert!(
+        run_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "{events_seen}"
+    );
+
+    // Display off hides the reasoning channel on both surfaces.
+    write_config(
+        &root,
+        &base_url,
+        "platform_toolsets:\n  api_server: []\ndisplay:\n  show_reasoning: false\n",
+    );
+    let (status, created) = body(
+        client
+            .post(format!("{base}/api/sessions"))
+            .json(&json!({"id": "chat-reasoning-off", "source": "dashboard"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut response = client
+        .post(format!(
+            "{base}/api/sessions/chat-reasoning-off/chat/stream"
+        ))
+        .header("Idempotency-Key", "dash-reasoning-off")
+        .json(&json!({"message": "Hi"}))
+        .send()
+        .await
+        .unwrap();
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    assert!(
+        parse_sse(&seen)
+            .iter()
+            .all(|(name, _)| name != "reasoning.delta"),
+        "{seen}"
+    );
+    let response = client
+        .post(format!("{base}/v1/runs"))
+        .bearer_auth("synthetic-gateway-key-32-characters")
+        .json(&json!({"input": "Hi"}))
+        .send()
+        .await
+        .unwrap();
+    let accepted: Value = response.json().await.unwrap();
+    let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+    let mut events_response = client
+        .get(format!("{base}/v1/runs/{run_id}/events"))
+        .bearer_auth("synthetic-gateway-key-32-characters")
+        .send()
+        .await
+        .unwrap();
+    let mut events_seen = String::new();
+    read_to_end(&mut events_response, &mut events_seen).await;
+    assert!(
+        !events_seen.contains("\"reasoning.delta\""),
+        "{events_seen}"
+    );
 }

@@ -968,6 +968,10 @@ pub enum RequestTag {
     ConfigSetTheme {
         theme: String,
     },
+    ConfigGetReasoning,
+    ConfigSetReasoning {
+        value: String,
+    },
     ConfigGetSkin,
     ConfigSetSkin {
         skin: String,
@@ -1121,6 +1125,8 @@ pub struct App {
     pub session_info: SessionInfo,
     pub transcript: Vec<TranscriptEntry>,
     pub(crate) reasoning_by_entry: BTreeMap<usize, String>,
+    /// `display.reasoning_full`: show complete reasoning blocks instead of the 10-line clamp.
+    pub reasoning_full: bool,
     pub streaming: Option<StreamingTurn>,
     pub running: bool,
     pub turn_outcome: Option<TurnOutcome>,
@@ -1232,6 +1238,7 @@ impl App {
             session_info: SessionInfo::default(),
             transcript: Vec::new(),
             reasoning_by_entry: BTreeMap::new(),
+            reasoning_full: false,
             streaming: None,
             running: false,
             turn_outcome: None,
@@ -1851,6 +1858,11 @@ impl App {
             tag: RequestTag::ConfigGetTheme,
             method: "config.get".to_owned(),
             params: json!({ "key": "theme" }),
+        });
+        effects.push(Effect::Request {
+            tag: RequestTag::ConfigGetReasoning,
+            method: "config.get".to_owned(),
+            params: json!({ "key": "reasoning" }),
         });
         if self.battery_enabled {
             self.last_battery_poll_ms = Some(now_ms);
@@ -2849,8 +2861,10 @@ impl App {
                         {
                             let wrapped = json!({ "messages": messages });
                             let history = parse_session_history(&wrapped);
-                            self.transcript = transcript_from_messages(&history.messages);
-                            self.reasoning_by_entry.clear();
+                            let (transcript, reasoning) =
+                                transcript_with_reasoning(&history.messages);
+                            self.transcript = transcript;
+                            self.reasoning_by_entry = reasoning;
                             if let Some(info) = value.get("info") {
                                 self.merge_session_info(SessionInfo::from_value(info));
                             }
@@ -3697,6 +3711,42 @@ impl App {
                     }
                 }
             }
+            RequestTag::ConfigGetReasoning => match result {
+                Ok(value) => {
+                    if let Some(full) = value
+                        .get("reasoning_full")
+                        .or_else(|| value.get("full"))
+                        .and_then(Value::as_bool)
+                    {
+                        self.reasoning_full = full;
+                    }
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            RequestTag::ConfigSetReasoning { value } => match result {
+                Ok(_) => {
+                    if value == "full" {
+                        self.reasoning_full = true;
+                    } else if value == "clamp" {
+                        self.reasoning_full = false;
+                    }
+                    let label = if matches!(value.as_str(), "full" | "clamp") {
+                        "detail"
+                    } else {
+                        "display"
+                    };
+                    let notice = format!("Reasoning {label}: {value}");
+                    self.set_notice(notice.clone());
+                    self.append_system(notice);
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("config.set reasoning failed: {error}"));
+                    self.set_notice("Reasoning update failed");
+                    Vec::new()
+                }
+            },
             RequestTag::ConfigGetTheme => match result {
                 Ok(value) => {
                     self.theme_sync_available = true;
@@ -4188,8 +4238,9 @@ impl App {
             // Keep whatever title came back; `/new [title]` is reflected by the
             // gateway when it assigns one, otherwise the footer falls back to id.
         }
-        self.transcript = transcript_from_messages(&created.messages);
-        self.reasoning_by_entry.clear();
+        let (transcript, reasoning) = transcript_with_reasoning(&created.messages);
+        self.transcript = transcript;
+        self.reasoning_by_entry = reasoning;
         self.streaming = None;
         self.running = false;
         self.turn_outcome = None;
@@ -4284,8 +4335,9 @@ impl App {
         self.session_id = Some(sid.clone());
         self.recovery_target = Some(sid.clone());
         self.merge_session_info(snapshot.info);
-        self.transcript = transcript_from_messages(&snapshot.messages);
-        self.reasoning_by_entry.clear();
+        let (transcript, reasoning) = transcript_with_reasoning(&snapshot.messages);
+        self.transcript = transcript;
+        self.reasoning_by_entry = reasoning;
         self.streaming = None;
         self.running = was_running;
         self.turn_outcome = None;
@@ -6647,6 +6699,34 @@ impl App {
         let mut parts = body.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or_default().to_ascii_lowercase();
         let args = parts.next().unwrap_or_default().trim().to_owned();
+        if command == "reasoning" && !args.is_empty() {
+            let word = match args.to_ascii_lowercase().as_str() {
+                "show" | "on" => Some("show"),
+                "hide" | "off" => Some("hide"),
+                "full" | "all" => Some("full"),
+                "clamp" | "collapse" | "short" => Some("clamp"),
+                _ => None,
+            };
+            if let Some(word) = word {
+                let mut params = json!({ "key": "reasoning", "value": word });
+                if let Some(session_id) = self.session_id.as_deref() {
+                    params["session_id"] = json!(session_id);
+                }
+                let label = if matches!(word, "full" | "clamp") {
+                    "detail"
+                } else {
+                    "display"
+                };
+                self.set_notice(format!("Setting reasoning {label}: {word}…"));
+                return vec![Effect::Request {
+                    tag: RequestTag::ConfigSetReasoning {
+                        value: word.to_owned(),
+                    },
+                    method: "config.set".to_owned(),
+                    params,
+                }];
+            }
+        }
         match command.as_str() {
             "help" => {
                 self.append_system(self.help_text());
@@ -7847,7 +7927,14 @@ impl ValueUi {
 fn transcript_from_messages(
     messages: &[crate::protocol::TranscriptMessage],
 ) -> Vec<TranscriptEntry> {
+    transcript_with_reasoning(messages).0
+}
+
+fn transcript_with_reasoning(
+    messages: &[crate::protocol::TranscriptMessage],
+) -> (Vec<TranscriptEntry>, BTreeMap<usize, String>) {
     let mut out = Vec::new();
+    let mut reasoning_by_entry = BTreeMap::new();
     for message in messages {
         match message.role.as_str() {
             "user" => {
@@ -7856,7 +7943,12 @@ fn transcript_from_messages(
                 }
             }
             "assistant" => {
-                if !message.text.trim().is_empty() {
+                let reasoning = message.reasoning.trim();
+                if !message.text.trim().is_empty() || !reasoning.is_empty() {
+                    let index = out.len();
+                    if !reasoning.is_empty() {
+                        reasoning_by_entry.insert(index, reasoning.to_owned());
+                    }
                     out.push(TranscriptEntry {
                         role: Role::Assistant,
                         text: message.text.clone(),
@@ -7900,7 +7992,7 @@ fn transcript_from_messages(
             }
         }
     }
-    out
+    (out, reasoning_by_entry)
 }
 
 fn markdown_transcript(

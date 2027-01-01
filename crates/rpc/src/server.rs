@@ -4198,6 +4198,32 @@ impl RpcServer {
                     let label = if value.is_empty() { "default" } else { &value };
                     return exec(format!("Reasoning effort: {label}"));
                 }
+                let word = trimmed.to_ascii_lowercase();
+                if matches!(
+                    word.as_str(),
+                    "show"
+                        | "on"
+                        | "hide"
+                        | "off"
+                        | "full"
+                        | "all"
+                        | "clamp"
+                        | "collapse"
+                        | "short"
+                ) {
+                    let mut params = Map::new();
+                    params.insert("key".to_owned(), json!("reasoning"));
+                    params.insert("value".to_owned(), json!(word));
+                    if let Some(session) = live.as_ref() {
+                        params.insert("session_id".to_owned(), json!(session.id));
+                    }
+                    let result = self.config_set(&params).await?;
+                    let reported = result
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or(word.as_str());
+                    return exec(format!("Reasoning display set to {reported}"));
+                }
                 let session = require_live()?;
                 let value = self.apply_reasoning_change(&session, trimmed).await?;
                 exec(format!("Reasoning effort set to {value}"))
@@ -7245,6 +7271,7 @@ impl RpcServer {
                     "key": "reasoning",
                     "value": value,
                     "display": if show { "show" } else { "hide" },
+                    "reasoning_full": self.profile_reasoning_display().reasoning_full,
                 }))
             }
             "show_reasoning" => {
@@ -9771,15 +9798,34 @@ pub(crate) fn project_messages(messages: &[Message]) -> Vec<Value> {
             Message::User { content } => {
                 projected.push(json!({ "role": "user", "text": content }));
             }
-            Message::Assistant { content, .. } => {
-                projected.push(json!({ "role": "assistant", "text": content }));
+            Message::Assistant { content, reasoning } => {
+                let mut row = Map::new();
+                row.insert("role".to_owned(), json!("assistant"));
+                row.insert("text".to_owned(), json!(content));
+                let readable = hermes_contracts::reasoning::reasoning_text(reasoning);
+                if !readable.trim().is_empty() {
+                    row.insert("reasoning".to_owned(), json!(readable));
+                }
+                projected.push(Value::Object(row));
             }
-            Message::AssistantToolCalls { calls, content, .. } => {
+            Message::AssistantToolCalls {
+                calls,
+                content,
+                reasoning,
+            } => {
                 for call in calls {
                     tool_calls.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
                 }
-                if let Some(content) = content.as_deref().filter(|text| !text.trim().is_empty()) {
-                    projected.push(json!({ "role": "assistant", "text": content }));
+                let readable = hermes_contracts::reasoning::reasoning_text(reasoning);
+                let content = content.as_deref().unwrap_or_default();
+                if !content.trim().is_empty() || !readable.trim().is_empty() {
+                    let mut row = Map::new();
+                    row.insert("role".to_owned(), json!("assistant"));
+                    row.insert("text".to_owned(), json!(content));
+                    if !readable.trim().is_empty() {
+                        row.insert("reasoning".to_owned(), json!(readable));
+                    }
+                    projected.push(Value::Object(row));
                 }
             }
             Message::Tool {
@@ -10930,5 +10976,45 @@ mod enabled_toolset_tests {
         assert!(!enabled.contains(&"web".to_owned()));
         assert!(enabled.contains(&"todo".to_owned()));
         assert!(enabled.contains(&"memory".to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_projection_tests {
+    use super::project_messages;
+    use hermes_contracts::Message;
+    use serde_json::json;
+
+    #[test]
+    fn project_messages_forwards_readable_reasoning_and_skips_opaque_bytes() {
+        let messages = vec![
+            Message::User {
+                content: "question".to_owned(),
+            },
+            Message::Assistant {
+                content: "answer".to_owned(),
+                reasoning: vec![
+                    json!({"type": "thinking", "thinking": "readable plan", "signature": "sig"}),
+                    json!({"type": "redacted_thinking", "data": "opaque"}),
+                ],
+            },
+            Message::AssistantToolCalls {
+                calls: Vec::new(),
+                content: None,
+                reasoning: vec![json!({"type": "thinking", "thinking": "tool plan"})],
+            },
+            Message::Assistant {
+                content: "plain".to_owned(),
+                reasoning: Vec::new(),
+            },
+        ];
+        let projected = project_messages(&messages);
+        assert_eq!(projected[1]["role"], "assistant");
+        assert_eq!(projected[1]["text"], "answer");
+        assert_eq!(projected[1]["reasoning"], "readable plan");
+        assert_eq!(projected[2]["text"], "");
+        assert_eq!(projected[2]["reasoning"], "tool plan");
+        assert!(projected[3].get("reasoning").is_none(), "{}", projected[3]);
+        assert_eq!(projected.len(), 4);
     }
 }

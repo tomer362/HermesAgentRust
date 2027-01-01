@@ -149,6 +149,8 @@ pub fn render(
     limit: u64,
     expanded: bool,
     profile_root: &std::path::Path,
+    prompt_cache: Option<&Value>,
+    now: f64,
 ) -> Vec<String> {
     let skills = context::skills_block(prompt);
     let memory = memory.unwrap_or("");
@@ -178,6 +180,11 @@ pub fn render(
         lines.push(format!("  {row}"));
     }
     lines.push(format!("  {}", render_summary_line(&payload)));
+    if let Some(cache_line) =
+        hermes_providers::prompt_cache_lifecycle::clock::render_prompt_cache_line(prompt_cache, now)
+    {
+        lines.push(format!("  {cache_line}"));
+    }
     if expanded {
         let toolsets = toolset_rows(definitions);
         if !toolsets.is_empty() {
@@ -227,4 +234,56 @@ pub fn render(
         lines.push("  Use /context all for per-skill and per-toolset costs.".to_owned());
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_provider_cache_clock_line_after_the_summary() {
+        let now = 10_000.0;
+        let cache = json!({
+            "confidence": "declared",
+            "reason": "openai_spec_30m",
+            "tier": "30m",
+            "estimated_until": now + 900.0,
+            "guaranteed_until": now + 600.0,
+        });
+        let lines = render(
+            Some("model"),
+            "<available_skills></available_skills>",
+            None,
+            &[],
+            &[],
+            100_000,
+            false,
+            std::path::Path::new("."),
+            Some(&cache),
+            now,
+        );
+        let summary = lines
+            .iter()
+            .position(|line| line.contains("Context window estimate"));
+        assert!(summary.is_some());
+        let cache_line = lines
+            .iter()
+            .position(|line| line.contains("Prompt cache: warm until"))
+            .expect("cache line rendered");
+        assert!(lines[cache_line].starts_with("  Prompt cache: warm until"));
+        assert!(cache_line > summary.unwrap());
+        let none = render(
+            Some("model"),
+            "",
+            None,
+            &[],
+            &[],
+            100_000,
+            false,
+            std::path::Path::new("."),
+            None,
+            now,
+        );
+        assert!(none.iter().all(|line| !line.contains("Prompt cache:")));
+    }
 }

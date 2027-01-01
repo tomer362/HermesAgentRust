@@ -1460,7 +1460,10 @@ impl ProfileBackend {
                 ..hermes_runtime::reliability::EmptyResponsePolicy::upstream()
             },
             ..ReliabilityPolicy::default()
-        };
+        }
+        .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(
+            &self.profile_root,
+        ));
         if let Some(prompt) = request.prompts.as_ref() {
             mcp_context.set_clarify(Arc::new(ClientClarifyPrompt {
                 prompt: Arc::clone(prompt),
