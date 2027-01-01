@@ -271,9 +271,8 @@ impl SttAudioProcessor for FfmpegSttAudioProcessor {
         std::fs::create_dir_all(output_dir)
             .map_err(|error| format!("failed to create STT segment directory: {error}"))?;
         let target = target_seconds.max(1.0);
-        let pattern = output_dir.join("part%03d.m4a");
         let template = format!(
-            "{} -y -loglevel error -i {{input_path}} -vn -c copy -f segment -segment_time {:.3} -reset_timestamps 1 {{pattern}}",
+            "{} -y -loglevel error -i {{input_path}} -vn -c copy -f segment -segment_time {:.3} -reset_timestamps 1 {{output_dir}}/part%03d.m4a",
             Self::ffmpeg(profile),
             target
         );
@@ -281,7 +280,7 @@ impl SttAudioProcessor for FfmpegSttAudioProcessor {
             &template,
             &placeholder_map(&[
                 ("input_path", input.display().to_string()),
-                ("pattern", pattern.display().to_string()),
+                ("output_dir", output_dir.display().to_string()),
             ]),
             None,
         )?;
