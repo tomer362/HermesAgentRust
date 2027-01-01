@@ -4,7 +4,8 @@
 //! Upstream drives the external `cua-driver` MCP binary. This slice keeps the model-facing
 //! schema, hard-block rules (destructive key combos / typed shell patterns / foreground-only
 //! `bring_to_front`), approval scope metadata and backend trait. The cua-driver stdio MCP
-//! transport lives in [`mcp`], runtime contract/manifest resolution in [`driver`], and
+//! transport lives in [`mcp`], pure AX-tree parsing in [`parse`], runtime contract/manifest
+//! resolution in [`driver`], private embedded daemon lifecycle in [`daemon`] and
 //! permission/TCC capability checks in [`permissions`]; the default `ComputerUse::new` still
 //! fails closed with an injectable backend (tests/hosts inject `CuaDriverMcpBackend` or a fake).
 
@@ -17,6 +18,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod driver;
 pub mod mcp;
+pub mod parse;
 pub mod permissions;
 
 use hermes_config::browser::ComputerUseSettings;
@@ -55,6 +57,10 @@ pub struct UIElement {
     pub pid: i64,
     #[serde(default)]
     pub window_id: i64,
+    /// Opaque per-snapshot handle from cua-driver, passed alongside `index` for explicit
+    /// stale-detection (None on older drivers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,11 +616,21 @@ pub fn approval_request(args: &Value) -> Option<(String, String)> {
     Some((description, rule))
 }
 
+const SCREENSHOT_DEDUP_MAX_STREAK: u8 = 2;
+
+#[derive(Clone, Debug)]
+struct ScreenshotDedupState {
+    digest: String,
+    target: (String, String),
+    streak: u8,
+}
+
 pub struct ComputerUse {
     profile: std::path::PathBuf,
     backend: std::sync::Arc<dyn ComputerUseBackend>,
     last_app: Mutex<Option<String>>,
     started: AtomicBool,
+    screenshot_dedup: Mutex<Option<ScreenshotDedupState>>,
 }
 
 impl ComputerUse {
@@ -629,6 +645,7 @@ impl ComputerUse {
             backend: std::sync::Arc::new(UnavailableBackend),
             last_app: Mutex::new(None),
             started: AtomicBool::new(false),
+            screenshot_dedup: Mutex::new(None),
         }
     }
 
@@ -638,6 +655,7 @@ impl ComputerUse {
             backend,
             last_app: Mutex::new(None),
             started: AtomicBool::new(false),
+            screenshot_dedup: Mutex::new(None),
         }
     }
 
@@ -649,6 +667,19 @@ impl ComputerUse {
         self.backend = backend;
         self.started.store(false, Ordering::Relaxed);
         *self.last_app.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .screenshot_dedup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Forget the screenshot-dedup cache (compaction/session-release boundary: the next
+    /// capture must deliver pixels again because the prior frame may have been evicted).
+    pub fn reset_screenshot_dedup(&self) {
+        *self
+            .screenshot_dedup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn available(_profile: &Path) -> bool {
@@ -708,6 +739,88 @@ impl ComputerUse {
         }))
     }
 
+    /// Capture→act→capture loops on a static screen resend the same image every step. Hash
+    /// mime+base64; when the next capture of the SAME target has identical bytes, return the
+    /// fresh text metadata with `screen_unchanged: true` and omit the image, bounded by
+    /// [`SCREENSHOT_DEDUP_MAX_STREAK`] so full pixels are re-delivered before context
+    /// compaction could evict the prior frame.
+    fn apply_screenshot_dedup(&self, value: Value) -> Value {
+        let Some(object) = value.as_object() else {
+            return value;
+        };
+        let Some(b64) = object
+            .get("screenshot_b64")
+            .and_then(Value::as_str)
+            .filter(|b64| !b64.is_empty())
+        else {
+            return value;
+        };
+        let mime = object
+            .get("image_mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let target = (
+            object
+                .get("app")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            object
+                .get("window_title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        );
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(mime.as_bytes());
+        hasher.update(b":");
+        hasher.update(b64.as_bytes());
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let omit = {
+            let mut state = self
+                .screenshot_dedup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match state.as_mut() {
+                Some(current)
+                    if current.digest == digest
+                        && current.target == target
+                        && current.streak < SCREENSHOT_DEDUP_MAX_STREAK =>
+                {
+                    current.streak += 1;
+                    true
+                }
+                _ => {
+                    *state = Some(ScreenshotDedupState {
+                        digest,
+                        target,
+                        streak: 0,
+                    });
+                    false
+                }
+            }
+        };
+        if !omit {
+            return value;
+        }
+        let mut object = object.clone();
+        object.remove("screenshot_b64");
+        object.remove("screenshot_data_url");
+        object.insert("screen_unchanged".to_owned(), json!(true));
+        let note = "screen unchanged since the previous capture — image omitted to save context; the previous capture's screenshot/analysis still shows the current state. Element indices below are fresh and remain the preferred way to act.";
+        let merged = match object.get("note").and_then(Value::as_str) {
+            Some(existing) if !existing.is_empty() => format!("{existing} {note}"),
+            _ => note.to_owned(),
+        };
+        object.insert("note".to_owned(), json!(merged));
+        Value::Object(object)
+    }
+
     pub fn invoke(&self, arguments: &Value) -> String {
         let action = arguments
             .get("action")
@@ -762,6 +875,11 @@ impl ComputerUse {
         let result = self.dispatch(&action, arguments);
         match result {
             Ok(value) => {
+                let value = if action == "capture" {
+                    self.apply_screenshot_dedup(value)
+                } else {
+                    value
+                };
                 if arguments.get("capture_after").and_then(Value::as_bool) == Some(true)
                     && is_destructive_action(&action)
                     && let Some(mut object) = value.as_object().cloned()
@@ -777,10 +895,11 @@ impl ComputerUse {
                         None,
                         None,
                     ) {
-                        object.insert(
-                            "capture_after".to_owned(),
-                            capture_value(capture, self.settings().capture_after_mode.as_str()),
-                        );
+                        let capture_json = self.apply_screenshot_dedup(capture_value(
+                            capture,
+                            self.settings().capture_after_mode.as_str(),
+                        ));
+                        object.insert("capture_after".to_owned(), capture_json);
                     }
                     return Value::Object(object).to_string();
                 }
@@ -1168,6 +1287,7 @@ mod tests {
                     app: "FakeApp".to_owned(),
                     pid: 1,
                     window_id: 1,
+                    element_token: None,
                 }]),
         );
         let tool = ComputerUse::with_backend(temp.path(), backend.clone());
@@ -1203,6 +1323,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mismatch["code"], "input_target_mismatch");
+    }
+
+    #[test]
+    fn screenshot_dedup_omits_repeated_frame_bounded_by_streak_and_resets() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = std::sync::Arc::new(
+            FakeComputerUseBackend::new()
+                .with_capture("iVBORw0KGgo=")
+                .with_elements(vec![UIElement {
+                    index: 1,
+                    role: "AXButton".to_owned(),
+                    label: "OK".to_owned(),
+                    bounds: [0, 0, 10, 10],
+                    app: "FakeApp".to_owned(),
+                    pid: 1,
+                    window_id: 1,
+                    element_token: None,
+                }]),
+        );
+        let tool = ComputerUse::with_backend(temp.path(), backend);
+        let capture = || -> Value {
+            serde_json::from_str(
+                &tool.invoke(&json!({"action": "capture", "mode": "som", "app": "FakeApp"})),
+            )
+            .unwrap()
+        };
+        let first = capture();
+        assert!(first["screenshot_b64"].is_string(), "{first}");
+        assert!(first.get("screen_unchanged").is_none());
+        for _ in 1..=SCREENSHOT_DEDUP_MAX_STREAK {
+            let repeated = capture();
+            assert_eq!(repeated["screen_unchanged"], true, "{repeated}");
+            assert!(repeated.get("screenshot_b64").is_none(), "{repeated}");
+            assert!(repeated.get("screenshot_data_url").is_none(), "{repeated}");
+            assert_eq!(repeated["element_count"], 1);
+            assert!(repeated["elements"].is_array());
+            assert!(
+                repeated["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("screen unchanged"),
+                "{repeated}"
+            );
+        }
+        // Streak exhausted: pixels are delivered again and state resets.
+        let refreshed = capture();
+        assert!(refreshed["screenshot_b64"].is_string(), "{refreshed}");
+        assert!(refreshed.get("screen_unchanged").is_none());
+        // Explicit reset (compaction boundary) also forces pixels to be delivered.
+        let repeated = capture();
+        assert_eq!(repeated["screen_unchanged"], true, "{repeated}");
+        tool.reset_screenshot_dedup();
+        let after_reset = capture();
+        assert!(after_reset["screenshot_b64"].is_string(), "{after_reset}");
     }
 
     #[test]

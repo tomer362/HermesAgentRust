@@ -6,12 +6,15 @@
 //! identity validation, and `cua-driver status` socket liveness probes. Spawning the daemon is
 //! left to hosts; every external probe goes through the injectable [`DriverRunner`].
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::computer_use::driver::{CUA_DRIVER_BUNDLE_ID, DriverRunner};
+use crate::computer_use::driver::{CUA_DRIVER_BUNDLE_ID, DriverRunner, sanitized_cua_env};
 
 pub const CUA_DRIVER_TEAM_IDS: [&str; 2] = ["4YEC26S9KF", "YCK386LBJ7"];
 
@@ -252,6 +255,441 @@ pub fn daemon_units_json(units: &[DaemonUnit]) -> Value {
     )
 }
 
+/// Injectable process handle for the private embedded daemon. Production wraps
+/// `std::process::Child`; tests return a scripted fake so no daemon is ever spawned.
+pub trait DaemonProcess: Send + Sync {
+    fn poll(&self) -> Option<i32>;
+    fn terminate(&self) -> Result<(), String>;
+    fn kill(&self) -> Result<(), String>;
+    fn stderr_tail(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Injectable spawner for the private embedded daemon.
+pub trait DaemonSpawner: Send + Sync {
+    fn spawn(
+        &self,
+        command: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Arc<dyn DaemonProcess>, String>;
+}
+
+struct SystemDaemonProcess {
+    pid: u32,
+    child: Mutex<Child>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl DaemonProcess for SystemDaemonProcess {
+    fn poll(&self) -> Option<i32> {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
+    fn terminate(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            // Negative pid targets the process group created by the spawner.
+            let status = Command::new("kill")
+                .arg("-TERM")
+                .arg(format!("-{}", self.pid))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|error| format!("could not terminate daemon pid {}: {error}", self.pid))?;
+            if status.success() {
+                Ok(())
+            } else {
+                self.kill()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.kill()
+        }
+    }
+
+    fn kill(&self) -> Result<(), String> {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match child.kill() {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(format!("could not kill daemon pid {}: {error}", self.pid)),
+        }
+    }
+
+    fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Production daemon spawner: new process group on Unix, sanitized env, stderr tail drained
+/// into a bounded deque for startup diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemDaemonSpawner;
+
+impl DaemonSpawner for SystemDaemonSpawner {
+    fn spawn(
+        &self,
+        command: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Arc<dyn DaemonProcess>, String> {
+        let Some(program) = command.first() else {
+            return Err("daemon command is empty".to_owned());
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(&command[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .env_clear();
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| format!("failed to spawn {program}: {error}"))?;
+        let pid = child.id();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&tail);
+            std::thread::spawn(move || {
+                use std::io::BufRead as _;
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let text = line.trim().to_owned();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let mut tail = tail.lock().unwrap_or_else(|p| p.into_inner());
+                    if tail.len() >= 20 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(text);
+                }
+            });
+        }
+        Ok(Arc::new(SystemDaemonProcess {
+            pid,
+            child: Mutex::new(child),
+            stderr_tail: tail,
+        }))
+    }
+}
+
+/// Configuration for one private embedded cua-driver daemon (upstream `_EmbeddedCuaDaemon`).
+#[derive(Clone, Debug)]
+pub struct EmbeddedDaemonConfig {
+    pub driver_cmd: PathBuf,
+    pub permission_mode: String,
+    pub socket_path: PathBuf,
+    pub capability_manifest: Option<PathBuf>,
+    pub manifest_applies: bool,
+    pub platform: String,
+    pub app_path: Option<PathBuf>,
+    /// Resolved MCP invocation args (`cua-driver manifest`'s `mcp_invocation.args`); the proxy
+    /// invocation appends `--embedded --socket <socket>`.
+    pub mcp_args: Vec<String>,
+}
+
+impl EmbeddedDaemonConfig {
+    /// Default per-process socket path (`~tmp/hermes-cua-<token>.sock`, named pipe on Windows).
+    pub fn default_socket_path() -> PathBuf {
+        let token = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\hermes-cua-{token}"))
+        } else {
+            std::env::temp_dir().join(format!("hc-{token}.sock"))
+        }
+    }
+
+    pub fn new(
+        driver_cmd: PathBuf,
+        permission_mode: &str,
+        capability_manifest: Option<PathBuf>,
+        manifest_applies: bool,
+        platform: &str,
+        app_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if !matches!(permission_mode, "unrestricted" | "bounded") {
+            return Err(
+                "embedded permission override supports unrestricted or bounded only".to_owned(),
+            );
+        }
+        let capability_manifest = capability_manifest
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| {
+                let expanded = if let Some(rest) = path.to_string_lossy().strip_prefix("~/")
+                    && let Some(home) =
+                        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+                {
+                    PathBuf::from(home).join(rest)
+                } else {
+                    path
+                };
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&expanded))
+                        .unwrap_or(expanded)
+                }
+            });
+        if capability_manifest.is_none() && permission_mode == "bounded" {
+            return Err(
+                "bounded permission mode requires computer_use.capability_manifest".to_owned(),
+            );
+        }
+        if let Some(manifest) = &capability_manifest
+            && !manifest.is_file()
+        {
+            return Err(format!(
+                "capability manifest not found: {}",
+                manifest.display()
+            ));
+        }
+        Ok(Self {
+            driver_cmd,
+            permission_mode: permission_mode.to_owned(),
+            socket_path: Self::default_socket_path(),
+            capability_manifest,
+            manifest_applies,
+            platform: platform.to_owned(),
+            app_path,
+            mcp_args: Vec::new(),
+        })
+    }
+
+    pub fn with_socket_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.socket_path = path.into();
+        self
+    }
+
+    pub fn with_mcp_args(mut self, args: Vec<String>) -> Self {
+        self.mcp_args = args;
+        self
+    }
+}
+
+/// Private embedded daemon lifecycle: spawn argv/env, readiness polling through `cua-driver
+/// status --socket`, MCP proxy invocation, and graceful-stop/kill/socket-reap cleanup.
+pub struct EmbeddedDaemon {
+    config: EmbeddedDaemonConfig,
+    process: Option<Arc<dyn DaemonProcess>>,
+    owns_runtime: bool,
+    running: bool,
+}
+
+impl EmbeddedDaemon {
+    pub fn new(config: EmbeddedDaemonConfig) -> Self {
+        Self {
+            config,
+            process: None,
+            owns_runtime: false,
+            running: false,
+        }
+    }
+
+    pub fn config(&self) -> &EmbeddedDaemonConfig {
+        &self.config
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.config.socket_path
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Child environment: sanitized driver env + immutable permission mode (and explicit
+    /// approval bypass only for `unrestricted`).
+    pub fn child_env(&self) -> BTreeMap<String, String> {
+        let mut env = sanitized_cua_env();
+        env.insert(
+            "CUA_DRIVER_PERMISSION_MODE".to_owned(),
+            self.config.permission_mode.clone(),
+        );
+        if self.config.permission_mode == "unrestricted" {
+            env.insert(
+                "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS".to_owned(),
+                "1".to_owned(),
+            );
+        }
+        env
+    }
+
+    pub fn serve_args(&self) -> Result<Vec<String>, String> {
+        build_embedded_serve_args(
+            &self.config.permission_mode,
+            &self.config.socket_path.to_string_lossy(),
+            self.config.capability_manifest.as_deref(),
+            self.config.manifest_applies,
+        )
+    }
+
+    pub fn spawn_command(&self) -> Result<Vec<String>, String> {
+        let args = self.serve_args()?;
+        embedded_daemon_spawn_command(
+            &self.config.driver_cmd,
+            &args,
+            &self.config.platform,
+            self.config.app_path.as_deref(),
+        )
+    }
+
+    fn driver_command_string(&self) -> String {
+        self.config.driver_cmd.to_string_lossy().into_owned()
+    }
+
+    /// Start the daemon and wait for its socket to accept connections. `attempts` bounds the
+    /// readiness polls (production passes 150 ≈ 15s; tests pass a small count with a no-op
+    /// sleep). A process that exits during startup fails immediately with its stderr tail.
+    pub fn start_with(
+        &mut self,
+        spawner: &dyn DaemonSpawner,
+        runner: &dyn DriverRunner,
+        sleep: &dyn Fn(Duration),
+        attempts: usize,
+    ) -> Result<(), String> {
+        if self.running {
+            return Ok(());
+        }
+        let command = self.spawn_command()?;
+        let env = self.child_env();
+        let process = spawner.spawn(&command, &env)?;
+        self.process = Some(Arc::clone(&process));
+        self.owns_runtime = true;
+        let driver_cmd = self.driver_command_string();
+        let socket = self.config.socket_path.to_string_lossy().into_owned();
+        for _ in 0..attempts.max(1) {
+            if let Some(code) = process.poll()
+                && !(self.config.platform == "darwin" && code == 0)
+            {
+                let tail = process.stderr_tail().join("; ");
+                self.process = None;
+                self.owns_runtime = false;
+                return Err(format!(
+                    "embedded cua-driver exited during startup: {}",
+                    if tail.is_empty() {
+                        "no diagnostic output".to_owned()
+                    } else {
+                        tail
+                    }
+                ));
+            }
+            if cua_daemon_listening(runner, &driver_cmd, Some(&socket)) == Some(true) {
+                self.running = true;
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100));
+        }
+        let _ = self.stop_with(runner, sleep, 1);
+        Err("embedded cua-driver startup timed out: daemon did not become ready".to_owned())
+    }
+
+    /// Production [`Self::start_with`] using the system spawner/runner and 100ms polls.
+    pub fn start(&mut self) -> Result<(), String> {
+        let spawner = SystemDaemonSpawner;
+        let runner = crate::computer_use::driver::SystemDriverRunner;
+        self.start_with(&spawner, &runner, &std::thread::sleep, 150)
+    }
+
+    /// MCP proxy invocation for the running daemon: the resolved manifest MCP command/args plus
+    /// `--embedded --socket <socket>`.
+    pub fn proxy_invocation(&self) -> Result<(String, Vec<String>), String> {
+        if !self.running {
+            return Err("embedded cua-driver daemon is not running".to_owned());
+        }
+        let mut args = self.config.mcp_args.clone();
+        args.push("--embedded".to_owned());
+        args.push("--socket".to_owned());
+        args.push(self.config.socket_path.to_string_lossy().into_owned());
+        Ok((self.driver_command_string(), args))
+    }
+
+    /// Best-effort `cua-driver stop --socket`, graceful terminate wait (bounded polls), kill
+    /// fallback, then remove the Unix socket file. Idempotent.
+    pub fn stop_with(
+        &mut self,
+        runner: &dyn DriverRunner,
+        sleep: &dyn Fn(Duration),
+        attempts: usize,
+    ) -> Result<(), String> {
+        let process = self.process.take();
+        let owns_runtime = std::mem::take(&mut self.owns_runtime);
+        self.running = false;
+        let driver_cmd = self.driver_command_string();
+        let socket = self.config.socket_path.to_string_lossy().into_owned();
+        let env: Vec<(String, String)> = self.child_env().into_iter().collect();
+        if owns_runtime {
+            let _ = runner.run(
+                &driver_cmd,
+                &["stop", "--socket", &socket],
+                Duration::from_secs(3),
+                &env,
+            );
+        }
+        if let Some(process) = process
+            && process.poll().is_none()
+        {
+            let _ = process.terminate();
+            for _ in 0..attempts.max(1) {
+                if process.poll().is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(100));
+            }
+            if process.poll().is_none() {
+                let _ = process.kill();
+                let _ = process.poll();
+            }
+        }
+        if !self.config.platform.eq_ignore_ascii_case("win32")
+            && !self.config.platform.eq_ignore_ascii_case("windows")
+            && self.config.socket_path.exists()
+        {
+            let _ = std::fs::remove_file(&self.config.socket_path);
+        }
+        Ok(())
+    }
+
+    /// Production [`Self::stop_with`] (5s graceful wait at 100ms polls ≈ 50 attempts).
+    pub fn stop(&mut self) -> Result<(), String> {
+        let runner = crate::computer_use::driver::SystemDriverRunner;
+        self.stop_with(&runner, &std::thread::sleep, 50)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +839,194 @@ mod tests {
             ]
         );
         assert_eq!(mac[6], "serve");
+    }
+
+    #[derive(Default)]
+    struct FakeProcess {
+        poll: Mutex<Option<i32>>,
+        exit_on_terminate: bool,
+        terminated: std::sync::atomic::AtomicBool,
+        killed: std::sync::atomic::AtomicBool,
+        stderr_tail: Vec<String>,
+    }
+
+    impl DaemonProcess for FakeProcess {
+        fn poll(&self) -> Option<i32> {
+            *self.poll.lock().unwrap()
+        }
+
+        fn terminate(&self) -> Result<(), String> {
+            self.terminated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.exit_on_terminate {
+                *self.poll.lock().unwrap() = Some(0);
+            }
+            Ok(())
+        }
+
+        fn kill(&self) -> Result<(), String> {
+            self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+            *self.poll.lock().unwrap() = Some(-9);
+            Ok(())
+        }
+
+        fn stderr_tail(&self) -> Vec<String> {
+            self.stderr_tail.clone()
+        }
+    }
+
+    type SpawnRecord = (Vec<String>, BTreeMap<String, String>);
+
+    struct FakeSpawner {
+        process: Arc<FakeProcess>,
+        spawned: Mutex<Vec<SpawnRecord>>,
+    }
+
+    impl DaemonSpawner for FakeSpawner {
+        fn spawn(
+            &self,
+            command: &[String],
+            env: &BTreeMap<String, String>,
+        ) -> Result<Arc<dyn DaemonProcess>, String> {
+            self.spawned
+                .lock()
+                .unwrap()
+                .push((command.to_vec(), env.clone()));
+            Ok(self.process.clone())
+        }
+    }
+
+    fn temp_socket(temp: &tempfile::TempDir) -> PathBuf {
+        temp.path().join("hc-test.sock")
+    }
+
+    #[test]
+    fn embedded_daemon_spawns_ready_serves_proxy_and_reaps_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp_socket(&temp);
+        let manifest = temp.path().join("manifest.json");
+        std::fs::write(&manifest, "{}").unwrap();
+        let config = EmbeddedDaemonConfig::new(
+            PathBuf::from("/usr/local/bin/cua-driver"),
+            "bounded",
+            Some(manifest.clone()),
+            true,
+            "linux",
+            None,
+        )
+        .unwrap()
+        .with_socket_path(&socket)
+        .with_mcp_args(vec![
+            "mcp".to_owned(),
+            "--socket".to_owned(),
+            "mcp.sock".to_owned(),
+        ]);
+        let process = Arc::new(FakeProcess::default());
+        let spawner = FakeSpawner {
+            process: Arc::clone(&process),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let runner = FakeRunner::new(vec![(vec![], Ok(output(0, "ok", "")))]);
+        let mut daemon = EmbeddedDaemon::new(config);
+        let noop = |_duration: Duration| {};
+        daemon.start_with(&spawner, &runner, &noop, 2).unwrap();
+        assert!(daemon.is_running());
+        {
+            let spawned = spawner.spawned.lock().unwrap();
+            assert_eq!(spawned.len(), 1);
+            let (command, env) = &spawned[0];
+            assert_eq!(command[0], "/usr/local/bin/cua-driver");
+            assert!(command.contains(&"serve".to_owned()));
+            assert!(command.contains(&"--embedded".to_owned()));
+            assert!(command.contains(&"--capability-manifest".to_owned()));
+            assert!(command.contains(&"--approve-capability-manifest".to_owned()));
+            assert_eq!(
+                env.get("CUA_DRIVER_PERMISSION_MODE").map(String::as_str),
+                Some("bounded")
+            );
+            assert!(!env.contains_key("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"));
+            assert_eq!(
+                env.get("CUA_DRIVER_TELEMETRY").map(String::as_str),
+                Some("false")
+            );
+        }
+        let (program, args) = daemon.proxy_invocation().unwrap();
+        assert_eq!(program, "/usr/local/bin/cua-driver");
+        assert_eq!(
+            args,
+            vec![
+                "mcp".to_owned(),
+                "--socket".to_owned(),
+                "mcp.sock".to_owned(),
+                "--embedded".to_owned(),
+                "--socket".to_owned(),
+                socket.to_string_lossy().into_owned(),
+            ]
+        );
+        // Simulate the daemon's socket file so stop reaps it.
+        std::fs::write(&socket, b"sock").unwrap();
+        *process.poll.lock().unwrap() = None;
+        // Poll stays None through the single attempt, so the kill fallback runs.
+        let runner = FakeRunner::new(vec![(vec!["stop"], Ok(output(0, "stopped", "")))]);
+        daemon.stop_with(&runner, &noop, 1).unwrap();
+        assert!(!daemon.is_running());
+        assert!(process.terminated.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(process.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!socket.exists());
+        drop(temp);
+    }
+
+    #[test]
+    fn embedded_daemon_reports_early_exit_and_times_out_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = EmbeddedDaemonConfig::new(
+            PathBuf::from("/usr/local/bin/cua-driver"),
+            "unrestricted",
+            None,
+            false,
+            "linux",
+            None,
+        )
+        .unwrap()
+        .with_socket_path(temp_socket(&temp));
+        let exiting = Arc::new(FakeProcess {
+            poll: Mutex::new(Some(7)),
+            stderr_tail: vec!["boom".to_owned()],
+            ..FakeProcess::default()
+        });
+        let spawner = FakeSpawner {
+            process: Arc::clone(&exiting),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let runner = FakeRunner::new(vec![]);
+        let noop = |_duration: Duration| {};
+        let mut daemon = EmbeddedDaemon::new(config.clone());
+        let error = daemon.start_with(&spawner, &runner, &noop, 2).unwrap_err();
+        assert!(error.contains("exited during startup"), "{error}");
+        assert!(error.contains("boom"), "{error}");
+        assert!(!daemon.is_running());
+
+        let never_ready = Arc::new(FakeProcess::default());
+        let spawner = FakeSpawner {
+            process: Arc::clone(&never_ready),
+            spawned: Mutex::new(Vec::new()),
+        };
+        let runner = FakeRunner::new(vec![
+            (vec!["status"], Ok(output(1, "", "daemon not running"))),
+            (vec!["status"], Ok(output(1, "", "daemon not running"))),
+            (vec!["stop"], Ok(output(0, "", ""))),
+        ]);
+        let mut daemon = EmbeddedDaemon::new(config);
+        let error = daemon.start_with(&spawner, &runner, &noop, 2).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!daemon.is_running());
+        assert!(
+            never_ready
+                .terminated
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(never_ready.killed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(temp);
     }
 
     #[test]

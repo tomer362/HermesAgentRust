@@ -16,7 +16,7 @@ use hermes_tools::computer_use::doctor::{
     DoctorEnvironment, build_doctor_report, render_doctor_text, stdio_transport_opener,
 };
 use hermes_tools::computer_use::driver::{
-    DriverRunner, SystemDriverRunner, resolve_cua_driver_cmd,
+    DriverRunner, SystemDriverRunner, install_cua_driver_with, resolve_cua_driver_cmd,
 };
 use hermes_tools::computer_use::permissions::{
     ComputerUseStatus, TCC_FIELDS, computer_use_status, permission_capabilities,
@@ -256,9 +256,17 @@ pub fn run(profile: &Path, action: Option<ComputerUseAction>) -> Result<()> {
                 bail!("hermes computer-use permissions requires a subcommand: `status` or `grant`.")
             }
         },
-        Some(ComputerUseAction::Install { .. }) => bail!(
-            "hermes computer-use install is not supported by this port yet: the pinned cua-driver package installer is not ported. Install cua-driver yourself and set HERMES_CUA_DRIVER_CMD, or use `hermes tools post-setup cua_driver` to check the install."
-        ),
+        Some(ComputerUseAction::Install { upgrade }) => {
+            let outcome = install_cua_driver_with(profile, &runner, None, upgrade);
+            println!("{}", outcome.message);
+            for hint in &outcome.hints {
+                println!("  {hint}");
+            }
+            if !outcome.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Some(ComputerUseAction::Doctor {
             json,
             include,

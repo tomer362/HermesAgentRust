@@ -160,6 +160,7 @@ async fn computer_use_effect_classes_approval_metadata_and_fake_backend() {
                 app: "FakeApp".to_owned(),
                 pid: 1,
                 window_id: 1,
+                element_token: None,
             }]),
     );
     let tools = Tools::new(false, &[Toolset::COMPUTER_USE], None, &fixture.profile)
