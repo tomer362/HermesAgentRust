@@ -303,6 +303,24 @@ pub fn set_incident_state_at(
     Ok(changed)
 }
 
+/// Mark an incident `alerted` only while it is still open (`detected`/`alerted`). A delivery
+/// ledger retry that finally sends an earlier failure notice refreshes the alert window without
+/// resurrecting an operator `closed` ack or a `resolved` incident (the job recovered before
+/// delivery caught up). Returns whether the row changed.
+pub fn alert_open_incident_at(
+    cron_dir: &Path,
+    id: &str,
+    timestamp: &str,
+) -> Result<bool, AdapterError> {
+    let connection = open(cron_dir)?;
+    let changed = connection.execute(
+        "UPDATE cron_incidents SET state='alerted', alerted_at=?1
+         WHERE id=?2 AND state IN ('detected', 'alerted')",
+        params![timestamp, id],
+    )?;
+    Ok(changed == 1)
+}
+
 /// Upstream `ack_incident`: close an incident; false when missing or already closed.
 pub fn ack_incident(cron_dir: &Path, id: &str) -> Result<bool, AdapterError> {
     set_incident_state(cron_dir, id, "closed")
@@ -410,5 +428,34 @@ mod tests {
             upsert_incident(&cron, "job1", "different", "different", None, None).unwrap();
         assert!(new && other != id);
         assert_eq!(list_incidents(&cron, Some("closed")).unwrap().len(), 1);
+
+        // Retry alerting only books open incidents: detected -> alerted (re-stamping an existing
+        // alert) while resolved and operator-closed rows stay untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let cron = dir.path().join("cron");
+        let (id, _) = upsert_incident(&cron, "job2", "boom", "boom", None, None).unwrap();
+        assert!(alert_open_incident_at(&cron, &id, "2030-01-01T10:00:00Z").unwrap());
+        let inc = get_incident(&cron, &id).unwrap().unwrap();
+        assert_eq!(inc.state, "alerted");
+        assert_eq!(inc.alerted_at.as_deref(), Some("2030-01-01T10:00:00Z"));
+        assert!(alert_open_incident_at(&cron, &id, "2030-01-01T10:05:00Z").unwrap());
+        assert_eq!(
+            get_incident(&cron, &id)
+                .unwrap()
+                .unwrap()
+                .alerted_at
+                .as_deref(),
+            Some("2030-01-01T10:05:00Z")
+        );
+        close_incidents_for_recovered_job(&cron, "job2").unwrap();
+        assert!(!alert_open_incident_at(&cron, &id, "2030-01-01T10:10:00Z").unwrap());
+        let inc = get_incident(&cron, &id).unwrap().unwrap();
+        assert_eq!(inc.state, "resolved");
+        assert_eq!(inc.alerted_at.as_deref(), Some("2030-01-01T10:05:00Z"));
+        let (id2, _) = upsert_incident(&cron, "job3", "boom", "boom", None, None).unwrap();
+        assert!(ack_incident(&cron, &id2).unwrap());
+        assert!(!alert_open_incident_at(&cron, &id2, "2030-01-01T10:10:00Z").unwrap());
+        assert_eq!(get_incident(&cron, &id2).unwrap().unwrap().state, "closed");
+        assert!(!alert_open_incident_at(&cron, "missing", "2030-01-01T10:10:00Z").unwrap());
     }
 }

@@ -13,6 +13,10 @@ use anyhow::{Context, Result};
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const BACKUPS: usize = 3;
+/// Upstream errors.log handler: WARNING+ records from every logger (including gateway-owned
+/// loggers), fixed 2 MiB / 2 backups independent of `logging.*`.
+const ERRORS_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const ERRORS_BACKUPS: usize = 2;
 
 fn rotated(path: &Path, generation: usize) -> PathBuf {
     PathBuf::from(format!("{}.{generation}", path.display()))
@@ -27,6 +31,20 @@ fn rotate(path: &Path, backups: usize) -> Result<()> {
         }
     }
     fs::rename(path, rotated(path, 1)).with_context(|| format!("rotate {}", path.display()))
+}
+
+fn append_record(path: &Path, line: &str, max_bytes: u64, backups: usize) -> Result<()> {
+    let current = fs::metadata(path).map_or(0, |metadata| metadata.len());
+    if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
+        rotate(path, backups)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("append {}", path.display()))
 }
 
 /// Append one record to `<root>/logs/<file_name>` (`gateway.log`, `agent.log`, ...). Callers pick
@@ -79,18 +97,21 @@ pub fn append_with_limits(
             },
         ));
     let line = format!("{timestamp} {level}{tag} {name}: {message}\n");
-    let current = fs::metadata(&path).map_or(0, |metadata| metadata.len());
-    if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
-        rotate(&path, backups)?;
-    }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .with_context(|| format!("append {}", path.display()))?;
+    append_record(&path, &line, max_bytes, backups)?;
     let normalized_level = level.trim().to_ascii_uppercase();
+    if file_name != "errors.log"
+        && matches!(normalized_level.as_str(), "WARNING" | "ERROR" | "CRITICAL")
+    {
+        // Upstream root WARNING+ handler: every logger's warning/error record also lands in
+        // errors.log with the same formatter/redaction. Best-effort so a failing sink never
+        // loses the primary record.
+        let _ = append_record(
+            &dir.join("errors.log"),
+            &line,
+            ERRORS_MAX_BYTES,
+            ERRORS_BACKUPS,
+        );
+    }
     if matches!(normalized_level.as_str(), "WARNING" | "ERROR" | "CRITICAL")
         && (name == "gateway" || name.starts_with("gateway."))
     {
@@ -125,6 +146,72 @@ pub fn append_with_limits(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn gateway_warnings_feed_errors_log_while_info_stays_in_gateway_log() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        append(
+            root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "serving platforms",
+        )
+        .unwrap();
+        append(
+            root,
+            "gateway.log",
+            "WARNING",
+            "gateway.run",
+            "",
+            "gateway warning sk-Ef3aEf3aEf3aEf3aEf3aEf3a",
+        )
+        .unwrap();
+        append(
+            root,
+            "gateway.log",
+            "ERROR",
+            "gateway.platforms.api_server",
+            "",
+            "bind failed",
+        )
+        .unwrap();
+        let gateway = fs::read_to_string(root.join("logs/gateway.log")).unwrap();
+        assert!(gateway.contains("serving platforms"), "{gateway}");
+        let errors = fs::read_to_string(root.join("logs/errors.log")).unwrap();
+        assert!(!errors.contains("serving platforms"), "{errors}");
+        assert!(
+            errors.contains("WARNING gateway.run: gateway warning"),
+            "{errors}"
+        );
+        assert!(
+            errors.contains("ERROR gateway.platforms.api_server: bind failed"),
+            "{errors}"
+        );
+        assert!(!errors.contains("sk-Ef3a"), "{errors}");
+    }
+
+    #[test]
+    fn gateway_errors_log_rotates_at_fixed_two_mib_with_two_backups() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let body = "w".repeat(1_100_000);
+        for _ in 0..3 {
+            append(root, "gateway.log", "WARNING", "gateway.run", "", &body).unwrap();
+        }
+        assert!(root.join("logs/errors.log").is_file());
+        assert!(root.join("logs/errors.log.1").is_file());
+        assert!(root.join("logs/errors.log.2").is_file());
+        assert!(!root.join("logs/errors.log.3").exists());
+        for name in ["errors.log", "errors.log.1", "errors.log.2"] {
+            let size = fs::metadata(root.join("logs").join(name)).unwrap().len();
+            assert!(size <= ERRORS_MAX_BYTES, "{name}: {size}");
+        }
+        // gateway.log has its own 5 MiB / 3 backup budget and stays unrotated.
+        assert!(!root.join("logs/gateway.log.1").exists());
+    }
 
     #[test]
     fn rotates_and_redacts() {

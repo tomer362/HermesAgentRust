@@ -126,6 +126,7 @@ pub fn enumerate_profile_homes(
             let canonical = home.canonicalize().unwrap_or(home);
             (name, canonical)
         })
+        .filter(|(_, home)| !hermes_config::profiles_run_elsewhere::home_runs_elsewhere(home))
         .collect()
 }
 
@@ -225,11 +226,14 @@ fn published_gateway_owns(name: &str, profile_root: &Path) -> bool {
     runtime_record_serves(&record, name, profile_root)
 }
 
-/// Own pid-file gate plus the live multiplexer's published `served_profiles` roster: a profile
-/// covered by another live gateway's runtime status stands down even when that gateway's pid file
-/// lives in the default root rather than the secondary profile. Missing/junk records fail open.
+/// Own pid-file gate, a marker for a profile a plugin runs elsewhere, and the live multiplexer's
+/// published `served_profiles` roster: a marked profile or one covered by another live gateway's
+/// runtime status stands down even when that gateway's pid file lives in the default root rather
+/// than the secondary profile. Missing/junk records fail open.
 pub fn profile_gate_allows_served(profile_name: &str, profile_root: &Path) -> bool {
-    profile_gate_allows(profile_root) && !published_gateway_owns(profile_name, profile_root)
+    profile_gate_allows(profile_root)
+        && !hermes_config::profiles_run_elsewhere::home_runs_elsewhere(profile_root)
+        && !published_gateway_owns(profile_name, profile_root)
 }
 
 /// `stale_code_yield_labels` (`cron/scheduler.py`): parse the persisted ticker error from a
@@ -310,13 +314,15 @@ pub fn stale_code_yield_for_profile(
     .then_some(skew)
 }
 
-/// Keep only profile entries whose home directory still exists, preserving order and dropping
-/// duplicate homes (a `--profile` launch home can also appear in the served roster).
+/// Keep only profile entries whose home directory still exists, is not marked as run by a plugin
+/// elsewhere, and deduplicate repeated homes (a `--profile` launch home can also appear in the
+/// served roster).
 pub fn existing_profile_homes(homes: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
     let mut seen = HashSet::new();
     homes
         .into_iter()
         .filter(|(_, home)| home.is_dir())
+        .filter(|(_, home)| !hermes_config::profiles_run_elsewhere::home_runs_elsewhere(home))
         .filter(|(_, home)| {
             let key = home.canonicalize().unwrap_or_else(|_| home.clone());
             seen.insert(key)
@@ -1541,6 +1547,49 @@ mod tests {
         )
         .unwrap();
         assert!(profile_gate_allows_served("coder", &coder));
+    }
+
+    #[test]
+    fn profiles_run_elsewhere_markers_exclude_and_gate_ticker_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("home");
+        let coder = state.join("profiles/coder");
+        fs::create_dir_all(&coder).unwrap();
+        fs::write(state.join("config.yaml"), "{}\n").unwrap();
+        fs::write(coder.join("config.yaml"), "{}\n").unwrap();
+        let names = |homes: Vec<(String, PathBuf)>| -> Vec<String> {
+            homes.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(
+            names(enumerate_profile_homes(&state, "default", &state)),
+            vec!["default", "coder"]
+        );
+        assert!(profile_gate_allows_served("coder", &coder));
+
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            &state,
+            "coder",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        // Polled live by the enumerator, the existing-home filter and the served gate.
+        assert_eq!(
+            names(enumerate_profile_homes(&state, "default", &state)),
+            vec!["default"]
+        );
+        assert!(
+            existing_profile_homes(vec![
+                ("default".to_owned(), state.clone()),
+                ("coder".to_owned(), coder.clone()),
+            ])
+            .iter()
+            .all(|(name, _)| name != "coder")
+        );
+        assert!(!profile_gate_allows_served("coder", &coder));
+        // An unreadable marker folder fails closed for every profile.
+        fs::remove_dir_all(state.join("profiles_run_elsewhere")).unwrap();
+        fs::write(state.join("profiles_run_elsewhere"), "not a folder").unwrap();
+        assert!(!profile_gate_allows_served("default", &state));
     }
 
     #[test]
