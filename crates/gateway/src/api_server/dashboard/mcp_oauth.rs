@@ -156,6 +156,8 @@ pub(super) async fn start_mcp_auth(
                 "status": "authorization_required",
                 "authorization_url": started.auth_url,
                 "error": null,
+                "tools": [],
+                "discovery_error": null,
             })
         });
     Json(snapshot).into_response()
@@ -171,10 +173,7 @@ pub(super) async fn mcp_auth_status(
         .mcp_oauth_flows()
         .snapshot_flow_by_id(&state.profile_root, &flow_id)
     {
-        Ok(mut snapshot) => {
-            snapshot["tools"] = json!([]);
-            Json(snapshot).into_response()
-        }
+        Ok(snapshot) => Json(snapshot).into_response(),
         Err(_) => json_error(StatusCode::NOT_FOUND, "OAuth flow not found or expired"),
     }
 }

@@ -14,13 +14,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::config::OAuthConfig;
 use super::content::sanitize_error;
+use super::manage;
 use super::oauth::{
     self, AuthorizationPrompt, AuthorizationPromptFn, PasteCallbackFn, TokenStorage, now_unix,
 };
@@ -35,6 +37,65 @@ pub const MAX_PENDING_FLOWS: usize = 12;
 const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPTED_FLOW_ERROR: &str =
     "OAuth flow was interrupted before completion; start a new login";
+
+/// Post-login discovery outcome attached to an approved flow (`tools` are bounded
+/// `{name, description}` rows; `discovery_error` means authorized but tools unavailable).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowApprovalOutcome {
+    pub tools: Vec<Value>,
+    pub discovery_error: Option<String>,
+}
+
+/// Injectable post-login hook run once tokens are persisted. The default implementation adopts
+/// `auth: oauth` on the saved HTTP entry when needed and probes tools; callers can inject a
+/// deterministic handler in tests or for card installs that commit their config after login.
+#[async_trait]
+pub trait FlowApprovalHandler: Send + Sync {
+    async fn after_login(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+    ) -> FlowApprovalOutcome;
+}
+
+/// Default post-login discovery: adopt the OAuth marker, probe the configured server and keep
+/// tokens even when discovery fails (recording a sanitized `discovery_error` for a later retry).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscoveringFlowApproval;
+
+#[async_trait]
+impl FlowApprovalHandler for DiscoveringFlowApproval {
+    async fn after_login(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        _server_url: &str,
+        _oauth: &OAuthConfig,
+    ) -> FlowApprovalOutcome {
+        if let Err(error) = manage::adopt_oauth_auth(profile_home, server_name) {
+            return FlowApprovalOutcome {
+                tools: Vec::new(),
+                discovery_error: Some(sanitize_error(&error)),
+            };
+        }
+        let configured = manage::configured_servers(profile_home);
+        let Some(entry) = configured.get(server_name) else {
+            return FlowApprovalOutcome::default();
+        };
+        match manage::probe_configured_server(profile_home, server_name, entry, None).await {
+            Ok(report) => FlowApprovalOutcome {
+                tools: report.tool_rows(),
+                discovery_error: None,
+            },
+            Err(error) => FlowApprovalOutcome {
+                tools: Vec::new(),
+                discovery_error: Some(sanitize_error(&error)),
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowStatus {
@@ -71,6 +132,10 @@ struct FlowEntry {
     storage: TokenStorage,
     store: Arc<dyn OAuthFlowStore>,
     lease: Mutex<Option<Arc<FlowLeaseGuard>>>,
+    approval: Arc<dyn FlowApprovalHandler>,
+    tools: Mutex<Vec<Value>>,
+    discovery_error: Mutex<Option<String>>,
+    notify: Notify,
 }
 
 impl FlowEntry {
@@ -90,7 +155,23 @@ impl FlowEntry {
             return false;
         }
         *status = FlowStatus::Error(message.into());
+        drop(status);
+        self.notify.notify_waiters();
         true
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        self.tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn discovery_error(&self) -> Option<String> {
+        self.discovery_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn abort_and_restore(&self) {
@@ -205,6 +286,7 @@ pub struct OAuthFlowRegistry {
     max_pending: usize,
     store: Arc<dyn OAuthFlowStore>,
     leases: Arc<dyn OAuthFlowLeaseStore>,
+    approval: Arc<dyn FlowApprovalHandler>,
 }
 
 impl Default for OAuthFlowRegistry {
@@ -254,6 +336,23 @@ impl OAuthFlowRegistry {
         store: Arc<dyn OAuthFlowStore>,
         leases: Arc<dyn OAuthFlowLeaseStore>,
     ) -> Self {
+        Self::with_limits_store_leases_and_approval(
+            ttl_secs,
+            max_pending,
+            store,
+            leases,
+            Arc::new(DiscoveringFlowApproval),
+        )
+    }
+
+    /// Full construction including the post-login discovery/commit handler.
+    pub fn with_limits_store_leases_and_approval(
+        ttl_secs: f64,
+        max_pending: usize,
+        store: Arc<dyn OAuthFlowStore>,
+        leases: Arc<dyn OAuthFlowLeaseStore>,
+        approval: Arc<dyn FlowApprovalHandler>,
+    ) -> Self {
         Self {
             table: Arc::new(FlowTable {
                 flows: Mutex::new(HashMap::new()),
@@ -263,7 +362,14 @@ impl OAuthFlowRegistry {
             max_pending,
             store,
             leases,
+            approval,
         }
+    }
+
+    /// Replace the post-login approval handler (builder style).
+    pub fn with_approval_handler(mut self, approval: Arc<dyn FlowApprovalHandler>) -> Self {
+        self.approval = approval;
+        self
     }
 
     /// Inspect the active cross-process lease for a profile/server, if one is held.
@@ -336,6 +442,7 @@ impl OAuthFlowRegistry {
             }
         };
         let cutoff = now_unix() - self.ttl_secs;
+        let approval = Arc::clone(&self.approval);
         for record in records {
             if record.validate().is_err() {
                 let _ = self.store.remove(profile_home, &record.flow_id);
@@ -380,6 +487,10 @@ impl OAuthFlowRegistry {
                 storage: TokenStorage::new(record.server_name.clone(), Some(profile_home)),
                 store: Arc::clone(&self.store),
                 lease: Mutex::new(None),
+                approval: Arc::clone(&approval),
+                tools: Mutex::new(Vec::new()),
+                discovery_error: Mutex::new(None),
+                notify: Notify::new(),
             });
             flows.insert(record.flow_id.clone(), Arc::clone(&entry));
             drop(flows);
@@ -410,6 +521,33 @@ impl OAuthFlowRegistry {
             server_url,
             oauth,
             callback_redirect.as_deref(),
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::start_flow`] but runs `handler` after tokens are persisted (used by
+    /// connection-card installs that commit their config only once the login succeeds).
+    pub async fn start_flow_with_handler(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        client_redirect_uri: Option<&str>,
+        handler: Arc<dyn FlowApprovalHandler>,
+    ) -> Result<FlowStart, String> {
+        let callback_redirect = match client_redirect_uri {
+            Some(uri) => Some(validate_client_redirect_uri(uri)?),
+            None => None,
+        };
+        self.start_flow_inner(
+            profile_home,
+            server_name,
+            server_url,
+            oauth,
+            callback_redirect.as_deref(),
+            Some(handler),
         )
         .await
     }
@@ -432,6 +570,7 @@ impl OAuthFlowRegistry {
             server_url,
             oauth,
             Some(&redirect),
+            None,
         )
         .await
     }
@@ -443,6 +582,7 @@ impl OAuthFlowRegistry {
         server_url: &str,
         oauth: &OAuthConfig,
         callback_redirect_uri: Option<&str>,
+        approval: Option<Arc<dyn FlowApprovalHandler>>,
     ) -> Result<FlowStart, String> {
         self.gc();
         let profile_key = profile_key(profile_home);
@@ -527,6 +667,7 @@ impl OAuthFlowRegistry {
             }) as Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>
         });
 
+        let approval = approval.unwrap_or_else(|| Arc::clone(&self.approval));
         let entry = Arc::new(FlowEntry {
             flow_id: session_id.clone(),
             server_name: server_name.to_owned(),
@@ -541,6 +682,10 @@ impl OAuthFlowRegistry {
             storage: storage.clone(),
             store: Arc::clone(&self.store),
             lease: Mutex::new(Some(lease_guard)),
+            approval,
+            tools: Mutex::new(Vec::new()),
+            discovery_error: Mutex::new(None),
+            notify: Notify::new(),
         });
         self.flows().insert(session_id.clone(), Arc::clone(&entry));
         entry.persist();
@@ -550,6 +695,8 @@ impl OAuthFlowRegistry {
         let task_server = server_name.to_owned();
         let task_url = server_url.to_owned();
         let task_oauth = effective;
+        let task_profile = profile_home.to_path_buf();
+        let task_approval = Arc::clone(&entry.approval);
         let task = tokio::spawn(async move {
             let outcome = oauth::login_authorization_code_with_paste_inner(
                 &task_server,
@@ -563,22 +710,38 @@ impl OAuthFlowRegistry {
             .await;
             match outcome {
                 Ok(_) => {
-                    {
-                        let mut status = task_entry
-                            .status
+                    if task_storage.has_cached_tokens() {
+                        let discovered = task_approval
+                            .after_login(&task_profile, &task_server, &task_url, &task_oauth)
+                            .await;
+                        *task_entry
+                            .tools
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if status.is_pending() {
-                            *status = if task_storage.has_cached_tokens() {
-                                FlowStatus::Approved
-                            } else {
-                                FlowStatus::Error(
-                                    "OAuth flow finished without obtaining a token".to_owned(),
-                                )
-                            };
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = discovered.tools;
+                        *task_entry
+                            .discovery_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            discovered.discovery_error;
+                        // Force the next session refresh to reconnect with the new credentials.
+                        super::session::invalidate_server_connection(&task_profile, &task_server);
+                        task_entry.release_lease();
+                        {
+                            let mut status = task_entry
+                                .status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if status.is_pending() {
+                                *status = FlowStatus::Approved;
+                            }
                         }
+                        task_entry.persist();
+                        task_entry.notify.notify_waiters();
+                    } else {
+                        task_entry
+                            .set_error_if_pending("OAuth flow finished without obtaining a token");
+                        task_entry.persist();
                     }
-                    task_entry.persist();
                 }
                 Err(error) => {
                     let sanitized = sanitize_error(&error);
@@ -684,10 +847,36 @@ impl OAuthFlowRegistry {
             "auth_url": auth_url,
         });
         if status == FlowStatus::Approved {
-            value["tools"] = json!([]);
+            value["tools"] = json!(entry.tools());
+            value["discovery_error"] = json!(entry.discovery_error());
             value["tokens_present"] = json!(entry.storage.has_cached_tokens());
         }
         value
+    }
+
+    /// Wait until a flow leaves the pending state (approved/error) or disappears, returning the
+    /// terminal poll snapshot. Used by background login threads; bounded wakeups even if a status
+    /// transition notification races the wait registration.
+    pub async fn wait_flow_terminal(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        session_id: &str,
+    ) -> Value {
+        loop {
+            let entry = match self.lookup(profile_home, server_name, session_id) {
+                Ok(entry) => entry,
+                Err(_) => return self.poll_flow(profile_home, server_name, session_id),
+            };
+            if !entry.status().is_pending() {
+                return self.poll_flow(profile_home, server_name, session_id);
+            }
+            let notified = entry.notify.notified();
+            if !entry.status().is_pending() {
+                continue;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
     }
 
     /// Cancel a flow owned by this profile/server. An already-approved flow is never revoked.
@@ -877,7 +1066,8 @@ fn cancel_entry(entry: &Arc<FlowEntry>) -> Value {
         .status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &*status {
+    let mut cancelled = false;
+    let result = match &*status {
         FlowStatus::Approved => json!({"ok": true, "status": "approved"}),
         FlowStatus::Error(message) => json!({
             "ok": true,
@@ -886,16 +1076,21 @@ fn cancel_entry(entry: &Arc<FlowEntry>) -> Value {
         }),
         FlowStatus::Pending => {
             *status = FlowStatus::Error("OAuth cancelled by user".to_owned());
-            drop(status);
-            entry.abort_and_restore();
-            entry.persist();
+            cancelled = true;
             json!({
                 "ok": true,
                 "status": "error",
                 "error_message": "OAuth cancelled by user",
             })
         }
+    };
+    drop(status);
+    if cancelled {
+        entry.abort_and_restore();
+        entry.persist();
+        entry.notify.notify_waiters();
     }
+    result
 }
 
 fn flow_snapshot(entry: &FlowEntry, session_id: &str) -> Value {
@@ -917,6 +1112,8 @@ fn flow_snapshot(entry: &FlowEntry, session_id: &str) -> Value {
         "status": display_status,
         "authorization_url": auth_url,
         "error": error,
+        "tools": entry.tools(),
+        "discovery_error": entry.discovery_error(),
     })
 }
 
