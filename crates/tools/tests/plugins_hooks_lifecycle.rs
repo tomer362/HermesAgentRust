@@ -482,11 +482,7 @@ def register(ctx):
     assert_eq!(assistant, "rewritten:hello");
 
     // Terminal tool results pass through transform_terminal_output at the dispatcher seam.
-    let command = if cfg!(windows) {
-        "python -c \"print('terminal-hi')\""
-    } else {
-        "printf terminal-hi"
-    };
+    let command = "echo terminal-hi";
     let call = ToolCall {
         id: "t1".to_owned(),
         name: "terminal".to_owned(),
