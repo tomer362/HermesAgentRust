@@ -11,9 +11,11 @@
 //! Port adaptations and gaps: the run record lives in a private per-session JSON file under
 //! `<profile>/onboarding/` instead of `session_metadata.model_config` (the runtime session
 //! has no model_config writer exposed to tools yet); `set_theme`/`manage_connections`/`gui_tour`
-//! results do not yet auto-advance onboarding beats (the upstream `observe_tool_result` hook is a
-//! recorded gap); the localized question copy and full first-task guidance prompts are not
-//! ported.
+//! results auto-advance beats through [`observe_tool_result`] (wired by the dispatcher for
+//! onboarding-chat sessions); the name card question is localized from the run's locale and the
+//! first-task guidance body lives in `onboarding_guidance` (skill resolution is identity: missing
+//! skills are not filtered out). End-of-run install-flag writes (`onboarding.run: false`,
+//! `onboarding.seen.profile_build_offered: true`) and sessionless retirement are implemented.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hermes_config::document as doc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::connections::HostedConnectors;
 use crate::desktop_ui::{DesktopBackend, NoDesktop};
+use crate::onboarding_guidance;
 use crate::profile_store;
 
 pub const TOOL: &str = "setup_beat";
@@ -302,8 +306,16 @@ enum Event {
         beat: String,
         present: Option<Value>,
     },
-    End,
+    End {
+        outcome: String,
+        sessionless: bool,
+    },
     Done,
+    Applied {
+        tool: String,
+        args: Value,
+        result: Value,
+    },
 }
 
 struct Step {
@@ -375,40 +387,16 @@ fn beat_after(beat: &str, picks: &Picks) -> String {
 }
 
 fn task_catalog() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (FIXED_ID, "Explain how Hermes works"),
-        ("games", "Tune my games for this PC"),
-        ("broadcast", "Make my mic and camera pro"),
-        ("blender", "Build a 3D scene in Blender"),
-        ("brief", "Brief me on today"),
-        ("week", "Recap my week on one page"),
-        ("mac", "Set up my Mac helpers"),
-        ("notes", "Turn my notes into a wiki"),
-        ("explain", "Explain a topic I care about"),
-        ("youtube", "Turn a video into a page"),
-        ("watch", "Watch something for me daily"),
-        ("site", "Design a page for me"),
-        ("repo", "Map one of my repos"),
-    ]
+    onboarding_guidance::FIRST_TASKS
+        .iter()
+        .map(|task| (task.id, task.label))
+        .collect()
 }
 
 fn eligible_tasks(facts: &Facts, picks: &Picks) -> Vec<(&'static str, &'static str)> {
-    task_catalog()
+    onboarding_guidance::eligible_tasks(facts, picks)
         .into_iter()
-        .filter(|(id, _)| {
-            *id != FIXED_ID
-                && match *id {
-                    "games" => picks.installed.iter().any(|name| name == "nvidia-app"),
-                    "broadcast" => picks
-                        .installed
-                        .iter()
-                        .any(|name| name == "nvidia-broadcast"),
-                    "blender" => picks.installed.iter().any(|name| name == "blender"),
-                    "brief" | "week" => !picks.connected.is_empty(),
-                    "mac" => facts.os == "macos",
-                    _ => true,
-                }
-        })
+        .map(|task| (task.id, task.label))
         .collect()
 }
 
@@ -678,6 +666,113 @@ fn next_field(record: &OnboardingRecord) -> &'static str {
     record.next_beat().unwrap_or("done")
 }
 
+fn applied_beats(tool: &str, args: &Value, result: &Value) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if tool == "set_theme" {
+        let values = result
+            .get("applied")
+            .or_else(|| result.get("picked"))
+            .and_then(Value::as_object);
+        let Some(values) = values else {
+            return out;
+        };
+        let mut theme = serde_json::Map::new();
+        for key in ["accent", "mode"] {
+            if let Some(value) = values.get(key) {
+                theme.insert(key.to_owned(), value.clone());
+            }
+        }
+        if !theme.is_empty() {
+            out.push(("theme", Value::Object(theme)));
+        }
+        if let Some(layout) = values.get("layout") {
+            out.push(("layout", json!({"layout": layout})));
+        }
+        return out;
+    }
+    if tool == "manage_connections"
+        && args.get("action").and_then(Value::as_str) == Some("display")
+        && result.get("connected").is_some()
+    {
+        let connected = result
+            .get("connected")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let newly = result
+            .get("newly_connected")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        out.push((
+            "connectors",
+            json!({"connected": connected, "newly_connected": newly}),
+        ));
+        return out;
+    }
+    if tool == "gui_tour"
+        && args.get("action").and_then(Value::as_str) == Some("start")
+        && result.get("error").is_none()
+    {
+        let preset = args.get("preset").and_then(Value::as_str).unwrap_or("full");
+        out.push(("tour", json!({"tour": preset})));
+    }
+    out
+}
+
+/// Whether a general tool's result can settle an onboarding beat
+/// (`session_rules/onboarding_flow.py::applies_to`).
+pub fn applies_to(tool: &str) -> bool {
+    matches!(tool, "set_theme" | "manage_connections" | "gui_tour")
+}
+
+/// Settle a beat from a general tool's result (`agent/onboarding_record.py::observe_tool_result`).
+/// Returns the result JSON with the next-step reminder appended when a beat settled.
+pub fn observe_tool_result(
+    profile: &Path,
+    session_id: &str,
+    tool: &str,
+    args: &Value,
+    result: &str,
+) -> String {
+    if !applies_to(tool) || session_id.trim().is_empty() {
+        return result.to_owned();
+    }
+    let Some(mut record) = load_record(profile, session_id) else {
+        return result.to_owned();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(result) else {
+        return result.to_owned();
+    };
+    if !parsed.is_object() {
+        return result.to_owned();
+    }
+    let before = serde_json::to_value(&record).unwrap_or(Value::Null);
+    let step = apply(
+        &mut record,
+        Event::Applied {
+            tool: tool.to_owned(),
+            args: args.clone(),
+            result: parsed.clone(),
+        },
+        now_secs(),
+    );
+    let after = serde_json::to_value(&record).unwrap_or(Value::Null);
+    if after != before {
+        let _ = save_record(profile, session_id, &record);
+    }
+    if step.reminder.is_empty() {
+        return result.to_owned();
+    }
+    let mut output = parsed;
+    if let Some(object) = output.as_object_mut() {
+        object.insert("reminder".to_owned(), json!(step.reminder));
+        output.to_string()
+    } else {
+        result.to_owned()
+    }
+}
+
 fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
     let original = serde_json::to_value(&*record).unwrap_or(Value::Null);
     if !record.is_active() {
@@ -688,7 +783,13 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                     reminder: reminder("complete", record),
                 };
             }
-            Event::End => json!({"skipped_all": true}),
+            Event::End { sessionless, .. } => {
+                if sessionless {
+                    record.sessionless = Some(true);
+                }
+                json!({"skipped_all": true})
+            }
+            Event::Applied { .. } => json!({}),
             _ => json!({"error": "Onboarding is over in this chat; it is a normal chat now."}),
         };
         return Step {
@@ -893,16 +994,52 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             result.insert("next".to_owned(), json!(next_field(record)));
             (Value::Object(result), reminder("moved_on", record))
         }
-        Event::End => {
+        Event::End {
+            outcome,
+            sessionless,
+        } => {
             record.phase = PHASE_SKIPPED.to_owned();
-            record.ended_by = Some("skipped".to_owned());
+            record.ended_by = Some(outcome);
             record.waiting = None;
+            if sessionless {
+                record.sessionless = Some(true);
+            }
             for beat in BEAT_IDS {
                 if record.beats.get(beat).map(String::as_str) != Some(DONE) {
                     record.beats.insert(beat.to_owned(), SKIPPED.to_owned());
                 }
             }
             (json!({"skipped_all": true}), reminder("skip_all", record))
+        }
+        Event::Applied { tool, args, result } => {
+            let mut settled = String::new();
+            let mut repeated = String::new();
+            for (beat, patch) in applied_beats(&tool, &args, &result) {
+                let state = record.beats.get(beat).map(String::as_str);
+                if state != Some(DONE) {
+                    settled = beat.to_owned();
+                } else if matches!(beat, "theme" | "layout") {
+                    repeated = beat.to_owned();
+                }
+                if let Some(object) = patch.as_object() {
+                    settle(record, beat, object);
+                }
+                if record
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.beat == beat)
+                {
+                    record.waiting = None;
+                }
+            }
+            let key = if !settled.is_empty() {
+                format!("after_{settled}")
+            } else if !repeated.is_empty() {
+                format!("already_{repeated}")
+            } else {
+                String::new()
+            };
+            (json!({}), reminder(&key, record))
         }
         Event::Done => {
             if record.beats.get("build").map(String::as_str) == Some(PENDING) {
@@ -1082,9 +1219,12 @@ fn reminder(key: &str, record: &OnboardingRecord) -> String {
                 .find(|option_row| option_row.id == option)
                 .map(|option_row| option_row.label.clone())
                 .unwrap_or_default();
-            format!(
-                "Build the chosen first task ({option}{}). Use the real data on this computer and show the result in the preview pane as early as possible.",
-                if label.is_empty() { String::new() } else { format!(" — {label}") }
+            let resolve_skill = |name: &str| Some(name.to_owned());
+            onboarding_guidance::build_guidance(
+                option,
+                &record.facts,
+                &resolve_skill,
+                &label,
             )
         }
         other if other.starts_with("already_") => {
@@ -1106,6 +1246,51 @@ fn default_question(beat: &str) -> &'static str {
         "build" => "Know what you'd like me to make?",
         _ => "",
     }
+}
+
+/// A locale (`zh-hant`, `de-DE`, `zh_TW`) as the desktop language it reads in; English when none
+/// fits (`agent/onboarding_text.py::ui_language`).
+pub fn ui_language(locale: Option<&str>) -> &'static str {
+    let locale = locale
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let mut tags = locale.split('-');
+    let first = tags.next().unwrap_or("");
+    if first == "zh" {
+        let traditional = tags.any(|tag| matches!(tag, "hant" | "tw" | "hk" | "mo"));
+        return if traditional { "zh-hant" } else { "zh" };
+    }
+    match first {
+        "ar" => "ar",
+        "de" => "de",
+        "es" => "es",
+        "fr" => "fr",
+        "ja" => "ja",
+        "ru" => "ru",
+        "en" => "en",
+        _ => "en",
+    }
+}
+
+/// The card's own question; the name card asks in the user's language
+/// (`agent/onboarding_text.py::question`).
+pub fn question(beat: &str, locale: Option<&str>) -> &'static str {
+    if beat == "name" {
+        return match ui_language(locale) {
+            "ar" => "بماذا أناديك؟",
+            "de" => "Wie darf ich Sie nennen?",
+            "es" => "¿Cómo quieres que te llame?",
+            "fr" => "Comment dois-je vous appeler ?",
+            "ja" => "なんとお呼びすればいいですか？",
+            "ru" => "Как к вам обращаться?",
+            "zh" => "我该怎么称呼你？",
+            "zh-hant" => "我該怎麼稱呼你？",
+            _ => default_question("name"),
+        };
+    }
+    default_question(beat)
 }
 
 fn card_for(record: &OnboardingRecord, beat: &str, args: &Value) -> Value {
@@ -1195,6 +1380,7 @@ pub fn start_onboarding(
     let record =
         OnboardingRecord::new(facts, now_secs(), uuid::Uuid::new_v4().simple().to_string());
     save_record(profile, session_id, &record)?;
+    let _ = mark_install_running(profile);
     Ok(record)
 }
 
@@ -1208,7 +1394,14 @@ pub fn end_onboarding(profile: &Path, session_id: &str) -> Result<OnboardingReco
     let Some(mut record) = load_record(profile, session_id) else {
         return Err("Onboarding is not running in this chat.".to_owned());
     };
-    let _ = apply(&mut record, Event::End, now_secs());
+    let _ = apply(
+        &mut record,
+        Event::End {
+            outcome: "skipped".to_owned(),
+            sessionless: false,
+        },
+        now_secs(),
+    );
     save_record(profile, session_id, &record)?;
     Ok(record)
 }
@@ -1216,7 +1409,137 @@ pub fn end_onboarding(profile: &Path, session_id: &str) -> Result<OnboardingReco
 fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> Result<(), String> {
     let value = serde_json::to_value(record).map_err(|error| error.to_string())?;
     profile_store::write_private_json(&record_path(profile, session_id), &value)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if !record.is_active()
+        && record.sessionless != Some(true)
+        && !has_active_record(profile, Some(session_id))
+    {
+        let _ = close_install_flag(profile);
+    }
+    Ok(())
+}
+
+fn has_active_record(profile: &Path, except_session: Option<&str>) -> bool {
+    let Ok(entries) = fs::read_dir(profile.join("onboarding")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("session-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if except_session.is_some_and(|except| safe_session(except) == stem) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<OnboardingRecord>(&text) else {
+            continue;
+        };
+        if record.is_active() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mark the install mid-onboarding (`onboarding.run: true`) when a conversational run starts.
+pub fn mark_install_running(profile: &Path) -> Result<(), String> {
+    let source = crate::profile_config::read_config(profile).map_err(|error| error.to_string())?;
+    let config = doc::parse_document(&source).unwrap_or_else(|_| json!({}));
+    if doc::get_path(&config, "onboarding.run").ok().flatten() == Some(&json!(true)) {
+        return Ok(());
+    }
+    profile_store::edit_config(profile, |source| {
+        doc::set_text(source, "onboarding.run", &json!(true), false)
+    })
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn close_install_flag(profile: &Path) -> Result<(), String> {
+    let source = crate::profile_config::read_config(profile).map_err(|error| error.to_string())?;
+    let config = doc::parse_document(&source).unwrap_or_else(|_| json!({}));
+    let run = doc::get_path(&config, "onboarding.run")
+        .ok()
+        .flatten()
+        .cloned();
+    let seen = doc::get_path(&config, "onboarding.seen.profile_build_offered")
+        .ok()
+        .flatten()
+        .cloned();
+    if run == Some(json!(false)) && seen == Some(json!(true)) {
+        return Ok(());
+    }
+    profile_store::edit_config(profile, |source| {
+        let mut text = doc::set_text(source, "onboarding.run", &json!(false), false)?;
+        text = doc::set_text(
+            &text,
+            "onboarding.seen.profile_build_offered",
+            &json!(true),
+            false,
+        )?;
+        Ok(text)
+    })
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Retire every conversational run record as sessionless (`onboarding_run.py::
+/// retire_conversational_runs`): active runs end with `ended_by: "replaced"` and `sessionless`
+/// is stamped on the record, leaving the install flag to sessionless setup. Returns the ids of
+/// the runs that were active.
+pub fn retire_conversational_runs(profile: &Path) -> Vec<String> {
+    let dir = profile.join("onboarding");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let now = now_secs();
+    let mut retired = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("session-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(mut record) = serde_json::from_str::<OnboardingRecord>(&text) else {
+            continue;
+        };
+        if record.sessionless == Some(true) {
+            continue;
+        }
+        let was_active = record.is_active();
+        if was_active {
+            let _ = apply(
+                &mut record,
+                Event::End {
+                    outcome: "replaced".to_owned(),
+                    sessionless: true,
+                },
+                now,
+            );
+            retired.push(stem.to_owned());
+        } else {
+            record.sessionless = Some(true);
+        }
+        let _ = save_record(profile, stem, &record);
+    }
+    retired
 }
 
 fn default_session_id() -> String {
@@ -1507,7 +1830,7 @@ impl SetupBeatTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|question| !question.is_empty())
-            .unwrap_or_else(|| default_question(effective_beat))
+            .unwrap_or_else(|| question(effective_beat, record.facts.locale.as_deref()))
             .to_owned();
         let payload = json!({
             "beat": effective_beat,

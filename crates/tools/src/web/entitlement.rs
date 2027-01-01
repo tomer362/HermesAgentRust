@@ -86,7 +86,7 @@ pub(super) fn account_payload_entitlement(payload: &Value) -> bool {
 }
 
 /// Portal override from env, then the auth-store state value, else the default portal.
-pub(super) fn portal_base_url(
+pub(crate) fn portal_base_url(
     env: &dyn Fn(&str) -> Option<String>,
     state: Option<&Value>,
 ) -> String {

@@ -152,6 +152,110 @@ impl DisabledToolsets {
     }
 }
 
+/// Tools of every platform-gated toolset a session on `platform` does not get
+/// (`tools/toolsets.py::session_platform_tool_drops`). Sorted for deterministic checks.
+pub fn session_platform_tool_drops(platform: Option<&str>) -> Vec<&'static str> {
+    let mut drops: Vec<&'static str> = hermes_config::toolsets::session_gated_toolsets(platform)
+        .into_iter()
+        .flat_map(tool_names_for_toolset)
+        .collect();
+    drops.sort_unstable();
+    drops.dedup();
+    drops
+}
+
+/// Drop the platform-gated tools a session on `platform` never carries from `names`.
+pub fn retain_session_platform_tools(names: &mut Vec<String>, platform: Option<&str>) {
+    let drops = session_platform_tool_drops(platform);
+    if !drops.is_empty() {
+        names.retain(|name| !drops.iter().any(|dropped| dropped == name));
+    }
+}
+
+/// `session_disabled_toolsets`: `disabled` plus every platform-gated toolset a session on
+/// `platform` does not get, mirroring `tools/toolsets.py` (the oneshot footprint list is not
+/// ported, so `oneshot` is accepted for call-site parity only).
+pub fn session_disabled_toolsets(
+    disabled: Option<Vec<String>>,
+    platform: Option<&str>,
+    _oneshot: bool,
+) -> Option<Vec<String>> {
+    let mut out = disabled.unwrap_or_default();
+    let mut added = false;
+    for name in hermes_config::toolsets::session_gated_toolsets(platform) {
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_owned());
+            added = true;
+        }
+    }
+    if out.is_empty() && !added {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Add `onboarding` to a session's enabled toolset list for a chat whose run record exists
+/// (`agent/onboarding_session.py::onboarding_chat_toolsets`). An explicit empty list stays a
+/// zero-tool chat; `None` is spelled out to every non-session-gated toolset plus `onboarding`.
+pub fn onboarding_chat_toolsets(
+    enabled: Option<Vec<String>>,
+    has_record: bool,
+) -> Option<Vec<String>> {
+    if let Some(names) = &enabled
+        && (names.is_empty() || names.iter().any(|name| name == "onboarding"))
+    {
+        return enabled;
+    }
+    if !has_record {
+        return enabled;
+    }
+    match enabled {
+        Some(mut names) => {
+            names.push("onboarding".to_owned());
+            Some(names)
+        }
+        None => {
+            let mut names: Vec<String> = TOOLSETS
+                .iter()
+                .map(|toolset| toolset.name().to_owned())
+                .filter(|name| hermes_config::toolsets::toolset_session_platforms(name).is_none())
+                .collect();
+            names.push("onboarding".to_owned());
+            Some(names)
+        }
+    }
+}
+
+/// The full session fold-in order: client-surface toolsets for GUI sessions, the onboarding
+/// chat fold-in when a run record exists, then platform-gated toolset drops. `disabled` is the
+/// profile's `agent.disabled_toolsets`.
+pub fn apply_session_toolset_folds(
+    names: Vec<String>,
+    platform: &str,
+    disabled: &DisabledToolsets,
+    has_onboarding_record: bool,
+) -> Vec<String> {
+    let normalized = if platform == "gui" { "tui" } else { platform };
+    let mut out = names;
+    if matches!(normalized, "desktop" | "tui") {
+        out =
+            hermes_config::toolsets::fold_gui_surface_toolsets(out, normalized, disabled.entries());
+    }
+    if let Some(with_onboarding) =
+        onboarding_chat_toolsets(Some(out.clone()), has_onboarding_record)
+        && !disabled.is_disabled("onboarding")
+    {
+        out = with_onboarding;
+    } else if disabled.is_disabled("onboarding") {
+        out.retain(|name| name != "onboarding");
+    }
+    out.retain(|name| {
+        hermes_config::toolsets::toolset_allowed_for_session_platform(name, normalized)
+    });
+    out
+}
+
 /// Registry toolsets whose names a platform exposes (used by tests and listings).
 pub fn registry_toolset_names() -> impl Iterator<Item = &'static str> {
     TOOLSETS.iter().map(|toolset| toolset.name())
@@ -222,5 +326,98 @@ mod tests {
             disabled.remaining_after_enable(&["web".to_owned()]),
             vec!["vision_tools".to_owned()]
         );
+    }
+
+    #[test]
+    fn session_platform_drops_target_desktop_only_tools() {
+        assert_eq!(
+            session_platform_tool_drops(Some("desktop")),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            session_platform_tool_drops(Some("tui")),
+            ["manage_catalog", "setup_beat"]
+        );
+        assert_eq!(
+            session_platform_tool_drops(None),
+            ["manage_catalog", "setup_beat"]
+        );
+        let mut names = vec!["manage_catalog".to_owned(), "todo".to_owned()];
+        retain_session_platform_tools(&mut names, Some("cli"));
+        assert_eq!(names, ["todo"]);
+        assert_eq!(
+            session_disabled_toolsets(None, Some("tui"), false),
+            Some(vec!["catalog".to_owned(), "onboarding".to_owned()])
+        );
+        assert_eq!(
+            session_disabled_toolsets(Some(vec!["onboarding".to_owned()]), Some("tui"), false),
+            Some(vec!["onboarding".to_owned(), "catalog".to_owned()])
+        );
+        assert_eq!(
+            session_disabled_toolsets(None, Some("desktop"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn session_toolset_folds_cover_desktop_tui_and_platform_drops() {
+        let disabled = DisabledToolsets::from_entries(Vec::new());
+        let desktop =
+            apply_session_toolset_folds(vec!["web".to_owned()], "desktop", &disabled, false);
+        assert_eq!(desktop, ["web", "catalog", "desktop_ui", "project"]);
+        let tui = apply_session_toolset_folds(vec!["web".to_owned()], "tui", &disabled, false);
+        assert_eq!(tui, ["web", "project"]);
+        let cli = apply_session_toolset_folds(
+            vec![
+                "web".to_owned(),
+                "catalog".to_owned(),
+                "onboarding".to_owned(),
+            ],
+            "cli",
+            &disabled,
+            false,
+        );
+        assert_eq!(cli, ["web"]);
+        let onboarding = apply_session_toolset_folds(
+            vec!["web".to_owned(), "catalog".to_owned()],
+            "desktop",
+            &disabled,
+            true,
+        );
+        assert!(onboarding.contains(&"onboarding".to_owned()));
+        assert!(onboarding.contains(&"desktop_ui".to_owned()));
+        let disabled_onboarding = DisabledToolsets::from_entries(vec!["onboarding".to_owned()]);
+        let off = apply_session_toolset_folds(
+            vec!["web".to_owned()],
+            "desktop",
+            &disabled_onboarding,
+            true,
+        );
+        assert!(!off.contains(&"onboarding".to_owned()));
+    }
+
+    #[test]
+    fn onboarding_chat_fold_in_respects_existing_selection_shapes() {
+        assert_eq!(
+            onboarding_chat_toolsets(Some(vec!["web".to_owned()]), true),
+            Some(vec!["web".to_owned(), "onboarding".to_owned()])
+        );
+        assert_eq!(
+            onboarding_chat_toolsets(Some(vec!["web".to_owned()]), false),
+            Some(vec!["web".to_owned()])
+        );
+        assert_eq!(
+            onboarding_chat_toolsets(Some(Vec::new()), true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            onboarding_chat_toolsets(Some(vec!["onboarding".to_owned()]), true),
+            Some(vec!["onboarding".to_owned()])
+        );
+        let all = onboarding_chat_toolsets(None, true).unwrap();
+        assert!(all.contains(&"onboarding".to_owned()));
+        assert!(!all.contains(&"catalog".to_owned()));
+        assert!(all.contains(&"todo".to_owned()));
+        assert_eq!(onboarding_chat_toolsets(None, false), None);
     }
 }

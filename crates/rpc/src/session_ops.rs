@@ -92,10 +92,14 @@ fn tool_inventory(raw: &str, platform: &str) -> (Vec<String>, Value, usize) {
     let mut enabled = crate::server::enabled_toolset_names(raw, platform);
     enabled.sort();
     enabled.dedup();
+    let drops = hermes_tools::toolset_scope::session_platform_tool_drops(Some(platform));
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen: Vec<String> = Vec::new();
     for name in &enabled {
         for tool in hermes_tools::toolset_scope::tool_names_for_toolset(name) {
+            if drops.contains(&tool) {
+                continue;
+            }
             if seen.iter().any(|existing| existing == tool) {
                 continue;
             }

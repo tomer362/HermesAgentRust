@@ -124,7 +124,25 @@ pub const OPT_IN_TOOLSETS: &[Toolset] = &[
 ///
 /// Platform-scoped toolset restrictions (`hermes_config::toolsets`) and the global
 /// `agent.disabled_toolsets` suppression list run last, matching upstream `_get_platform_tools`.
+/// Uses the process's activated profile root (if any) for credential-gated defaults.
 pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec<Toolset>> {
+    let profile = hermes_config::credentials::active_root();
+    platform_default_toolsets_for_profile(profile.as_deref(), source, platform)
+}
+
+/// Profile-aware default resolution: like [`platform_default_toolsets`], and folds in upstream's
+/// credential-gated defaults when the selected platform list is implicit (absent or names a
+/// `hermes-*` composite):
+///
+/// * `x_search` when xAI OAuth/API-key credentials resolve
+///   (`tools/toolsets.py::_composite_toolsets`);
+/// * `connections` when connectors are enabled and a Nous gateway bearer exists
+///   (`_HERMES_CORE_TOOLS` + `connectors_available`, without guest identity minting).
+pub fn platform_default_toolsets_for_profile(
+    profile: Option<&std::path::Path>,
+    source: &str,
+    platform: &str,
+) -> io::Result<Vec<Toolset>> {
     let selected = hermes_config::toolsets::platform_toolsets(source, platform)?;
     let allowed =
         |name: &str| hermes_config::toolsets::toolset_allowed_for_platform(name, platform);
@@ -175,6 +193,28 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    let implicit_bundle = selected.as_ref().is_none_or(|names| {
+        names.iter().any(|candidate| {
+            matches!(candidate.as_str(), "hermes" | "hermes-cli")
+                || *candidate == format!("hermes-{}", platform.replace('_', "-"))
+        })
+    });
+    if implicit_bundle && let Some(profile) = profile {
+        if allowed("x_search")
+            && !disabled.is_disabled("x_search")
+            && !toolsets.contains(&Toolset::X_SEARCH)
+            && XSearch::credentials_present(profile)
+        {
+            toolsets.push(Toolset::X_SEARCH);
+        }
+        if allowed("connections")
+            && !disabled.is_disabled("connections")
+            && !toolsets.contains(&Toolset::CONNECTIONS)
+            && crate::hosted_connectors::connections_available(profile)
+        {
+            toolsets.push(Toolset::CONNECTIONS);
+        }
+    }
     toolsets.retain(|toolset| !disabled.is_disabled(toolset.name()));
     Ok(toolsets)
 }
@@ -2801,8 +2841,20 @@ impl Tools {
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         };
         match result {
-            Ok(output) => {
+            Ok(mut output) => {
                 self.record_checkpoint_writes(call, &output);
+                if self.selected_toolsets().contains(&Toolset::ONBOARDING)
+                    && crate::setup_beat::applies_to(&call.name)
+                    && let Some(session_id) = self.session_id.as_deref()
+                {
+                    output = crate::setup_beat::observe_tool_result(
+                        &self.profile,
+                        session_id,
+                        &call.name,
+                        &call.arguments,
+                        &output,
+                    );
+                }
                 Ok(flag_unknown_args(
                     output,
                     &normalized.canonical,
