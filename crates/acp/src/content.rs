@@ -66,6 +66,13 @@ pub enum ContentPart {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteImageRef {
+    pub uri: String,
+    pub display: String,
+    pub mime_type: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizedPrompt {
     /// Flattened text handed to the native text-only turn loop.
@@ -76,6 +83,8 @@ pub struct NormalizedPrompt {
     pub text_only: bool,
     /// Number of valid image parts attached.
     pub attachments: usize,
+    /// Remote http(s) image references eligible for SSRF-guarded staging.
+    pub remote_images: Vec<RemoteImageRef>,
 }
 
 impl NormalizedPrompt {
@@ -456,6 +465,7 @@ struct Builder {
     parts: Vec<ContentPart>,
     text_parts: Vec<String>,
     attachments: usize,
+    remote_images: Vec<RemoteImageRef>,
 }
 
 impl Builder {
@@ -464,12 +474,24 @@ impl Builder {
             parts: Vec::new(),
             text_parts: Vec::new(),
             attachments: 0,
+            remote_images: Vec::new(),
         }
     }
 
     fn push_text(&mut self, text: String) {
         self.text_parts.push(text.clone());
         self.parts.push(ContentPart::Text(text));
+    }
+
+    fn push_remote_image(&mut self, uri: &str, mime_type: Option<&str>) {
+        let header = format!("[Image attached: {uri}]");
+        self.text_parts.push(header.clone());
+        self.parts.push(ContentPart::Text(header));
+        self.remote_images.push(RemoteImageRef {
+            uri: uri.to_owned(),
+            display: uri.to_owned(),
+            mime_type: mime_type.map(str::to_owned),
+        });
     }
 
     fn push_image(
@@ -800,6 +822,8 @@ fn decode_image_block(
                     builder.push_text(format!("[Could not read attached image: {error}]"))
                 }
             }
+        } else if uri.starts_with("http://") || uri.starts_with("https://") {
+            builder.push_remote_image(uri, mime_type);
         } else {
             builder.push_text(format!("[Image attached: {uri}]"));
         }
@@ -889,11 +913,13 @@ pub fn normalize_prompt_blocks(
     let text = builder.text_parts.join("\n");
     let parts = builder.parts;
     let attachments = builder.attachments;
+    let remote_images = builder.remote_images;
     Ok(NormalizedPrompt {
         text,
         parts,
         text_only,
         attachments,
+        remote_images,
     })
 }
 

@@ -149,6 +149,21 @@ pub fn mark_incident_alerted_at(
         hermes_sqlite::set_incident_state_at(&cron_dir(root), incident_id, "alerted", &stamp(now));
 }
 
+/// Retry-delivery variant of [`mark_incident_alerted_at`]: a ledger retry that finally sent an
+/// earlier failure notice books open incidents `alerted` but leaves `resolved`/`closed` rows
+/// untouched. Returns whether an incident row was updated.
+pub fn mark_incident_alerted_from_retry_at(
+    root: &Path,
+    incident_id: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(incident_id) = incident_id.filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    hermes_sqlite::alert_open_incident_at(&cron_dir(root), incident_id, &stamp(now))
+        .unwrap_or(false)
+}
+
 fn banner(title: &str) {
     let rule = "─".repeat(73);
     println!();

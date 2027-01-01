@@ -82,6 +82,26 @@ fn interval(id: &str, minutes: i64, next: &str) -> Value {
 }
 
 #[test]
+fn gateway_run_refuses_profile_marked_run_elsewhere_with_exit_78() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+        root,
+        "default",
+        "sandbox-plugin",
+    )
+    .unwrap();
+    let out = cli(root, &["gateway", "run"]);
+    assert_eq!(out.status.code(), Some(78));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("runs elsewhere") && stderr.contains("sandbox-plugin"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn daemon_requires_explicit_opt_in_and_finite_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1021,6 +1041,32 @@ fn daemon_logs_scheduler_monitor_and_redacted_failures_to_agent_log() {
     assert!(
         !log.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"),
         "agent.log must redact script output secrets: {log}"
+    );
+    // Records carry the fake `--now` clock (in local time) rather than wall-clock time.
+    let fake_now = chrono::DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    let stamp = format!("{},000", fake_now.format("%Y-%m-%d %H:%M:%S"));
+    assert!(
+        log.contains(&format!(
+            "{stamp} INFO cron.scheduler: Running job 'Good Job'"
+        )),
+        "{log}"
+    );
+    let errors = fs::read_to_string(root.join("logs").join("errors.log")).unwrap();
+    assert!(
+        errors.contains(&format!(
+            "{stamp} ERROR cron.scheduler: Job 'bad': Script exited with code 3"
+        )),
+        "{errors}"
+    );
+    assert!(
+        !errors.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"),
+        "errors.log must redact script output secrets: {errors}"
+    );
+    assert!(
+        !errors.contains("INFO cron.scheduler: Running job"),
+        "errors.log is WARNING+: {errors}"
     );
 }
 

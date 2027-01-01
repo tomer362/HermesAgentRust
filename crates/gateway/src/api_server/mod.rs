@@ -373,6 +373,9 @@ struct GatewayState {
 
 impl GatewayState {
     fn from_environment(profile_name: Option<&str>, profile_root: PathBuf) -> Result<Self> {
+        // Apply this profile's enabled external secret sources before reading credentials, with
+        // per-profile bookkeeping/revocation of any values a source stops supplying.
+        let _ = hermes_config::secret_sources::hydrate_profile_secret_sources(&profile_root);
         let api_key = hermes_config::credentials::get("API_SERVER_KEY").unwrap_or_default();
         ensure!(
             has_usable_api_key(&api_key),

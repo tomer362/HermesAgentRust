@@ -234,26 +234,92 @@ Follow-up depth over the opt-in cron scheduler daemon / gateway cron ticker
 ## Remaining gaps / parity notes
 
 - `logs_cmd::append` writes `agent.log`; the WARNING+ `errors.log` sink (fixed 2 MiB, 2 backups)
-  is now written alongside it, but log timestamps use wall-clock time rather than the fake `--now`
-  clock (message content is deterministic). The separate gateway `errors.log` writer remains the
-  same CLI helper; gateway.log writers do not feed errors.log.
+  is written alongside it and gateway `logging::append` feeds WARNING+ gateway records into the
+  same sink. Cron scheduler/monitor/output log calls stamp records with the injected `--now`
+  clock (local time), while chat/CLI turn logs keep wall-clock time as they have no fake clock.
 - Warning-suppression policy is applied to cron failure/diagnostic delivery only; the
   broader gateway runtime diagnostics gates (`warning_notifications.py` across chat,
   CLI and API surfaces) are not ported.
-- The gateway ticker publishes and honors the local profile `served_profiles` roster and gates
-  against live pid-file/runtime records, but there is no hot-serve/profile-reservation set or
-  `profiles_run_elsewhere` marker polling, and the Desktop dashboard ticker is a tested seam only
-  (no separate dashboard backend command invokes it in this port). The in-process duplicate-spawn
-  guard keys loops by state root/profile root rather than every served home.
+- `profiles_run_elsewhere` markers are polled live by the gateway ticker roster, the per-profile
+  gate, the CLI daemon tick and the desktop ticker seam, and `hermes gateway run` refuses a marked
+  launch profile (exit 78). The broader host refusal surfaces (chat/ACP/TUI, dashboard 409s,
+  env-file/secret-scope reads, Kanban dispatch, MCP/hook command starts, and profile listing
+  annotations) and the mark/clear plugin API are not wired. There is still no hot-serve or
+  profile-reservation set beyond the published `served_profiles` roster, and the Desktop dashboard
+  ticker remains a tested seam only (no separate dashboard backend command invokes it in this
+  port). The in-process duplicate-spawn guard keys loops by state root/profile root rather than
+  every served home.
 - The detached worker only drains the durable delivery queue (queue-watch requests and explicit
   `cron drain-worker`); scheduled daemon/tick passes still drain inline, and agent/script job
   execution remains in-process (no restart-safe external job worker, external-handoff adoption or
-  progress heartbeat). Ledger retry rows remain text-only and a later retry success still does not
-  re-mark a failure incident alerted.
+  progress heartbeat). Ledger retry rows now surface as structured `TickReport::delivery_retries`
+  and a retry success books open (`detected`/`alerted`) failure incidents `alerted` without
+  resurrecting `resolved`/`closed` rows; the incident id is rebuilt from the failed execution's
+  `(job_id, error_signature)` rather than stored on the ledger row. Ledger retry failure rows
+  still log text lines alongside the structured outcome.
 - Managed-store script bootstrap covers POSIX installs; the Windows managed-store PYTHONPATH/site
   overlay is not added (the existing Windows uv-venv bootstrap and user interpreter handling
   remain). Full secret-scope hydration beyond profile dotenv + config key-name overlay remains a
   gap.
+
+## Follow-up extension: profile run-elsewhere markers, log clock/errors sink parity, structured ledger retries
+
+Upstream sources re-read for this extension: `hermes_cli/profiles_run_elsewhere.py`,
+`cron/scheduler_tick.py`, `cron/scheduler_provider.py`, `hermes_cli/web_server.py`
+(`_start_desktop_cron_ticker`), `gateway/run_bootstrap.py`, `hermes_logging.py` and
+`tests/hermes_cli/test_profiles_run_elsewhere.py`.
+
+- **Run-elsewhere marker polling** (`crates/config/src/profiles_run_elsewhere.rs`,
+  `crates/gateway/src/cron_ticker.rs`, `crates/cli/src/cron_scheduler.rs`,
+  `crates/cli/src/main.rs`):
+  - Markers live at `<hermes root>/profiles_run_elsewhere/<profile>.json`; any readable or
+    malformed marker file marks the profile (its JSON only names the owning plugin/`since`), a
+    permission-denied marker folder refuses nothing (backend-running-elsewhere semantics), and any
+    other folder read error fails closed for every profile under that root. A marker covers a home
+    through its written and canonicalized path and through a marker for another profile name whose
+    home resolves to the same directory. `mark_profile_run_elsewhere` /
+    `clear_profile_run_elsewhere` enforce canonical profile ids, non-empty plugin names and
+    single-plugin ownership.
+  - `enumerate_profile_homes`, `existing_profile_homes`, `profile_gate_allows_served` and the CLI
+    `desktop_ticker_homes` fallback poll the markers on every cycle, so a newly marked profile is
+    dropped from the served roster and stood down by the tick gate without a restart, and marking
+    the fallback's own home removes the single-store fallback. `cron_scheduler::tick` returns
+    before the stale-code gate/lock/due scan with a skip line for a marked profile, and
+    `hermes gateway run` refuses a marked launch profile with exit code 78 after printing the
+    marker's explanatory message.
+  - Tests: marker round-trip/ownership/clear, invalid ids and plugin names, malformed marker
+    still marks, temp/foreign names ignored, symlinked alias home, file-in-place-of-folder fails
+    closed, roster filtering; ticker marker polling excludes/gates a marked profile and folds
+    the folder error; CLI desktop fallback/tick skip test.
+- **Deterministic log clock and gateway errors.log sink**
+  (`crates/cli/src/logs_cmd.rs`, `crates/cli/src/cron_log.rs`,
+  `crates/cli/src/cron_scheduler.rs`, `crates/cli/src/cron_tick.rs`,
+  `crates/cli/src/cron_monitor.rs`, `crates/cli/src/cron_output.rs`,
+  `crates/gateway/src/logging.rs`):
+  - `logs_cmd::append_at` takes an injected `DateTime<Local>`; `append` keeps wall-clock behavior
+    for chat/CLI turns. `cron_log::log_at` / `log_at_iso` thread the scheduler's fake `--now` clock
+    through daemon/tick scheduler passes, monitor checks, `context_from` archive reads, stale-code
+    warnings and invalid env warnings, so both `agent.log` and WARNING+ `errors.log` records carry
+    deterministic timestamps in fake-clock runs.
+  - Gateway `logging::append` now mirrors WARNING/ERROR/CRITICAL records from gateway-owned
+    loggers into the fixed 2 MiB / 2-backup `errors.log` sink (same redacted line) in addition to
+    `gateway.log`; the primary write still succeeds if the errors sink fails. Tests cover both
+    log compilations' fixed rotation limits and the deterministic timestamp flow.
+- **Structured ledger retry rows and incident alerting**
+  (`crates/cli/src/cron_scheduler.rs`, `crates/cli/src/cron_incidents_cmd.rs`,
+  `crates/sqlite/src/cron_incidents.rs`):
+  - `TickReport::delivery_retries` carries one `DeliveryRetryOutcome` per drained ledger retry
+    (`obligation_id`, `execution_id`, `job_id`, `delivered`, `outcome`, `incident_id`,
+    `incident_alerted`) and `run_daemon` aggregates them alongside the existing text lines.
+  - When a retried ledger delivery succeeds for an earlier failed execution, the scheduler rebuilds
+    that run's incident id from `(job_id, error_signature)` and calls
+    `alert_open_incident_at`, moving `detected` -> `alerted` and refreshing `alerted_at` on an
+    existing `alerted` row while leaving operator-`closed` and job-`resolved` incidents untouched.
+    The structured row reports the incident id and whether it was booked alerted.
+  - Tests: sqlite lifecycle covers open-only alerting (detected/alerted refresh, resolved/closed/
+    missing no-op); scheduler tests cover structured success rows, a detected incident booked
+    alerted on retry success with fake-clock `alerted_at`, and a resolved incident staying
+    resolved.
 
 ## Follow-up extension: cron store health, monitoring snapshot metrics and execution events
 

@@ -125,6 +125,45 @@ fn copy_to_clipboard(text: &str) -> Result<clipboard::ClipboardWriteOutcome, Str
     clipboard::write_text_with_fallback(text, force, clipboard::write_text, write_osc52_to_terminal)
 }
 
+fn probe_terminal_colors(timeout: Duration) -> (Option<String>, Option<String>) {
+    let (tmux, screen) = clipboard::multiplexer_env(|key| std::env::var(key).ok());
+    let query = terminal_mod::osc_color_queries_wrapped(tmux, screen);
+    let mut stdout = std::io::stdout();
+    if stdout
+        .write_all(query.as_bytes())
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        return (None, None);
+    }
+    let mut probe = terminal_mod::OscColorProbe::new(
+        now_ms(),
+        timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+    );
+    let deadline = Instant::now() + timeout;
+    let mut stdin = std::io::stdin();
+    while !probe.is_complete() && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match event::poll(remaining.min(Duration::from_millis(25))) {
+            Ok(true) => {
+                let mut buffer = [0u8; 64];
+                match stdin.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        probe.feed(&buffer[..read]);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    (
+        probe.background().map(str::to_owned),
+        probe.foreground().map(str::to_owned),
+    )
+}
+
 fn query_osc52_clipboard(timeout: Duration) -> Option<String> {
     let (tmux, screen) = clipboard::multiplexer_env(|key| std::env::var(key).ok());
     let query = clipboard::osc52_query_wrapped(tmux, screen);
@@ -300,6 +339,21 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                                 Ok(Ok(())) => Some(format!("Exported transcript to {target}.")),
                                 Ok(Err(error)) => Some(format!("Export failed: {error}")),
                                 Err(error) => Some(format!("Export failed: {error}")),
+                            };
+                            if let Some(message) = message {
+                                let _ = tx.send(LoopMsg::LocalNotice(message));
+                            }
+                        }
+                        LocalAction::WriteSaveFile { path, content } => {
+                            let target = path.clone();
+                            let message = match tokio::task::spawn_blocking(move || {
+                                state::write_text_file(std::path::Path::new(&path), &content)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => Some(format!("conversation saved to: {target}")),
+                                Ok(Err(error)) => Some(format!("failed to save: {error}")),
+                                Err(error) => Some(format!("failed to save: {error}")),
                             };
                             if let Some(message) = message {
                                 let _ = tx.send(LoopMsg::LocalNotice(message));
@@ -634,6 +688,14 @@ async fn main() -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     terminal.clear().context("clear terminal")?;
 
+    let color_probe = if std::io::stdout().is_terminal() {
+        probe_terminal_colors(Duration::from_millis(
+            terminal_mod::OSC_COLOR_PROBE_TIMEOUT_MS,
+        ))
+    } else {
+        (None, None)
+    };
+
     let (tx, mut rx) = mpsc::unbounded_channel::<LoopMsg>();
     let stop_input = Arc::new(AtomicBool::new(false));
     let input_paused = Arc::new(AtomicBool::new(false));
@@ -709,6 +771,7 @@ async fn main() -> anyhow::Result<()> {
         theme_env_pinned,
         auto_resume_recent,
     });
+    app.apply_terminal_color_probe(color_probe.0, color_probe.1);
     for hint in terminal_setup::terminal_parity_hints_for_env() {
         app.append_system(hint.message);
     }

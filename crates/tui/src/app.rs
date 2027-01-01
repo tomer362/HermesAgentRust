@@ -18,6 +18,7 @@ use crate::catalog::{
     apply_completion, byte_offset_for_char_index, completion_request_for_input,
     parse_completion_result,
 };
+use crate::dock::IndicatorStyle;
 use crate::mcp_interactive::{McpInteractiveUi, parse_pending_requests};
 use crate::paste::{
     ExpandedPaste, PasteSpan, PasteToken, collapse_paste_span, expand_paste_chip,
@@ -29,13 +30,13 @@ use crate::program_status::{
     derive_program_status, error_outcome,
 };
 use crate::protocol::{
-    ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, ContextUsage, ControlSnapshot,
+    ApprovalPrompt, BatteryInfo, ClarifyPrompt, ClarifyQuestion, ContextUsage, ControlSnapshot,
     EventsSinceResult, GatewayEvent, SessionInfo, SessionRow, SubagentEntry, TodoSnapshot,
     ToolStatus, ToolTrace, UsageSummary, ValuePrompt, clarify_revisit_state, compact_args,
-    parse_active_sessions, parse_context_usage, parse_control_snapshot, parse_event_params,
-    parse_events_since, parse_open_requests, parse_server_request, parse_session_create_result,
-    parse_session_history, parse_session_list, parse_session_snapshot, parse_subagent_list,
-    parse_subagent_tail, truncate_chars,
+    parse_active_sessions, parse_battery_info, parse_context_usage, parse_control_snapshot,
+    parse_event_params, parse_events_since, parse_open_requests, parse_prompt_cache_update,
+    parse_server_request, parse_session_create_result, parse_session_history, parse_session_list,
+    parse_session_snapshot, parse_subagent_list, parse_subagent_tail, truncate_chars,
 };
 use crate::skin::{Skin, SkinBranding};
 use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
@@ -295,8 +296,8 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef {
         name: "statusbar",
         aliases: &["sb"],
-        args_hint: "[full|compact|off|top|bottom|toggle]",
-        description: "set the footer status bar mode and placement",
+        args_hint: "[full|compact|off|top|bottom|toggle|battery|indicator]",
+        description: "set the footer status bar mode, placement, battery or busy indicator",
     },
     SlashCommandDef {
         name: "active",
@@ -411,34 +412,61 @@ pub enum PickerEditor {
 }
 
 impl SessionPickerState {
+    fn row_visible(&self, row: &SessionRow, needle: &str) -> bool {
+        if !self.include_archived && row.archived {
+            return false;
+        }
+        if !self.include_hidden && row.hidden {
+            return false;
+        }
+        if needle.is_empty() {
+            return true;
+        }
+        let haystack = format!(
+            "{} {} {} {} {}",
+            row.title, row.preview, row.id, row.source, row.status
+        )
+        .to_ascii_lowercase();
+        haystack.contains(needle)
+    }
+
     pub fn visible_indices(&self) -> Vec<usize> {
         let needle = self.query.trim().to_ascii_lowercase();
         let filtered: Vec<usize> = self
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| {
-                if !self.include_archived && row.archived {
-                    return None;
-                }
-                if !self.include_hidden && row.hidden {
-                    return None;
-                }
-                if needle.is_empty() {
-                    return Some(index);
-                }
-                let haystack = format!(
-                    "{} {} {} {} {}",
-                    row.title, row.preview, row.id, row.source, row.status
-                )
-                .to_ascii_lowercase();
-                haystack.contains(&needle).then_some(index)
-            })
+            .filter_map(|(index, row)| self.row_visible(row, &needle).then_some(index))
             .collect();
         if !self.group_lineage {
             return filtered;
         }
         self.grouped_indices(&filtered)
+    }
+
+    /// Number of visible rows without materializing the full index list
+    /// (lineage grouping only reorders, it never filters rows out).
+    pub fn visible_count(&self) -> usize {
+        let needle = self.query.trim().to_ascii_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| self.row_visible(row, &needle))
+            .count()
+    }
+
+    /// Visible row index at `slot`; avoids allocating every index for the
+    /// non-grouped picker path so very large lists stay bounded per frame.
+    pub fn visible_at(&self, slot: usize) -> Option<usize> {
+        if self.group_lineage {
+            return self.visible_indices().get(slot).copied();
+        }
+        let needle = self.query.trim().to_ascii_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.row_visible(row, &needle))
+            .nth(slot)
+            .map(|(index, _)| index)
     }
 
     fn grouped_indices(&self, filtered: &[usize]) -> Vec<usize> {
@@ -494,18 +522,18 @@ impl SessionPickerState {
     }
 
     pub fn selected_visible_index(&self) -> Option<usize> {
-        let visible = self.visible_indices();
-        if visible.is_empty() {
-            None
-        } else {
-            Some(self.selected.min(visible.len() - 1))
-        }
+        let total = self.visible_count();
+        (total > 0).then(|| self.selected.min(total - 1))
     }
 
     pub fn selected_row(&self) -> Option<&SessionRow> {
-        let visible = self.visible_indices();
-        let slot = self.selected_visible_index()?;
-        visible.get(slot).and_then(|index| self.rows.get(*index))
+        let total = self.visible_count();
+        if total == 0 {
+            return None;
+        }
+        let slot = self.selected.min(total - 1);
+        let index = self.visible_at(slot)?;
+        self.rows.get(index)
     }
 
     pub fn marked_or_selected_rows(&self) -> Vec<SessionRow> {
@@ -788,6 +816,7 @@ pub enum LocalAction {
     ReadClipboard,
     EditText { initial: String },
     WriteFile { path: String, content: String },
+    WriteSaveFile { path: String, content: String },
     TerminalSetup { target: String },
     SaveState { dir: PathBuf, state: TuiState },
 }
@@ -946,6 +975,23 @@ pub enum RequestTag {
     ConfigGetPersonality,
     ConfigSetPersonality {
         name: String,
+    },
+    ConfigGetIndicator,
+    ConfigSetIndicator {
+        style: String,
+    },
+    ConfigSetBattery {
+        enabled: bool,
+    },
+    BatteryPoll,
+    BatteryStatus {
+        enabled: bool,
+    },
+    SessionExport {
+        session_id: String,
+        format: String,
+        redact: bool,
+        filename: Option<String>,
     },
     AutoResumeConfig,
     MostRecent {
@@ -1121,6 +1167,14 @@ pub struct App {
     pub paste_span: Option<PasteSpan>,
     pub now_ms: u64,
     pub turn_started_ms: Option<u64>,
+    pub last_turn_ended_ms: Option<u64>,
+    pub probed_background: Option<String>,
+    pub probed_foreground: Option<String>,
+    pub indicator_style: IndicatorStyle,
+    pub battery_enabled: bool,
+    pub battery: Option<BatteryInfo>,
+    pub last_battery_poll_ms: Option<u64>,
+    pub prompt_cache_warm_until: Option<f64>,
     last_agent_poll_ms: Option<u64>,
     last_stats_poll_ms: Option<u64>,
     last_active_poll_ms: Option<u64>,
@@ -1166,7 +1220,13 @@ impl App {
             .status_bar_position()
             .and_then(StatusBarPlacement::parse)
             .unwrap_or_default();
-        Self {
+        let indicator_style = options
+            .initial_state
+            .indicator_style()
+            .and_then(IndicatorStyle::parse)
+            .unwrap_or_default();
+        let battery_enabled = options.initial_state.battery_enabled().unwrap_or(false);
+        let mut app = Self {
             connection: ConnectionState::Connecting,
             session_id: None,
             session_info: SessionInfo::default(),
@@ -1218,6 +1278,14 @@ impl App {
             paste_span: None,
             now_ms: 0,
             turn_started_ms: None,
+            last_turn_ended_ms: None,
+            probed_background: None,
+            probed_foreground: None,
+            indicator_style,
+            battery_enabled,
+            battery: None,
+            last_battery_poll_ms: None,
+            prompt_cache_warm_until: None,
             last_agent_poll_ms: None,
             last_stats_poll_ms: None,
             last_active_poll_ms: None,
@@ -1240,7 +1308,9 @@ impl App {
             history_pos: None,
             history_draft: String::new(),
             connected_once: false,
-        }
+        };
+        app.reapply_theme();
+        app
     }
 
     fn save_state_effects(&self) -> Vec<Effect> {
@@ -1301,7 +1371,7 @@ impl App {
 
     fn search_panel_effect(&mut self, query: String) -> Vec<Effect> {
         let query = query.trim().to_owned();
-        let matches = search_transcript_matches(&self.transcript, &query);
+        let matches = search_transcript_matches(&self.transcript, self.streaming.as_ref(), &query);
         self.panel = Some(PanelState::TranscriptSearch(TranscriptSearchState {
             query,
             selected: 0,
@@ -1394,20 +1464,62 @@ impl App {
         true
     }
 
-    fn reapply_theme(&mut self) {
-        let base = Theme::from_name(self.theme.name);
-        self.theme = match &self.skin {
+    fn resolve_theme(&self, name: ThemeName) -> Theme {
+        let base = Theme::resolve_with_probe(
+            name,
+            self.probed_background.as_deref(),
+            self.probed_foreground.as_deref(),
+        );
+        let themed = match &self.skin {
             Some(skin) => base.with_skin(skin),
             None => base,
         };
+        crate::theme::normalize_for_ansi_light_terminal(
+            themed,
+            |key| std::env::var(key).ok(),
+            themed.resolved == ThemeName::Light,
+        )
+    }
+
+    fn reapply_theme(&mut self) {
+        let name = self.theme.name;
+        self.theme = self.resolve_theme(name);
     }
 
     fn set_theme_name(&mut self, name: ThemeName) {
-        let base = Theme::from_name(name);
-        self.theme = match &self.skin {
-            Some(skin) => base.with_skin(skin),
-            None => base,
-        };
+        self.theme = self.resolve_theme(name);
+    }
+
+    /// Apply live OSC 10/11 probe answers. Exactly `#000000` is the unset
+    /// default fingerprint and is distrusted; the foreground is the polarity
+    /// tiebreaker for transparent profiles. Explicit env/theme pins still win
+    /// inside theme resolution.
+    pub fn apply_terminal_color_probe(
+        &mut self,
+        background: Option<String>,
+        foreground: Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(background) = background
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| value != "#000000" && crate::terminal::parse_osc_color(value).is_some())
+            && self.probed_background.is_none()
+        {
+            self.probed_background = Some(background);
+            changed = true;
+        }
+        if let Some(foreground) = foreground
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| crate::terminal::parse_osc_color(value).is_some())
+            && self.probed_foreground.is_none()
+        {
+            self.probed_foreground = Some(foreground);
+            changed = true;
+        }
+        if changed {
+            self.reapply_theme();
+        }
+        changed
     }
 
     fn refresh_git_branch(&mut self) {
@@ -1719,6 +1831,7 @@ impl App {
         self.last_agent_poll_ms = None;
         self.last_stats_poll_ms = None;
         self.last_active_poll_ms = None;
+        self.last_battery_poll_ms = None;
         self.mcp_poll_in_flight = false;
         self.mcp_poll_supported = true;
         self.notice = None;
@@ -1739,6 +1852,10 @@ impl App {
             method: "config.get".to_owned(),
             params: json!({ "key": "theme" }),
         });
+        if self.battery_enabled {
+            self.last_battery_poll_ms = Some(now_ms);
+            effects.push(Self::battery_poll_effect());
+        }
         if let Some(target) = self.pending_resume.take() {
             effects.push(self.resume_effect(target, false, true));
         } else if let Some(session_id) = self.session_id.clone() {
@@ -1859,6 +1976,16 @@ impl App {
         }
     }
 
+    fn battery_poll_effect() -> Effect {
+        Effect::Request {
+            tag: RequestTag::BatteryPoll,
+            method: "system.battery".to_owned(),
+            params: json!({}),
+        }
+    }
+
+    pub const BATTERY_POLL_INTERVAL_MS: u64 = 30_000;
+
     /// Periodic client tick (called by the terminal loop's ticker; tests call
     /// it with explicit timestamps): advances the spinner/elapsed clock and
     /// refreshes `subagent.list` / `session.stats` on bounded intervals.
@@ -1867,10 +1994,18 @@ impl App {
         if !matches!(self.connection, ConnectionState::Connected) {
             return Vec::new();
         }
-        let Some(session_id) = self.session_id.clone() else {
-            return Vec::new();
-        };
         let mut effects = Vec::new();
+        if self.battery_enabled
+            && self
+                .last_battery_poll_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= Self::BATTERY_POLL_INTERVAL_MS)
+        {
+            self.last_battery_poll_ms = Some(now_ms);
+            effects.push(Self::battery_poll_effect());
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return effects;
+        };
         if self
             .last_agent_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= AGENT_POLL_INTERVAL_MS)
@@ -2108,7 +2243,12 @@ impl App {
                 self.focused_entry = None;
                 Vec::new()
             }
-            GatewayEvent::ToolStart { tool_id, name, .. } => {
+            GatewayEvent::ToolStart {
+                tool_id,
+                name,
+                args,
+                ..
+            } => {
                 self.running = true;
                 self.focused_entry = None;
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
@@ -2119,12 +2259,16 @@ impl App {
                 {
                     tool.name = name;
                     tool.status = ToolStatus::Running;
+                    if args.is_some() {
+                        tool.args = args;
+                    }
                 } else {
                     streaming.tools.push(ToolTrace {
                         tool_id,
                         name,
                         status: ToolStatus::Running,
                         detail: None,
+                        args,
                     });
                 }
                 self.scroll_from_bottom = 0;
@@ -2164,6 +2308,7 @@ impl App {
                         name,
                         status,
                         detail: result_summary,
+                        args: None,
                     });
                 }
                 Vec::new()
@@ -2218,8 +2363,15 @@ impl App {
                 self.set_todo_snapshot(todo);
                 Vec::new()
             }
-            GatewayEvent::SessionUsage { usage, .. } => {
+            GatewayEvent::SessionUsage {
+                usage,
+                prompt_cache,
+                ..
+            } => {
                 self.merge_context(usage);
+                if let Some(update) = prompt_cache {
+                    self.prompt_cache_warm_until = update;
+                }
                 Vec::new()
             }
             GatewayEvent::StatusUpdate { kind, text, .. } => {
@@ -2338,6 +2490,7 @@ impl App {
             response_previewed,
         ));
         self.turn_started_ms = None;
+        self.last_turn_ended_ms = Some(self.now_ms);
         if let Some(context) = context {
             self.merge_context(context);
         }
@@ -3873,13 +4026,116 @@ impl App {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return Vec::new();
                 }
-                if let Ok(value) = result
-                    && let Some(usage) = parse_context_usage(&value)
-                {
-                    self.merge_context(usage);
+                if let Ok(value) = result {
+                    if let Some(usage) = parse_context_usage(&value) {
+                        self.merge_context(usage);
+                    }
+                    if let Some(update) = parse_prompt_cache_update(&value) {
+                        self.prompt_cache_warm_until = update;
+                    }
                 }
                 Vec::new()
             }
+            RequestTag::BatteryPoll => {
+                if let Ok(value) = result {
+                    self.battery = parse_battery_info(&value);
+                }
+                Vec::new()
+            }
+            RequestTag::BatteryStatus { enabled } => {
+                let state = if enabled { "on" } else { "off" };
+                let message = match result {
+                    Ok(value) => match parse_battery_info(&value)
+                        .filter(|info| info.available && info.percent.is_some())
+                    {
+                        Some(info) => {
+                            let icon = if info.plugged == Some(true) {
+                                "⚡"
+                            } else {
+                                "🔋"
+                            };
+                            format!(
+                                "battery indicator {state} — currently {icon} {}%",
+                                info.percent.unwrap_or(0)
+                            )
+                        }
+                        None => format!(
+                            "battery indicator {state} — no battery detected on this machine"
+                        ),
+                    },
+                    Err(_) => format!("battery indicator {state}"),
+                };
+                self.set_notice(message.clone());
+                self.append_system(message);
+                Vec::new()
+            }
+            RequestTag::ConfigGetIndicator => {
+                let style = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| value.get("value").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|value| IndicatorStyle::parse(value).is_some())
+                    .map(|value| IndicatorStyle::parse(value).unwrap_or_default())
+                    .unwrap_or(self.indicator_style);
+                self.indicator_style = style;
+                self.persisted_state.set_indicator(style.label());
+                let notice = format!("indicator: {}", style.label());
+                self.set_notice(notice.clone());
+                self.append_system(notice);
+                self.save_state_effects()
+            }
+            RequestTag::ConfigSetIndicator { .. } | RequestTag::ConfigSetBattery { .. } => {
+                Vec::new()
+            }
+            RequestTag::SessionExport {
+                session_id,
+                format,
+                redact: _,
+                filename,
+            } => match result {
+                Ok(value) => {
+                    let Some(content) = value.get("content").and_then(Value::as_str) else {
+                        self.append_error("failed to save: export returned no content");
+                        self.set_notice("failed to save");
+                        return Vec::new();
+                    };
+                    let payload_filename = value
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let cwd = if !self.session_info.cwd.trim().is_empty() {
+                        self.session_info.cwd.trim().to_owned()
+                    } else {
+                        self.initial_cwd.clone().unwrap_or_default()
+                    };
+                    let path = crate::save::resolve_save_destination(
+                        payload_filename,
+                        &format,
+                        filename.as_deref(),
+                        &cwd,
+                        self.state_dir.as_deref(),
+                        |key| std::env::var(key).ok(),
+                    )
+                    .to_string_lossy()
+                    .into_owned();
+                    let notice = format!("conversation saved to: {path}");
+                    self.set_notice(notice.clone());
+                    self.append_system(notice);
+                    let _ = session_id;
+                    vec![Effect::Local {
+                        action: LocalAction::WriteSaveFile {
+                            path,
+                            content: content.to_owned(),
+                        },
+                    }]
+                }
+                Err(error) => {
+                    self.append_error(format!("failed to save: {error}"));
+                    self.set_notice("failed to save");
+                    Vec::new()
+                }
+            },
             RequestTag::McpInteractivePoll => {
                 self.mcp_poll_in_flight = false;
                 match result {
@@ -3955,6 +4211,8 @@ impl App {
         self.paste_span = None;
         self.paste_tokens.clear();
         self.turn_started_ms = None;
+        self.last_turn_ended_ms = None;
+        self.prompt_cache_warm_until = None;
         self.last_agent_poll_ms = Some(self.now_ms);
         self.last_stats_poll_ms = Some(self.now_ms);
         if announce {
@@ -4044,6 +4302,8 @@ impl App {
         self.paste_span = None;
         self.paste_tokens.clear();
         self.turn_started_ms = None;
+        self.last_turn_ended_ms = None;
+        self.prompt_cache_warm_until = None;
         self.last_agent_poll_ms = Some(self.now_ms);
         self.last_stats_poll_ms = Some(self.now_ms);
         let restored = self.restore_queue_for(&sid);
@@ -5054,7 +5314,8 @@ impl App {
                     Some(PanelState::TranscriptSearch(search)) => search.query.clone(),
                     _ => String::new(),
                 };
-                let matches = search_transcript_matches(&self.transcript, &query);
+                let matches =
+                    search_transcript_matches(&self.transcript, self.streaming.as_ref(), &query);
                 if let Some(PanelState::TranscriptSearch(search)) = self.panel.as_mut() {
                     search.matches = matches;
                 }
@@ -5069,6 +5330,10 @@ impl App {
                         entry_index + 1,
                         self.transcript.len()
                     ));
+                } else if self.streaming.is_some() && entry_index == self.transcript.len() {
+                    self.focused_entry = None;
+                    self.scroll_from_bottom = 0;
+                    self.set_notice("Jumped to live turn");
                 } else {
                     self.notice = None;
                 }
@@ -5657,6 +5922,120 @@ impl App {
             }
             _ => self.enqueue_local(trimmed.to_owned()),
         }
+    }
+
+    /// Text (and role) shown for one transcript-search match. The live
+    /// streaming turn is a virtual match at `transcript.len()`.
+    pub fn search_match_content(&self, index: usize) -> Option<(Role, String)> {
+        if let Some(entry) = self.transcript.get(index) {
+            return Some((entry.role, entry_search_haystack(entry)));
+        }
+        if index == self.transcript.len()
+            && let Some(streaming) = self.streaming.as_ref()
+        {
+            return Some((Role::Assistant, streaming_search_haystack(streaming)));
+        }
+        None
+    }
+
+    fn export_markdown_effect(&mut self, arg: &str) -> Vec<Effect> {
+        let content = self.export_markdown();
+        let path = if arg.trim().is_empty() {
+            self.export_path_for(self.session_id.as_deref())
+        } else {
+            let raw = arg.trim().trim_matches(['"', '\'']);
+            state::expand_path(raw).to_string_lossy().into_owned()
+        };
+        if path.is_empty() {
+            self.append_system("Usage: /export [path]");
+            return Vec::new();
+        }
+        self.set_notice(format!("Exporting to {path}…"));
+        self.append_system(format!("Exporting transcript to {path}…"));
+        vec![Effect::Local {
+            action: LocalAction::WriteFile { path, content },
+        }]
+    }
+
+    fn handle_statusbar_indicator(&mut self, arg: &str) -> Vec<Effect> {
+        let value = arg.trim().to_ascii_lowercase();
+        if value.is_empty() {
+            self.set_notice("Reading indicator…");
+            return vec![Effect::Request {
+                tag: RequestTag::ConfigGetIndicator,
+                method: "config.get".to_owned(),
+                params: json!({ "key": "indicator" }),
+            }];
+        }
+        let Some(style) = IndicatorStyle::parse(&value) else {
+            self.append_system(format!(
+                "usage: /statusbar indicator [{}]",
+                IndicatorStyle::ALL.join("|")
+            ));
+            return Vec::new();
+        };
+        self.indicator_style = style;
+        self.persisted_state.set_indicator(style.label());
+        let notice = format!("indicator → {}", style.label());
+        self.set_notice(notice.clone());
+        self.append_system(notice);
+        let mut effects = self.save_state_effects();
+        effects.push(Effect::Request {
+            tag: RequestTag::ConfigSetIndicator {
+                style: style.label().to_owned(),
+            },
+            method: "config.set".to_owned(),
+            params: json!({ "key": "indicator", "value": style.label() }),
+        });
+        effects
+    }
+
+    fn handle_statusbar_battery(&mut self, arg: &str) -> Vec<Effect> {
+        let mode = arg.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "status" | "show" | "?") {
+            self.set_notice("Reading battery…");
+            return vec![Effect::Request {
+                tag: RequestTag::BatteryStatus {
+                    enabled: self.battery_enabled,
+                },
+                method: "system.battery".to_owned(),
+                params: json!({}),
+            }];
+        }
+        let next = if mode.is_empty() || mode == "toggle" {
+            Some(!self.battery_enabled)
+        } else {
+            match mode.as_str() {
+                "on" | "true" | "yes" => Some(true),
+                "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        };
+        let Some(next) = next else {
+            self.append_system("usage: /statusbar battery [on|off|status]");
+            return Vec::new();
+        };
+        self.battery_enabled = next;
+        if !next {
+            self.battery = None;
+            self.last_battery_poll_ms = None;
+        }
+        self.persisted_state.set_battery_enabled(next);
+        let state = if next { "on" } else { "off" };
+        let notice = format!("battery indicator {state}");
+        self.set_notice(notice.clone());
+        self.append_system(notice);
+        let mut effects = self.save_state_effects();
+        effects.push(Effect::Request {
+            tag: RequestTag::ConfigSetBattery { enabled: next },
+            method: "config.set".to_owned(),
+            params: json!({ "key": "battery", "value": state }),
+        });
+        if next {
+            self.last_battery_poll_ms = Some(self.now_ms);
+            effects.push(Self::battery_poll_effect());
+        }
+        effects
     }
 
     fn export_path_for(&self, session_id: Option<&str>) -> String {
@@ -6637,22 +7016,37 @@ impl App {
                     action: LocalAction::CopyText { text },
                 }]
             }
-            "export" | "save" => {
-                let content = self.export_markdown();
-                let path = if args.trim().is_empty() {
-                    self.export_path_for(self.session_id.as_deref())
-                } else {
-                    let raw = args.trim().trim_matches(['"', '\'']);
-                    state::expand_path(raw).to_string_lossy().into_owned()
-                };
-                if path.is_empty() {
-                    self.append_system("Usage: /export [path]");
-                    return Vec::new();
+            "export" => self.export_markdown_effect(&args),
+            "save" => {
+                let trimmed = args.trim();
+                let first = trimmed.split_whitespace().next().unwrap_or("");
+                let has_redact = trimmed.split_whitespace().last().is_some_and(|part| {
+                    matches!(part.to_ascii_lowercase().as_str(), "redact" | "--redact")
+                });
+                // Preserve the legacy `/save <path>` markdown export when the
+                // argument is a path rather than a save format.
+                if !trimmed.is_empty() && !has_redact && !crate::save::is_save_format(first) {
+                    return self.export_markdown_effect(trimmed);
                 }
-                self.set_notice(format!("Exporting to {path}…"));
-                self.append_system(format!("Exporting transcript to {path}…"));
-                vec![Effect::Local {
-                    action: LocalAction::WriteFile { path, content },
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("no active session — nothing to save");
+                    return Vec::new();
+                };
+                let parsed = crate::save::parse_save_args(trimmed);
+                self.set_notice("Saving conversation…");
+                vec![Effect::Request {
+                    tag: RequestTag::SessionExport {
+                        session_id: session_id.clone(),
+                        format: parsed.format.clone(),
+                        redact: parsed.redact,
+                        filename: parsed.filename.clone(),
+                    },
+                    method: "session.export".to_owned(),
+                    params: json!({
+                        "session_id": session_id,
+                        "format": parsed.format,
+                        "redact": parsed.redact,
+                    }),
                 }]
             }
             "paste" => {
@@ -6774,11 +7168,29 @@ impl App {
                 let value = args.trim().to_ascii_lowercase();
                 if value.is_empty() {
                     self.append_system(format!(
-                        "Status bar: {} · {} (usage: /statusbar [full|compact|off|top|bottom|toggle])",
+                        "Status bar: {} · {} · battery {} · indicator {} (usage: /statusbar [full|compact|off|top|bottom|toggle|battery|indicator])",
                         self.status_bar.label(),
-                        self.status_bar_placement.label()
+                        self.status_bar_placement.label(),
+                        if self.battery_enabled { "on" } else { "off" },
+                        self.indicator_style.label(),
                     ));
                     return Vec::new();
+                }
+                if value == "battery" || value.starts_with("battery ") {
+                    let rest = value
+                        .strip_prefix("battery")
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    return self.handle_statusbar_battery(&rest);
+                }
+                if value == "indicator" || value.starts_with("indicator ") {
+                    let rest = value
+                        .strip_prefix("indicator")
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    return self.handle_statusbar_indicator(&rest);
                 }
                 let mut changed = false;
                 match value.as_str() {
@@ -6812,7 +7224,9 @@ impl App {
                     }
                 }
                 if !changed {
-                    self.append_system("Usage: /statusbar [full|compact|off|top|bottom|toggle]");
+                    self.append_system(
+                        "Usage: /statusbar [full|compact|off|top|bottom|toggle|battery|indicator]",
+                    );
                     return Vec::new();
                 }
                 self.persisted_state.set_status_bar(self.status_bar.label());
@@ -7641,18 +8055,69 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<usize> {
     Some(score)
 }
 
-fn search_transcript_matches(transcript: &[TranscriptEntry], query: &str) -> Vec<usize> {
+fn tool_search_haystack(tool: &ToolTrace) -> String {
+    let mut out = String::new();
+    out.push_str(&tool.name);
+    if let Some(args) = tool.args.as_deref() {
+        out.push(' ');
+        out.push_str(args);
+    }
+    if let Some(detail) = tool.detail.as_deref() {
+        out.push(' ');
+        out.push_str(detail);
+    }
+    out
+}
+
+fn entry_search_haystack(entry: &TranscriptEntry) -> String {
+    let mut out = entry.text.clone();
+    for tool in &entry.tools {
+        out.push('\n');
+        out.push_str(&tool_search_haystack(tool));
+    }
+    out
+}
+
+fn streaming_search_haystack(streaming: &StreamingTurn) -> String {
+    let mut out = streaming.text.clone();
+    if !streaming.reasoning.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&streaming.reasoning);
+    }
+    for tool in &streaming.tools {
+        out.push('\n');
+        out.push_str(&tool_search_haystack(tool));
+    }
+    out
+}
+
+fn search_transcript_matches(
+    transcript: &[TranscriptEntry],
+    streaming: Option<&StreamingTurn>,
+    query: &str,
+) -> Vec<usize> {
     let needle = query.trim().to_ascii_lowercase();
     let mut matches = Vec::new();
     for (index, entry) in transcript.iter().enumerate() {
-        if entry.text.trim().is_empty() {
+        let haystack = entry_search_haystack(entry);
+        if haystack.trim().is_empty() {
             continue;
         }
-        if needle.is_empty() || entry.text.to_ascii_lowercase().contains(&needle) {
+        if needle.is_empty() || haystack.to_ascii_lowercase().contains(&needle) {
             matches.push(index);
             if matches.len() >= 200 {
                 break;
             }
+        }
+    }
+    if matches.len() < 200
+        && let Some(streaming) = streaming
+    {
+        let haystack = streaming_search_haystack(streaming);
+        if !haystack.trim().is_empty()
+            && (needle.is_empty() || haystack.to_ascii_lowercase().contains(&needle))
+        {
+            matches.push(transcript.len());
         }
     }
     matches

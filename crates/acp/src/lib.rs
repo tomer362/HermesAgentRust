@@ -20,10 +20,12 @@ pub mod logging;
 pub mod model_catalog;
 pub mod permissions;
 pub mod protocol;
+pub mod provenance;
 pub mod provider_client;
 pub mod runner;
 pub mod server;
 pub mod session_config;
+pub mod staging;
 pub mod terminal;
 pub mod updates;
 

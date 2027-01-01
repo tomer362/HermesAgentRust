@@ -308,3 +308,33 @@ fn deterministic_snapshot_of_markdown_and_status_tracker_frames() {
     let outcome = completion_outcome(false, "complete", None, "answer", false);
     assert_eq!(outcome.state, ProgramState::Done);
 }
+
+#[test]
+fn osc_color_probe_and_theme_probe_contract() {
+    let mut app = App::with_options(hermes_tui::AppOptions {
+        initial_theme: Some(ThemeName::Auto),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    // Pure black is the unset-default fingerprint and never lands in the slot.
+    assert!(!app.apply_terminal_color_probe(Some("#000000".to_owned()), None));
+    assert!(app.probed_background.is_none());
+    assert!(app.apply_terminal_color_probe(Some("#1e1e2e".to_owned()), Some("#cccccc".to_owned())));
+    assert_eq!(app.probed_background.as_deref(), Some("#1e1e2e"));
+    assert_eq!(app.probed_foreground.as_deref(), Some("#cccccc"));
+    // First writer wins on a re-probe.
+    assert!(!app.apply_terminal_color_probe(Some("#ffffff".to_owned()), None));
+    assert_eq!(app.probed_background.as_deref(), Some("#1e1e2e"));
+
+    let mut probe = hermes_tui::terminal::OscColorProbe::new(500, 150);
+    let replies =
+        probe.feed(b"\x1b]11;rgb:1e1e/2a2a/3f3f\x07\x1b]10;rgba:cccc/cccc/cccc/ffff\x1b\\");
+    assert_eq!(replies.len(), 2);
+    assert_eq!(probe.background(), Some("#1e2a3f"));
+    assert_eq!(probe.foreground(), Some("#cccccc"));
+    assert!(probe.is_complete());
+    assert!(probe.expired(650));
+    assert_eq!(
+        hermes_tui::terminal::polarity_background_from_foreground("#cccccc"),
+        Some("#1e1e1e")
+    );
+}

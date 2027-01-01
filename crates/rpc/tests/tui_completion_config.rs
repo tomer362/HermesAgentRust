@@ -489,3 +489,45 @@ async fn quick_and_skill_commands_catalog_resolve_and_dispatch_round_trip() {
             .contains("Unknown command /does-not-exist")
     );
 }
+
+#[tokio::test]
+async fn config_indicator_and_battery_preferences_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root, fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let indicator = wire.result("config.get", json!({"key": "indicator"})).await;
+    assert_eq!(indicator["key"], "indicator");
+    assert_eq!(indicator["value"], "kaomoji");
+    let set_indicator = wire
+        .result("config.set", json!({"key": "indicator", "value": "emoji"}))
+        .await;
+    assert_eq!(set_indicator["value"], "emoji");
+    assert_eq!(set_indicator["scope"], "global");
+    let indicator = wire.result("config.get", json!({"key": "indicator"})).await;
+    assert_eq!(indicator["value"], "emoji");
+    let invalid = wire
+        .error("config.set", json!({"key": "indicator", "value": "bogus"}))
+        .await;
+    assert_eq!(invalid["code"], 4002);
+
+    let battery = wire.result("config.get", json!({"key": "battery"})).await;
+    assert_eq!(battery["key"], "battery");
+    assert_eq!(battery["value"], "off");
+    let set_battery = wire
+        .result("config.set", json!({"key": "battery", "value": "on"}))
+        .await;
+    assert_eq!(set_battery["value"], "on");
+    let battery = wire.result("config.get", json!({"key": "battery"})).await;
+    assert_eq!(battery["value"], "on");
+    let off = wire
+        .result("config.set", json!({"key": "battery", "value": "off"}))
+        .await;
+    assert_eq!(off["value"], "off");
+    let invalid = wire
+        .error("config.set", json!({"key": "battery", "value": "maybe"}))
+        .await;
+    assert_eq!(invalid["code"], 4002);
+}

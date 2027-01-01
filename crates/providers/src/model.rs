@@ -192,6 +192,16 @@ impl ChatModel {
         }
     }
 
+    /// The per-request service-tier override currently configured on this client, if any.
+    pub fn service_tier(&self) -> Option<&str> {
+        match self {
+            Self::Fixture(_) | Self::Bedrock(_) | Self::Gemini(_) => None,
+            Self::Completions(model) => model.service_tier.as_deref(),
+            Self::Messages(model) => model.service_tier.as_deref(),
+            Self::Responses(model) => model.service_tier.as_deref(),
+        }
+    }
+
     /// Merge a custom provider's `extra_body` into every request body.
     pub fn with_extra_body(mut self, extra_body: Option<serde_json::Value>) -> Self {
         let extra_body = extra_body

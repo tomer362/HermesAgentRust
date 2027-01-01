@@ -150,6 +150,47 @@ file-write refusals are unchanged when no new option/config is used.
     providers yield 503 only if none accepts), and audits `token_auth_success` /
     `token_auth_failure` without credentials. `/api/status` advertises `peer_access` contract 1
     while a registered provider supports peer passes.
+  - **Drain service credential** (`crates/gateway/src/api_server/dashboard/drain_auth.rs`, port
+    of `plugins/dashboard_auth/drain`): `HERMES_DASHBOARD_DRAIN_SECRET` plus
+    `dashboard.drain_auth.scope` / `min_secret_chars` resolve a non-interactive
+    `DashboardTokenProvider` with upstream's fail-closed strength gate (length, >=16 distinct
+    chars, >=128 Shannon bits; rejection text never echoes the secret), constant-time bearer
+    verify and `drain-control` principal with the configured scope. Registration opts the exact
+    `/api/gateway/drain` path into the token route seam at dashboard startup; an absent/weak
+    secret or a token on any other route leaves behavior unchanged, and `token_auth_*` audited
+    rows never include the bearer.
+  - **Peer-pass routes and audit** (`crates/gateway/src/api_server/dashboard/peer.rs`, port of
+    `hermes_cli/dashboard_auth/peer_pass.py` + `hermes_cli/web_routers/peer.py`): `/api/peer/...`
+    is owned by peer-pass verification (cookies, deployment tokens and native tickets never open
+    it; no `supports_peer_pass` provider answers 404 `peer_access_unavailable`; bearer passes
+    stack across providers with first match, later accept beats an earlier outage, internal
+    errors skipped, outage 503; audits `token_auth_failure` with `no_peer_pass`/
+    `peer_pass_rejected`/`provider_unreachable`/`insufficient_scope`). The upstream method/path
+    permission table (`agents:message` vs `agents:control`, control includes messaging) gates
+    forwarded requests; unknown/outside-table paths, traversal segments, empty segments and
+    control characters answer 404, encoded slashes stay in one segment and are re-quoted
+    upstream, and the checked query is re-encoded before forwarding. Messaging passes are
+    restricted to the canonical Bot Chat (exact-title listing, create, session/run lookup
+    preflights) and to the plain-text fields `hermes peer` sends; turns credit the verified pass
+    holder as `author.id = provider:principal` while keeping display name/bot/hops. Caller
+    credentials/provenance/origin/forwarding headers are dropped, `X-Hermes-Session-Key` and its
+    response header are control-only, the agent's own key is attached only by the loopback
+    forwarder, and response headers are allowlisted. Control actions write `peer_control` audit
+    rows (principal, provider, method, path, profile, status, ip), including 502 dropped-request
+    rows. The forwarder is an injectable `PeerGatewayForwarder` seam with a reqwest loopback
+    default; buffered response bodies are adapted to the gateway's single-listener architecture
+    (streaming SSE relay and multiplexed remote-profile listeners remain gaps).
+  - **Profile redaction policy** (`crates/config/src/redaction.rs`): resolves
+    `HERMES_REDACT_SECRETS` (profile `.env`/process env first) over `security.redact_secrets`
+    plus `security.redact_phone_numbers` per profile root; `RedactOptions::redact_enabled` gates
+    non-forced shape passes while keeping registered vault/secret-source exact-value scrubbing
+    and strict log URLs. Both `hermes logs` (agent.log) and gateway `logging::append`
+    (gateway.log) apply the active profile root's own policy (`security.redact_secrets: false`
+    opt-out, profile `.env` override), giving routed profiles independent log policies. A
+    bounded per-profile `RedactionPolicyCache` (`for_profile_cached`, injectable loader, 64-entry
+    LRU eviction) keys the resolved policy by profile root plus `config.yaml`/`.env` metadata
+    (mtime + length) stamps, so repeated routed-profile log writes reuse the last resolution and
+    config/env edits invalidate it on the next write.
   - **Approval-display and structured redaction hardening**:
     `redact_approval_display` / `sanitize_command_for_display`
     (`crates/tools/src/redact/approval.rs`, port of `agent/redact_approval_display.py`) escape
@@ -211,8 +252,13 @@ file-write refusals are unchanged when no new option/config is used.
   unload pattern cleanup), `crates/config/src/{vault,redaction}.rs` (scoped exact values, env/config
   precedence), `crates/cli/src/{security_posture,logs_cmd}.rs` (root/sshd/mount/network evaluators,
   startup warning idempotency and per-profile log opt-out/URL strictness),
-  `crates/gateway/src/api_server/dashboard/{audit.rs,tests.rs}` (nested token-key dropping,
-  UTC timestamp, cap-crossing rotation, three backups, injectable-clock login rate limiter).
+  `crates/gateway/src/api_server/dashboard/{audit.rs,tests.rs,auth_depth_tests.rs}`
+  (nested token-key dropping, UTC timestamp, cap-crossing rotation, three backups,
+  injectable-clock login rate limiter, drain provider loopback token route/audit test),
+  `drain_auth.rs` (strength gate/config knobs/constant-time provider/registration),
+  `peer.rs` + `peer_tests.rs` (path/query parsing, route table, Bot Chat/fields/author rules,
+  auth outcomes, profiles, header/response filtering, control audit rows, forwarder errors),
+  and `crates/config/src/redaction.rs` (cache reuse/invalidation/eviction).
 - CLI integration tests: `security_cli` (posture warnings in JSON/text), `doctor_cli`
   (posture advisories keep doctor passing), `approvals_test` (imported `command_allowlist` and
   saved `terminal` store grants, no store creation on read-only dry-run, hardline unchanged),
@@ -229,14 +275,17 @@ file-write refusals are unchanged when no new option/config is used.
   constructs Rust's `regex` crate rejects (non-trailing lookaround, backreferences) remain beyond
   this bounded slice.
 - Routed-profile logging policies are resolved per root on write/append for both `agent.log` and
-  gateway logs; there is no long-lived in-memory per-profile policy cache like upstream's logging
-  router notes, and detached gateway stdio / ACP logs remain forced-redacted.
-- Dashboard auth has a token-provider route seam and `token_auth_*` audit rows, but no
-  production route is registered through it and there is no provider plugin registry;
-  peer-pass verification/`/api/peer` routes and `peer_control` audit rows are not ported (only
-  the `/api/status` `peer_access` contract advertisement is modeled). Native-app PKCE flow
-  (`native_*`) events remain partial; `session_verify_failure`, refresh/logout/login/
-  login_failure, session_rejected, ws_ticket_* and ops/env reveal audit rows are present.
+  gateway logs through a metadata-stamped LRU policy cache; detached gateway stdio / ACP logs
+  remain forced-redacted.
+- Dashboard auth registers the production `drain-secret` token provider and the exact
+  `/api/gateway/drain` token route, and `/api/peer/...` implements peer-pass verification,
+  permission/Bot-Chat/body scoping, header filtering and `peer_control` audit rows behind an
+  injectable forwarder. Remaining dashboard-auth gaps: there is no general plugin provider
+  registry, the default peer forwarder buffers response bodies (SSE streaming relay is not
+  ported) and resolves only the served single-profile listener (multiplexed `/p/<profile>`
+  loopback targets answer `profile_unknown`), and native-app PKCE flow (`native_*`) events
+  remain partial (`session_verify_failure`, refresh/logout/login/login_failure,
+  session_rejected, ws_ticket_* and ops/env reveal audit rows are present).
 - Startup security posture checks are surfaced by `doctor`/`security audit` and logged at
   gateway boot, CLI chat startup, ACP startup and TUI `--profile-root` startup; short-lived
   commands intentionally do not run/log the startup audit, and the Python venv scan stays not

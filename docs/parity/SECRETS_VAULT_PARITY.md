@@ -218,6 +218,16 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   upstream-like classification (`vault::register_secret_source_values_for`: secret-named or
   credential-shaped values, multiline/PEM body lines, bounded per-scope forms; mundane bulk config
   such as `AWS_REGION=eu-central-1` is never scrubbed).
+- Per-profile hydration bookkeeping/reconciliation (`secret_sources/lifecycle.rs`): each
+  profile tracks which source supplied which applied names (value-free snapshots, `Debug` never
+  prints values, bounded to 256 tracked profiles). Full reconciliation reports an
+  added/changed/revoked `HydrationDelta` and revokes values a disabled, removed or failing
+  source no longer supplies from the overlay and the `secret-sources` redaction origin;
+  single-source `sync --apply` preserves the other sources' last snapshot and lets the synced
+  source win names it now supplies; `revoke_profile_secret_sources` drops overlay, redaction and
+  bookkeeping together. The gateway api_server applies the served profile's enabled sources at
+  startup before reading `API_SERVER_KEY` (upstream startup env injection), while CLI/config/
+  doctor/MCP/secret-scope paths keep hydrating through the same bookkeeping.
 - CLI selectors (`crates/cli/src/secrets_cmd.rs`): `hermes secrets sources [--json]` lists
   registered sources with static health diagnostics and applied names only; `hermes secrets sync
   [--source NAME] [--apply] [--json]` previews/applies enabled sources (names/statuses only, never
@@ -229,7 +239,10 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 
 ## Tests added
 
-- `crates/config/src/secret_sources/*`: registry validation, precedence/conflicts, protection and
+- `crates/config/src/secret_sources/lifecycle.rs` and `secret_sources/mod.rs`:
+  full-reconciliation added/changed/revoked deltas and revocation of overlay/redaction forms,
+  single-source sync preserving other sources, value-free snapshots/Debug, revocation cleanup;
+  registry validation, precedence/conflicts, protection and
   preserve guards, profile alias, timeout isolation, cache TTL/0600/legacy-path behavior, command
   runner seam + failure redaction + gated real shell helper, Bitwarden URL/UUID validation, JSON
   parsing, auth-failure classification, rate-limit retry with injected sleeper, stale-vs-auth cache
@@ -332,11 +345,13 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   envelope with the serialized cache key as AAD; legacy plaintext `bws_cache.json` and `cache/`
   copies are removed unread), stale fallback is bounded by `max_stale_seconds` and only applies
   to network/timeout/rate-limit failures, and token rotation clears both plaintext and encrypted
-  cache files. Not ported: interactive TTY wizards/prompts (non-interactive flags and existing
-  env/token config are required), Bitwarden `bws` auto-download/PM install (`install` only
-  verifies/reports an existing binary), progress startup status line provenance formatting,
-  plugin-provided secret sources, and gateway multiplex per-profile
-  hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay.
+  cache files. Per-profile hydration/reconciliation/revocation bookkeeping and gateway startup
+  hydration of the served profile are ported (above). Not ported: interactive TTY
+  wizards/prompts (non-interactive flags and existing env/token config are required), Bitwarden
+  `bws` auto-download/PM install (`install` only verifies/reports an existing binary), progress
+  startup status line provenance formatting, plugin-provided secret sources, and gateway
+  multiplex reconciliation/revocation for sibling profiles beyond the active/served profile
+  overlay.
   The upstream backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable
   runner seam is used for deterministic tests, with no direct HTTP secret-manager client.
   `${bws:...}`/`${op:...}` placeholders in `config.yaml` remain verbatim during config expansion

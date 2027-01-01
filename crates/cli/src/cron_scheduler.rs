@@ -147,9 +147,22 @@ impl SchedulerConfig {
     }
 }
 
+/// Structured outcome of one ledger-backed cron delivery retry drained by a tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryRetryOutcome {
+    pub obligation_id: String,
+    pub execution_id: Option<String>,
+    pub job_id: Option<String>,
+    pub delivered: bool,
+    pub outcome: String,
+    pub incident_id: Option<String>,
+    pub incident_alerted: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     pub lines: Vec<String>,
+    pub delivery_retries: Vec<DeliveryRetryOutcome>,
     pub ran: usize,
     pub missed: usize,
 }
@@ -327,7 +340,7 @@ impl Ctx {
         )
     }
     fn log(&self, level: &str, component: &str, message: &str) {
-        cron_log::log(&self.root, level, component, message);
+        cron_log::log_at(&self.root, level, component, message, self.now);
     }
     /// Per-job `wrap_response` overrides an explicit `cron.wrap_response`; absent both keeps the
     /// port's existing raw-delivery behavior (the port historically delivered unwrapped output).
@@ -1829,20 +1842,63 @@ async fn drain_delivery_queue(ctx: &Ctx, limit: u32) -> Vec<String> {
     lines
 }
 
-fn writeback_ledger_retry_success(ctx: &Ctx, obligation_id: &str) {
+#[derive(Default)]
+struct RetryWriteback {
+    job_id: Option<String>,
+    incident_id: Option<String>,
+    incident_alerted: bool,
+}
+
+fn writeback_ledger_retry_success(ctx: &Ctx, obligation_id: &str) -> RetryWriteback {
     let Some(execution_id) = execution_from_obligation(obligation_id) else {
-        return;
+        return RetryWriteback::default();
     };
-    let job_id = ctx
-        .ledger
-        .get(obligation_id)
-        .ok()
-        .flatten()
-        .and_then(|row| row.job_id);
+    let execution = ctx.executions.get(execution_id).ok().flatten();
+    let job_id = execution
+        .as_ref()
+        .map(|row| row.job_id.clone())
+        .or_else(|| {
+            ctx.ledger
+                .get(obligation_id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.job_id)
+        });
     let _ = ctx
         .executions
         .settle_delivery_retry_outcome(execution_id, "delivered");
     settle_job_delivery_outcome(ctx, job_id.as_deref(), execution_id, true, None);
+    let mut incident_id = None;
+    let mut incident_alerted = false;
+    // Only an earlier failed run carried a failure notice; a successful run's retried result
+    // has no failure incident to book. The incident id is rebuildable from the failed execution
+    // because the scheduler records incidents under `(job_id, error_signature(error))`.
+    if let Some(execution) = execution.as_ref().filter(|row| row.status == "failed")
+        && let Some(error) = execution.error.as_deref()
+    {
+        let id = hermes_sqlite::incident_id(
+            &execution.job_id,
+            &hermes_sqlite::error_signature(&execution.job_id, error),
+        );
+        let cron_dir = ctx.root.join("cron");
+        if hermes_sqlite::get_incident(&cron_dir, &id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            incident_alerted = cron_incidents_cmd::mark_incident_alerted_from_retry_at(
+                &ctx.root,
+                Some(&id),
+                ctx.now,
+            );
+            incident_id = Some(id);
+        }
+    }
+    RetryWriteback {
+        job_id,
+        incident_id,
+        incident_alerted,
+    }
 }
 
 /// Unreachable/storage-busy/model-reached failure classification, kept pure for tests.
@@ -2320,7 +2376,7 @@ fn build_prompt(
         has_injected_data = true;
     }
     let (context_prompt, injected) =
-        cron_output::inject_context_from(&ctx.root, id, job_object, prompt);
+        cron_output::inject_context_from_at(&ctx.root, id, job_object, prompt, ctx.now);
     has_injected_data |= injected;
     prompt = cron_run::notepad_prompt(&ctx.root, id, context_prompt);
     let base = format!("{CRON_HINT}{}{prompt}", run_time_line(ctx, spec));
@@ -2556,6 +2612,16 @@ pub async fn tick(
     shutdown: &CancellationToken,
 ) -> Result<TickReport> {
     let mut report = TickReport::default();
+    // A plugin runs this profile's backend elsewhere and that backend ticks this store: skip
+    // before the stale-code gate, lock or due scan (upstream `scheduler_tick.tick`).
+    if let Some(elsewhere) =
+        hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&config.root)
+    {
+        report
+            .lines
+            .push(format!("Cron tick skipped: {}", elsewhere.message()));
+        return Ok(report);
+    }
     // Stale-code yield gate (upstream `scheduler_tick._tick_admitted`): a process whose checkout
     // moved under it must not dispatch mixed code while a fresher gateway owns the profile.
     let profile_name = hermes_gateway::cron_ticker::profile_name_for_home(&config.root);
@@ -2565,13 +2631,14 @@ pub async fn tick(
         let line = format!(
             "CronTickYielded: Cron tick yielded to a fresh gateway process (stale code: booted on {boot}, disk is at {disk})"
         );
-        cron_log::log(
+        cron_log::log_at(
             &config.root,
             "ERROR",
             "cron.scheduler",
             &format!(
                 "Cron tick yielded: this process is running stale code (boot={boot} disk={disk}) and a fresher gateway owns the runtime lock — jobs will fire from that process. Restart this one to reclaim its ticks."
             ),
+            now,
         );
         report.lines.push(line);
         return Ok(report);
@@ -2594,7 +2661,7 @@ pub async fn tick(
     }
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
     let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
-    let max_parallel = resolve_max_parallel_workers(config, &config_doc);
+    let max_parallel = resolve_max_parallel_workers_at(config, &config_doc, now);
     let mut ctx = open_ctx(config, now).await?;
     ctx.run_budget = Some(Arc::new(AtomicUsize::new(0)));
 
@@ -2631,7 +2698,11 @@ pub async fn tick(
         let outcome = if delivered {
             "delivered".to_owned()
         } else {
-            entry.result.error.unwrap_or_else(|| "failed".to_owned())
+            entry
+                .result
+                .error
+                .clone()
+                .unwrap_or_else(|| "failed".to_owned())
         };
         ctx.log(
             if delivered { "INFO" } else { "WARNING" },
@@ -2641,9 +2712,30 @@ pub async fn tick(
         report
             .lines
             .push(format!("delivery retry {}: {outcome}", entry.obligation_id));
-        if delivered {
-            writeback_ledger_retry_success(&ctx, &entry.obligation_id);
-        }
+        let execution_id = execution_from_obligation(&entry.obligation_id).map(str::to_owned);
+        let ledger_job_id = ctx
+            .ledger
+            .get(&entry.obligation_id)
+            .ok()
+            .flatten()
+            .and_then(|row| row.job_id);
+        let writeback = if delivered {
+            writeback_ledger_retry_success(&ctx, &entry.obligation_id)
+        } else {
+            RetryWriteback {
+                job_id: ledger_job_id.clone(),
+                ..RetryWriteback::default()
+            }
+        };
+        report.delivery_retries.push(DeliveryRetryOutcome {
+            obligation_id: entry.obligation_id,
+            execution_id,
+            job_id: writeback.job_id.or(ledger_job_id),
+            delivered,
+            outcome,
+            incident_id: writeback.incident_id,
+            incident_alerted: writeback.incident_alerted,
+        });
     }
 
     let mut ran = 0_usize;
@@ -2738,7 +2830,16 @@ pub async fn drain_delivery_handoff_limited(
 /// Upstream `_resolve_max_parallel_workers`: explicit config override > env
 /// `HERMES_CRON_MAX_PARALLEL` > `cron.max_parallel_jobs` > unbounded (capped at
 /// `max_jobs_per_tick` by the caller). Invalid/zero values mean unbounded; malformed env warns.
+#[allow(dead_code)]
 fn resolve_max_parallel_workers(config: &SchedulerConfig, config_doc: &Value) -> Option<usize> {
+    resolve_max_parallel_workers_at(config, config_doc, Utc::now())
+}
+
+fn resolve_max_parallel_workers_at(
+    config: &SchedulerConfig,
+    config_doc: &Value,
+    now: DateTime<Utc>,
+) -> Option<usize> {
     if let Some(explicit) = config.max_parallel {
         return Some(explicit.max(1));
     }
@@ -2753,7 +2854,7 @@ fn resolve_max_parallel_workers(config: &SchedulerConfig, config_doc: &Value) ->
             Ok(_) => return None,
             Err(_) => {
                 let message = "Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded";
-                cron_log::log(&config.root, "WARNING", "cron.scheduler", message);
+                cron_log::log_at(&config.root, "WARNING", "cron.scheduler", message, now);
                 eprintln!("warning: {message}");
             }
         }
@@ -4084,6 +4185,7 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
             println!("{line}");
         }
         report.lines.extend(pass.lines);
+        report.delivery_retries.extend(pass.delivery_retries);
         report.ran += pass.ran;
         report.missed += pass.missed;
         if iteration + 1 >= options.max_iterations {
@@ -4145,10 +4247,22 @@ pub fn resolve_gateway_ticker_interval(root: &Path, config_source: &str) -> Dura
 /// Resolve `cron.script_timeout_seconds`: explicit CLI flag > profile/process env
 /// `HERMES_CRON_SCRIPT_TIMEOUT` > `cron.script_timeout_seconds` > 3600s (upstream
 /// `scheduler_script._get_script_timeout`). Invalid env values log a warning and fall through.
+#[allow(dead_code)]
 pub fn resolve_script_timeout_seconds(
     root: &Path,
     config_source: &str,
     explicit: Option<u64>,
+) -> u64 {
+    resolve_script_timeout_seconds_at(root, config_source, explicit, Utc::now())
+}
+
+/// Deterministic-clock variant used by `cron daemon --now`: an invalid env warning carries the
+/// fake timestamp in `agent.log`/`errors.log`.
+pub fn resolve_script_timeout_seconds_at(
+    root: &Path,
+    config_source: &str,
+    explicit: Option<u64>,
+    now: DateTime<Utc>,
 ) -> u64 {
     if let Some(seconds) = explicit {
         return seconds.max(1);
@@ -4161,11 +4275,12 @@ pub fn resolve_script_timeout_seconds(
     {
         match raw.parse::<f64>().ok().map(|value| value as i64) {
             Some(value) if value > 0 => return value as u64,
-            _ => cron_log::log(
+            _ => cron_log::log_at(
                 root,
                 "WARNING",
                 "cron.scheduler",
                 &format!("Invalid HERMES_CRON_SCRIPT_TIMEOUT={raw:?}; using config/default"),
+                now,
             ),
         }
     }
@@ -4207,6 +4322,9 @@ pub fn desktop_ticker_homes(
     own_name: &str,
     own_root: &Path,
 ) -> Vec<(String, PathBuf)> {
+    if hermes_config::profiles_run_elsewhere::home_runs_elsewhere(own_root) {
+        return Vec::new();
+    }
     let homes = enumerate_profile_homes(state_root, own_name, own_root);
     if homes.is_empty() {
         vec![(own_name.to_owned(), own_root.to_path_buf())]
@@ -5103,6 +5221,149 @@ mod tests {
         let execution = executions.latest("j").unwrap().unwrap();
         assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
         assert_eq!(sent.lock().unwrap().len(), 1);
+        // Ledger retry rows are structured (not only report lines): identity, outcome and
+        // incident fields are available to callers.
+        let retry = report
+            .delivery_retries
+            .iter()
+            .find(|row| row.obligation_id.starts_with("cron:"))
+            .unwrap();
+        assert_eq!(retry.obligation_id, format!("cron:{}:0", execution.id));
+        assert_eq!(retry.execution_id.as_deref(), Some(execution.id.as_str()));
+        assert_eq!(retry.job_id.as_deref(), Some("j"));
+        assert!(retry.delivered);
+        assert_eq!(retry.outcome, "delivered");
+        // A successful run's retried result has no failure incident to book.
+        assert!(retry.incident_id.is_none());
+        assert!(!retry.incident_alerted);
+    }
+
+    #[tokio::test]
+    async fn ledger_retry_success_marks_detected_failure_incident_alerted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let fixture = profile_with_jobs(
+            &root,
+            vec![json!({
+                "id": "j", "name": "Flaky", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T10:00:00+00:00"
+            })],
+            &[],
+        );
+        std::fs::write(&fixture, r#"[{"error":"retry-boom"}]"#).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(recording_messenger(fail.clone(), sent.clone(), media));
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let shutdown = CancellationToken::new();
+
+        tick(&config, t0, &shutdown).await.unwrap();
+        let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
+        assert_eq!(incidents.len(), 1);
+        let incident_id = incidents[0].id.clone();
+        assert_eq!(incidents[0].state, "detected");
+        assert!(incidents[0].alerted_at.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.status, "failed");
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("failed"));
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let report = tick(&config, t0 + ChronoDuration::seconds(121), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let retry = report
+            .delivery_retries
+            .iter()
+            .find(|row| row.execution_id.as_deref() == Some(execution.id.as_str()))
+            .unwrap();
+        assert!(retry.delivered);
+        assert_eq!(retry.job_id.as_deref(), Some("j"));
+        assert_eq!(retry.incident_id.as_deref(), Some(incident_id.as_str()));
+        assert!(retry.incident_alerted);
+        let incident = hermes_sqlite::get_incident(&root.join("cron"), &incident_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(incident.state, "alerted");
+        assert!(
+            incident
+                .alerted_at
+                .as_deref()
+                .unwrap()
+                .starts_with("2030-01-01T10:02:01"),
+            "{:?}",
+            incident.alerted_at
+        );
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        // The failed *run* stays error; only the delivery error clears once the retry delivers.
+        assert_eq!(stored["jobs"][0]["last_status"], "error");
+        assert!(stored["jobs"][0]["last_delivery_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn ledger_retry_success_does_not_resurrect_resolved_incident() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let fixture = profile_with_jobs(
+            &root,
+            vec![json!({
+                "id": "r", "name": "Recovered", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T10:00:00+00:00"
+            })],
+            &[],
+        );
+        std::fs::write(&fixture, r#"[{"error":"resolved-boom"}]"#).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(recording_messenger(fail.clone(), sent.clone(), media));
+        let t0 = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let shutdown = CancellationToken::new();
+        tick(&config, t0, &shutdown).await.unwrap();
+        let incident = hermes_sqlite::list_incidents(&root.join("cron"), None)
+            .unwrap()
+            .remove(0);
+        cron_incidents_cmd::record_recovery_at(&root, "r", t0);
+        assert_eq!(
+            hermes_sqlite::get_incident(&root.join("cron"), &incident.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "resolved"
+        );
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let report = tick(&config, t0 + ChronoDuration::seconds(121), &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let retry = report.delivery_retries.first().unwrap();
+        assert!(retry.delivered);
+        assert_eq!(retry.incident_id.as_deref(), Some(incident.id.as_str()));
+        assert!(!retry.incident_alerted);
+        let after = hermes_sqlite::get_incident(&root.join("cron"), &incident.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, "resolved");
+        assert!(after.alerted_at.is_none());
     }
 
     #[tokio::test]
@@ -5912,13 +6173,17 @@ mod tests {
             Some("failed")
         );
 
-        // Next failing run retries the alert ledger row and sends the per-run notice; the
-        // delivered notice books the incident alerted.
+        // Next failing run retries the alert ledger row first: the delivered retry notice books
+        // the incident alerted, so the same tick's per-run notice is inside the repeat cooldown
+        // and withheld (no duplicate ping).
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
+        let report = tick(&config, t0 + ChronoDuration::hours(1), &shutdown)
             .await
             .unwrap();
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let retry = report.delivery_retries.first().unwrap();
+        assert!(retry.delivered);
+        assert!(retry.incident_alerted);
         let incidents = hermes_sqlite::list_incidents(&root.join("cron"), None).unwrap();
         assert_eq!(incidents.len(), 1);
         assert_eq!(incidents[0].state, "alerted");
@@ -6112,6 +6377,66 @@ mod tests {
         handle.await.unwrap();
         assert!(state.join("cron/ticker_heartbeat").is_file());
         assert!(coder.join("cron/ticker_heartbeat").is_file());
+    }
+
+    #[tokio::test]
+    async fn profile_run_elsewhere_marker_skips_tick_and_desktop_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("home");
+        let coder = state.join("profiles/coder");
+        std::fs::create_dir_all(&coder).unwrap();
+        std::fs::write(state.join("config.yaml"), "timezone: UTC\n").unwrap();
+        std::fs::write(coder.join("config.yaml"), "timezone: UTC\n").unwrap();
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            &state,
+            "coder",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let homes = desktop_ticker_homes(&state, "default", &state);
+        assert_eq!(
+            homes.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            vec!["default"]
+        );
+        let gate = desktop_ticker_gate();
+        assert!(!gate("coder", &coder));
+
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let report = tick(
+            &SchedulerConfig::new(coder.clone()),
+            now,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("runs elsewhere") && line.contains("sandbox-plugin")),
+            "{:?}",
+            report.lines
+        );
+        assert!(!coder.join("cron/executions.db").exists());
+
+        // Marking the launch home itself removes the desktop single-store fallback too.
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            &state,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        assert!(desktop_ticker_homes(&state, "default", &state).is_empty());
+        let missing = dir.path().join("missing");
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            &missing,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        assert!(desktop_ticker_homes(&missing, "custom", &missing).is_empty());
     }
 
     #[tokio::test]

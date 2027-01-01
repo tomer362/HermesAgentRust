@@ -86,10 +86,25 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   upstream idle-switch rule). Prompt turns emit the Zed context indicator `usage_update` with the
   resolved context window (`model.context_length` → custom per-model `context_length` → offline
   provider lookup / 256K fallback) and occupancy estimate from the visible history plus last-turn
-  usage (gated on a profile root). Streaming maps `TurnEvent::Reasoning` deltas to
-  `agent_thought_chunk` with shared message ids, history replay maps persisted `todo` tool results
-  to ACP `plan` updates, and `session_info_update` carries `updatedAt`; reusable builders live in
-  `updates.rs` (`usage_update`, `session_info_update`, `plan_update_from_todo_result`).
+  usage (gated on a profile root). Attach-time (`session/new`/`load`/`resume`/`fork`) indicators are
+  scheduled after the session reply and `available_commands_update`; `/compress` and `/reset`
+  refresh the indicator from the replaced/cleared transcript. Streaming maps
+  `TurnEvent::Reasoning` deltas to `agent_thought_chunk` with shared message ids, history replay
+  maps persisted `todo` tool results to ACP `plan` updates, and `session_info_update` carries
+  `updatedAt`; reusable builders live in `updates.rs` (`usage_update`, `session_info_update`,
+  `plan_update_from_todo_result`).
+- **Service-tier routing and persistence** (`crates/providers/src/fast_mode.rs`,
+  `crates/config/src/model.rs`, `crates/acp/src/session_config.rs`, `server.rs`,
+  `crates/rpc/src/backend.rs`): ACP `service_tier` words (`normal`/`fast`/`auto`/`cold`/
+  `ultrafast`) are resolved through bounded route/model gating (Anthropic/OpenAI/xAI fast-mode
+  models, first-party host checks, EU/US regional OpenAI hosts, per-model OpenAI Ultrafast) into
+  the provider wire override (`priority`/`ultrafast`) and applied to the built main client.
+  `cold` only applies while the session has no persisted history; `normal` clears a profile
+  override. Profile `agent.service_tier` defaults populate the session picker when the session has
+  no explicit pick; picker choices reflect the route (Ultrafast offered only for capable models,
+  stale current values rendered unavailable) and explicit picks persist in the session
+  `model_config` ACP config and restore across `session/load`/`resume` without rewriting
+  `config.yaml` (matching upstream's session-scoped `config.set service_tier`).
 - **Permissions** (`crates/acp/src/permissions.rs`, `server.rs`): upstream-stable option ids/kinds
   (`allow_once`, `allow_session`, `allow_always`, `deny`, `deny_always`), once-only collapse for
   smart-denied/session-less gates, unique `perm-check-N` pending cards with `sessionUpdate:
@@ -304,6 +319,14 @@ sleeps) and cross-platform path helpers.
 - `crates/acp/tests/native_loop.rs`: real `ProfileTurnRunner` + fixture native turn streaming,
   SQLite persistence `source=acp`, disconnect `acp_disconnect` stamp, fresh-server
   `session/load` history replay before response and reopen, persisted `session/list`.
+- `crates/acp/tests/media_staging.rs`: profile image cache staging/sniffed extension and MIME,
+  remote fetch seam success/failure degradation, 10-image admission limit rejection, content
+  normalization remote refs, default SSRF-guarded loopback refusal; `crates/acp/tests/session_meta.rs`:
+  attach-time/compress/reset `usage_update` scheduling, service-tier picker/request/persist/reload,
+  compression-chain provenance walk and runner head-rotation `session_info_update`;
+  `crates/acp/src/staging.rs` unit test; provider fast-mode unit tests
+  (`crates/providers/src/fast_mode.rs`); config service-tier parse and RPC backend profile/request/
+  cold-window service-tier resolution tests.
 - `crates/cli/tests/acp_cli.rs`: `--version`/`--check`/`--setup`/`--setup-browser` surfaces and
   spawned `hermes acp` stdio initialize/session/new/refusal/unknown-method/list/parse-error/EOF.
 - `crates/cli/tests/command_parity.rs`: updated ACP expectations; other CLI parity tests unchanged.
@@ -338,27 +361,47 @@ touching crate sources:
   dispatch through the ACP edit approval seam (sensitive paths always ask). `hermes acp
   --accept-hooks` is propagated through `ProfileTurnRunner` into the plugin/shell-hook runtime;
   live allowlist sync remains a gap across CLI/gateway.
-- **Images/media**: normalization/sniffing/limits and OpenAI-shape parts are implemented, but the
-  native turn loop is text-only, so runner prompts receive attachment headers/omission notes rather
-  than multimodal model parts; image staging into the profile cache, remote image SSRF-guarded
-  fetch and admission limits are not ported. Audio/other block types are rejected as unsupported.
+- **Images/media** (`crates/acp/src/content.rs`, new `crates/acp/src/staging.rs`,
+  `server.rs`, `runner.rs`, `crates/rpc/src/backend.rs`): normalization/sniffing/limits and
+  OpenAI-shape parts are implemented, and editor prompt images (inline data URLs and remote
+  `http(s)` URLs) are staged into `<profile>/cache/images` as content-addressed, sniffed-extension,
+  owner-only files. The upstream admission cap (10 images) is enforced as invalid params; the
+  client-declared MIME never chooses the staged extension/type; unsupportable remote/inline bytes
+  degrade to explicit text notes. Remote fetches go through the injectable
+  `RemoteImageFetcher` seam; the default uses the shared SSRF/pinned-DNS/redirect/size guarded
+  media downloader and an unreachable/unsafe URL keeps the URL text note instead of failing the
+  prompt. Staged `{path, mime_type, bytes}` metadata rides on `AcpTurnRequest::attachments` /
+  `TurnRunRequest::attachments` to runners. The native turn loop remains text-only, so model
+  requests receive attachment headers/omission notes rather than multimodal parts; audio/other
+  block types are rejected as unsupported.
 - **Model picker**: `session/new`/`load` expose the current route plus static/cached-injected live
   provider catalogs (capped at 200 rows per provider), named custom endpoints, semantic
-  `ollama`/`custom:ollama` dedupe, Codex account-discovery gating and provider-validated switching;
-  the default catalog source is cache-only, so a host wanting freshly fetched live `/models` must
-  inject a `ModelCatalogSource` (network discovery is not performed inside `hermes-acp`). Model,
-  reasoning and service-tier selections are session-scoped and passed as the model/provider label
-  to the runner; the service-tier value is not yet fed into model request parameters or persisted
-  to profile config. Model catalog rows from upstream's full inventory (pricing/capability
-  decoration, provider enablement filters beyond configured entries) remain bounded.
-- **Session provenance/title/compression**: provenance meta is the minimal root shape (no
-  compression-chain walk or head rotation events); `available_commands_update`,
-  `session_info_update` (for `/title`), `config_option_update` and prompt-time context
-  `usage_update` are emitted (`/tools` lists the compiled registry plus editor MCP names rather
-  than per-session toolsets). Fork works for live in-memory sessions. `/compress` delegates to the
-  runner's shared manual compression implementation and does not refresh a context indicator;
-  attach-time (`session/new`/`load`) `usage_update` scheduling is not emitted, only completed
-  prompts report the context indicator.
+  `ollama`/`custom:ollama` dedupe, Codex account-discovery gating, route-gated service-tier
+  choices and provider-validated switching; the default catalog source is cache-only, so a host
+  wanting freshly fetched live `/models` must inject a `ModelCatalogSource` (network discovery is
+  not performed inside `hermes-acp`). Model, reasoning and service-tier selections are
+  session-scoped; service-tier values flow into the native model request params and session
+  `model_config` persistence (and profile `agent.service_tier` is read as the default), while
+  explicit ACP picks do not rewrite profile `config.yaml`. Model catalog rows from upstream's
+  full inventory (pricing/capability decoration, provider enablement filters beyond configured
+  entries) remain bounded.
+- **Session provenance/title/compression** (`crates/acp/src/provenance.rs`, `server.rs`):
+  `_meta.hermes.sessionProvenance` walks the profile SQLite `session_metadata` compression chain
+  (bounded 100-row walk, `end_reason = "compression"` parents counted as depth, delegate/branch
+  parents not counted) to report root/parent/current Hermes ids, `sessionKind`
+  (`root`/`continuation`) and `compressionDepth`; a runner `TurnEvent::Committed` head rotation
+  updates the session head and emits `session_info_update` carrying `previousHermesSessionId` plus
+  `reason`/`creatorKind = "compression"`. `available_commands_update`, `/title`
+  `session_info_update`, `config_option_update`, prompt-time and attach-time context
+  `usage_update`, and `/compress`/`/reset` context-indicator refreshes are emitted (`/tools` lists
+  the compiled registry plus editor MCP names rather than per-session toolsets). Fork works for
+  live in-memory sessions; `/compress` delegates to the runner's shared manual compression
+  implementation.
+- **Session provenance/title/compression/media follow-ups**: compression provenance is derived
+  from profile SQLite rows and runner-reported head rotations, but `/compress` itself remains
+  in-place (no session split/new row); native multimodal request bodies are not emitted because
+  the loop is text-only; live `/models` fetch and pricing/capability row decoration remain
+  host/config integration gaps.
 - **Lost-turn/unacked persistence**: retained prompt identities and lost-turn markers are
   in-memory (bounded), not persisted to the gateway authority; `session/load` replays SQLite
   history and reopens ended rows, but cross-process unknown-turn receipts are limited to the
