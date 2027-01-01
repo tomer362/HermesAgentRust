@@ -222,7 +222,12 @@ fn computer_use_status_and_permissions_report_missing_driver() {
 
     let install = run(&["computer-use", "install"]);
     assert!(!install.status.success());
-    assert!(String::from_utf8_lossy(&install.stderr).contains("not supported by this port yet"));
+    assert!(
+        stdout(&install).contains("does not resolve to an executable"),
+        "{}",
+        stdout(&install)
+    );
+    assert!(String::from_utf8_lossy(&install.stderr).is_empty());
 
     let doctor = run(&["computer-use", "doctor", "--json"]);
     assert_eq!(doctor.status.code(), Some(2));
@@ -271,6 +276,34 @@ esac
     assert_eq!(body["version"], "cua-driver 0.21.0");
     assert_eq!(body["ready"], true);
     assert_eq!(body["checks"][0]["label"], "display");
+
+    // `install` validates the selected driver's runtime contract; on macOS a bare binary
+    // without the signed CuaDriver.app fails closed with the app-bundle message.
+    let install = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["computer-use", "install"])
+        .env("HERMES_CUA_DRIVER_CMD", &script)
+        .output()
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(!install.status.success());
+        assert!(
+            stdout(&install).contains("signed CuaDriver.app"),
+            "{}",
+            stdout(&install)
+        );
+    } else {
+        assert!(
+            install.status.success(),
+            "{}{}",
+            stdout(&install),
+            String::from_utf8_lossy(&install.stderr)
+        );
+        assert!(stdout(&install).contains("cua-driver ready: 0.21.0"));
+    }
 }
 
 #[cfg(unix)]

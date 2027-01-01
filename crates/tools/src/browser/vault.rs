@@ -37,8 +37,16 @@ pub enum VaultPromptOutcome<T> {
     Unavailable,
 }
 
+/// Values entered in the masked save-login prompt (never the model): identifier and password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedLoginPrompt {
+    pub identifier: String,
+    pub password: String,
+}
+
 /// Injectable user-prompt surface for vault actions. The default [`UnavailableVaultPrompts`]
-/// fails closed: no master password is guessed and no payment card is filled without a human.
+/// fails closed: no master password is guessed, no payment card is filled without a human, and
+/// no login is saved without a masked prompt answer.
 pub trait VaultPromptSurface: Send + Sync {
     fn unlock(&self, _backend: &str, _display_name: &str) -> VaultPromptOutcome<String> {
         VaultPromptOutcome::Unavailable
@@ -47,6 +55,29 @@ pub trait VaultPromptSurface: Send + Sync {
     fn confirm_payment(&self, _label: &str, _origin: &str) -> VaultPromptOutcome<()> {
         VaultPromptOutcome::Unavailable
     }
+
+    /// Masked prompt for `save_login` on the current page's origin. `host` is the
+    /// human-recognizable site host; the answer's password never enters the model conversation.
+    fn save_login(&self, _origin: &str, _host: &str) -> VaultPromptOutcome<SavedLoginPrompt> {
+        VaultPromptOutcome::Unavailable
+    }
+
+    /// Bot-Desktop human-control lease fence (upstream `_human_lease_refusal`). Surfaces that
+    /// observe a human takeover return `Err(reason)`; the vault re-checks before every write so
+    /// a takeover since the origin check refuses before the credential lands in the page.
+    fn human_lease(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn human_lease_refusal(prompts: &dyn VaultPromptSurface) -> Option<Value> {
+    prompts.human_lease().err().map(|error| {
+        json!({
+            "success": false,
+            "error_type": "human_has_control",
+            "error": error,
+        })
+    })
 }
 
 pub struct UnavailableVaultPrompts;
@@ -227,6 +258,108 @@ pub fn normalize_origin(url: &str) -> Option<String> {
     })
 }
 
+/// Opaque handle for a read-only real-profile saved login: `browser:<saved-url>\x1f<username>`
+/// (the path is preserved so autofill opens the exact sign-in page; username is metadata).
+pub fn browser_login_handle(nav_url: &str, username: &str) -> String {
+    format!("browser:{nav_url}\u{1f}{username}")
+}
+
+fn parse_browser_login_handle(handle: &str) -> Option<(String, String)> {
+    let body = handle.strip_prefix("browser:")?;
+    let (nav_url, username) = body.split_once('\u{1f}')?;
+    if nav_url.trim().is_empty() {
+        return None;
+    }
+    Some((nav_url.to_owned(), username.to_owned()))
+}
+
+fn browser_login_meta(nav_url: &str, username: &str) -> Result<VaultItemMeta, Value> {
+    let Some(origin) = normalize_origin(nav_url) else {
+        return Err(json!({
+            "success": false,
+            "error_type": "unknown_handle",
+            "error": "Browser profile login handle has no web origin."
+        }));
+    };
+    let host = origin.split("://").nth(1).unwrap_or(&origin);
+    let display_username = username.trim();
+    let label = if display_username.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host} ({display_username})")
+    };
+    Ok(VaultItemMeta {
+        id: browser_login_handle(nav_url, username),
+        kind: "login".to_owned(),
+        label,
+        origin: Some(origin.clone()),
+        created_at: String::new(),
+        identifier_type: (!username.is_empty()).then(|| "username".to_owned()),
+        identifier: (!username.is_empty()).then(|| username.to_owned()),
+        has_otp: false,
+        allowed_origins: vec![origin],
+    })
+}
+
+/// Read-only real-profile saved-login metadata from an explicit snapshot directory (pure
+/// seam for tests/config resolution). Only plaintext origin/username columns are read.
+pub fn browser_profile_login_items_with(
+    settings: &hermes_config::browser::BrowserSettings,
+    browser: Option<&str>,
+    copy_dir: &Path,
+) -> Vec<VaultItemMeta> {
+    if !settings.use_real_profile {
+        return Vec::new();
+    }
+    if !browser.is_some_and(crate::browser::real_profile::is_real_profile_browser) {
+        return Vec::new();
+    }
+    if !crate::browser::real_profile::login_data_present(copy_dir) {
+        return Vec::new();
+    }
+    let Ok(rows) = crate::browser::real_profile::read_login_metadata(copy_dir) else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let nav_url = row.origin_url.trim().to_owned();
+        if normalize_origin(&nav_url).is_none() {
+            continue;
+        }
+        let raw_username = row.username;
+        let key = (nav_url.clone(), raw_username.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if let Ok(meta) = browser_login_meta(&nav_url, &raw_username) {
+            out.push(meta);
+        }
+    }
+    out
+}
+
+/// Real-profile saved-login items for the active consent/browser/snapshot.
+pub fn browser_profile_login_items(profile: &Path) -> Vec<VaultItemMeta> {
+    let raw = crate::profile_config::read_config(profile).unwrap_or_default();
+    let settings = hermes_config::browser::BrowserSettings::parse(&raw).unwrap_or_default();
+    if !settings.use_real_profile {
+        return Vec::new();
+    }
+    let platform = crate::browser::real_profile::host_platform();
+    let browser = crate::browser::real_profile::detect_default_chromium(platform);
+    let browser = browser.as_deref().filter(|name| {
+        *name != crate::browser::real_profile::UNSUPPORTED_CHANNEL
+            && crate::browser::real_profile::is_real_profile_browser(name)
+    });
+    let Some(browser) = browser else {
+        return Vec::new();
+    };
+    let copy_dir = crate::browser::real_profile::real_profile_copy_dir(profile, browser);
+    browser_profile_login_items_with(&settings, Some(browser), &copy_dir)
+}
+
 pub fn allowed_origins(item: &VaultItem) -> Vec<String> {
     let mut origins = Vec::new();
     if !item.origin.is_empty() {
@@ -304,6 +437,71 @@ async fn attach_page(
         .to_owned();
     let href = evaluate_script(client, &session_id, "window.location.href", timeout).await?;
     Ok((session_id, href.as_str().unwrap_or("").to_owned()))
+}
+
+async fn attach_page_for_origins(
+    client: &CdpClient,
+    timeout: std::time::Duration,
+    wanted: &[String],
+) -> Result<(String, String), String> {
+    if wanted.is_empty() {
+        return attach_page(client, timeout).await;
+    }
+    let targets = client
+        .request("Target.getTargets", json!({}), None, timeout, None)
+        .await?;
+    let infos = targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for target in infos {
+        if target.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        let Some(target_id) = target.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        let preview_url = target.get("url").and_then(Value::as_str).unwrap_or("");
+        if preview_url.starts_with("devtools://") {
+            continue;
+        }
+        let Ok(attached) = client
+            .request(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+                None,
+                timeout,
+                None,
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(session_id) = attached.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(href) = evaluate_script(client, session_id, "window.location.href", timeout).await
+        else {
+            continue;
+        };
+        let href_text = href.as_str().unwrap_or("").to_owned();
+        if normalize_origin(&href_text).is_some_and(|origin| wanted.contains(&origin)) {
+            return Ok((session_id.to_owned(), href_text));
+        }
+        let _ = client
+            .request(
+                "Target.detachFromTarget",
+                json!({"sessionId": session_id}),
+                None,
+                timeout,
+                None,
+            )
+            .await;
+    }
+    // No tab matched: fall back to the first page target so the caller surfaces its
+    // standard origin_mismatch/no_page error.
+    attach_page(client, timeout).await
 }
 
 fn parse_page_payload(result: &Value) -> Value {
@@ -689,6 +887,167 @@ async fn trusted_typing_fill(
     Ok(())
 }
 
+/// Digits with the separators people type a number with (`+48 600 100 200`,
+/// `(600) 100-200`, `(+48) 600 ...`): at least seven digits, so a short numeric handle stays a
+/// username.
+fn looks_like_phone(identifier: &str) -> bool {
+    let text = identifier.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if !text
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, ' ' | '(' | ')' | '.' | '-' | '+'))
+    {
+        return false;
+    }
+    let plus_positions: Vec<usize> = text.match_indices('+').map(|(index, _)| index).collect();
+    if plus_positions.len() > 1 {
+        return false;
+    }
+    if let Some(index) = plus_positions.first() {
+        let before = text[..*index].trim();
+        if !(before.is_empty() || before == "(") {
+            return false;
+        }
+    }
+    text.chars().filter(|ch| ch.is_ascii_digit()).count() >= 7
+}
+
+/// Ask the user (masked prompt) for the login of the CURRENT page, store it in the local
+/// encrypted vault bound to that origin, and fill it at once. Values never enter the result.
+pub async fn vault_save_login_with_prompts(
+    profile: &Path,
+    label: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    runtime: &VaultRuntime,
+    prompts: &dyn VaultPromptSurface,
+) -> String {
+    let Some(endpoint) = endpoint else {
+        return json!({
+            "success": false,
+            "error_type": "supervisor_required",
+            "error": "Vault save_login requires a reachable supervised CDP browser session. Open the login page with browser_exec first."
+        })
+        .to_string();
+    };
+    let client = match CdpClient::connect(endpoint, timeout).await {
+        Ok(client) => client,
+        Err(error) => {
+            return json!({
+                "success": false,
+                "error_type": "supervisor_required",
+                "error": crate::redact::redact_sensitive_text(&error, true)
+            })
+            .to_string();
+        }
+    };
+    let (_, href) = match attach_page(&client, timeout).await {
+        Ok(value) => value,
+        Err(error) => {
+            return json!({
+                "success": false,
+                "error_type": "eval_failed",
+                "error": crate::redact::redact_sensitive_text(&error, true)
+            })
+            .to_string();
+        }
+    };
+    let Some(origin) = normalize_origin(&href) else {
+        return json!({
+            "success": false,
+            "error_type": "no_page",
+            "error": "Could not determine the current page origin. Open the site's login page first; the login is saved for that page's origin."
+        })
+        .to_string();
+    };
+    if let Some(refusal) = human_lease_refusal(prompts) {
+        return refusal.to_string();
+    }
+    let host = origin.split("://").nth(1).unwrap_or(&origin).to_owned();
+    let prompt = match prompts.save_login(&origin, &host) {
+        VaultPromptOutcome::Answered(answer) => answer,
+        VaultPromptOutcome::Declined => {
+            return json!({
+                "success": false,
+                "error_type": "save_declined",
+                "error": "The user chose not to save a login for this site. Do not ask again this turn."
+            })
+            .to_string();
+        }
+        VaultPromptOutcome::Unavailable => {
+            return json!({
+                "success": false,
+                "error_type": "prompt_unavailable",
+                "error": format!(
+                    "This session cannot ask the user for a login (headless/cron/API). Tell them to run `hermes vault add` or use Desktop → Settings → Passwords & Logins for {origin}."
+                )
+            })
+            .to_string();
+        }
+    };
+    let identifier = prompt.identifier.trim().to_owned();
+    if identifier.is_empty() || prompt.password.is_empty() {
+        return json!({
+            "success": false,
+            "error_type": "save_declined",
+            "error": "The user chose not to save a login for this site. Do not ask again this turn."
+        })
+        .to_string();
+    }
+    let identifier_type = if identifier.contains('@') {
+        "email"
+    } else if looks_like_phone(&identifier) {
+        "phone"
+    } else {
+        "username"
+    };
+    let site = label.trim();
+    let site = if site.is_empty() { host.as_str() } else { site };
+    let store = ConfigVaultStore::new(profile);
+    let meta = match store.add_item(
+        "login",
+        site,
+        &json!({
+            "identifier_type": identifier_type,
+            "identifier": identifier.clone(),
+            "password": prompt.password.clone(),
+        }),
+        Some(&origin),
+    ) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return json!({
+                "success": false,
+                "error_type": "save_failed",
+                "error": error.to_string().chars().take(200).collect::<String>()
+            })
+            .to_string();
+        }
+    };
+    let filled =
+        vault_fill_with_prompts(profile, &meta.id, Some(endpoint), timeout, runtime, prompts).await;
+    let fill: Value = serde_json::from_str(&filled).unwrap_or(Value::String(filled));
+    let next = fill
+        .get("next")
+        .and_then(Value::as_str)
+        .unwrap_or(
+            "The login is saved but the fill did not land (see fill); call browser_vault action=fill with this handle once the form is ready.",
+        )
+        .to_owned();
+    json!({
+        "success": true,
+        "handle": meta.id,
+        "origin": origin,
+        "identifier": identifier,
+        "identifier_type": identifier_type,
+        "fill": fill,
+        "next": next,
+    })
+    .to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fill_login_on_page(
     client: &CdpClient,
@@ -920,40 +1279,52 @@ async fn check_page_origin(
     runtime: &VaultRuntime,
     prompts: &dyn VaultPromptSurface,
 ) -> Result<(VaultItemMeta, CdpClient, String, String), Value> {
-    let mut allow_unlock = true;
-    let meta = loop {
-        let lookup = runtime.lookup_meta(profile, handle);
-        match lookup {
-            Ok(Some(item)) => break item.meta,
-            Ok(None) => {
-                return Err(json!({
-                    "success": false,
-                    "error_type": "unknown_handle",
-                    "error": format!("No vault item named {handle:?}.")
-                }));
-            }
-            Err(VaultResolveError::Locked { source }) if allow_unlock => {
-                allow_unlock = false;
-                if let Some(refusal) = unlock_for_source(profile, source, runtime, prompts) {
-                    return Err(refusal);
+    let meta = if let Some((nav_url, username)) = parse_browser_login_handle(handle) {
+        browser_login_meta(&nav_url, &username)?
+    } else {
+        let mut allow_unlock = true;
+        loop {
+            let lookup = runtime.lookup_meta(profile, handle);
+            match lookup {
+                Ok(Some(item)) => break item.meta,
+                Ok(None) => {
+                    return Err(json!({
+                        "success": false,
+                        "error_type": "unknown_handle",
+                        "error": format!("No vault item named {handle:?}.")
+                    }));
                 }
-            }
-            Err(VaultResolveError::Locked { source }) => {
-                return Err(json!({
-                    "success": false,
-                    "error_type": "unlock_required",
-                    "error": format!("{} locked again; call browser_vault action=unlock.", source.display_name())
-                }));
-            }
-            Err(error) => {
-                return Err(json!({
-                    "success": false,
-                    "error_type": "vault_error",
-                    "error": error.to_string()
-                }));
+                Err(VaultResolveError::Locked { source }) if allow_unlock => {
+                    allow_unlock = false;
+                    if let Some(refusal) = unlock_for_source(profile, source, runtime, prompts) {
+                        return Err(refusal);
+                    }
+                }
+                Err(VaultResolveError::Locked { source }) => {
+                    return Err(json!({
+                        "success": false,
+                        "error_type": "unlock_required",
+                        "error": format!("{} locked again; call browser_vault action=unlock.", source.display_name())
+                    }));
+                }
+                Err(error) => {
+                    return Err(json!({
+                        "success": false,
+                        "error_type": "vault_error",
+                        "error": error.to_string()
+                    }));
+                }
             }
         }
     };
+    check_page_origin_with_meta(meta, endpoint, timeout).await
+}
+
+async fn check_page_origin_with_meta(
+    meta: VaultItemMeta,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(VaultItemMeta, CdpClient, String, String), Value> {
     if !matches!(meta.kind.as_str(), "login" | "payment" | "address") {
         return Err(json!({
             "success": false,
@@ -986,7 +1357,7 @@ async fn check_page_origin(
             }));
         }
     };
-    let (session_id, href) = match attach_page(&client, timeout).await {
+    let (session_id, href) = match attach_page_for_origins(&client, timeout, &allowed).await {
         Ok(value) => value,
         Err(error) => {
             return Err(json!({
@@ -1114,6 +1485,10 @@ async fn vault_fill_with_prompts(
     runtime: &VaultRuntime,
     prompts: &dyn VaultPromptSurface,
 ) -> String {
+    if let Some((nav_url, username)) = parse_browser_login_handle(handle) {
+        return vault_fill_browser_login(profile, &nav_url, &username, endpoint, timeout, prompts)
+            .await;
+    }
     let (meta, client, session_id, actual_origin) =
         match check_page_origin(profile, handle, endpoint, timeout, runtime, prompts).await {
             Ok(value) => value,
@@ -1130,6 +1505,11 @@ async fn vault_fill_with_prompts(
             "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."
         })
         .to_string();
+    }
+    // Re-admit at the write: a human takeover during the origin check or payment prompt must
+    // refuse before any credential is resolved or lands in a page the human is typing into.
+    if let Some(refusal) = human_lease_refusal(prompts) {
+        return refusal.to_string();
     }
     // The origin guard passed; only now resolve the secret payload (local encrypted store or
     // an unlocked external manager through the shared vault runtime).
@@ -1211,6 +1591,100 @@ async fn vault_fill_with_prompts(
     }
 }
 
+/// Fill a read-only real-profile saved login: origin-guard the current page, resolve the
+/// password by letting the real-profile browser autofill it (origin + username re-checked),
+/// and fill it through the same guarded login path. Never decrypts `Login Data`.
+async fn vault_fill_browser_login(
+    profile: &Path,
+    nav_url: &str,
+    username: &str,
+    endpoint: Option<&str>,
+    timeout: std::time::Duration,
+    prompts: &dyn VaultPromptSurface,
+) -> String {
+    let meta = match browser_login_meta(nav_url, username) {
+        Ok(meta) => meta,
+        Err(refusal) => return refusal.to_string(),
+    };
+    let (meta, client, session_id, actual_origin) =
+        match check_page_origin_with_meta(meta, endpoint, timeout).await {
+            Ok(value) => value,
+            Err(refusal) => return refusal.to_string(),
+        };
+    if let Some(refusal) = human_lease_refusal(prompts) {
+        return refusal.to_string();
+    }
+    let raw = crate::profile_config::read_config(profile).unwrap_or_default();
+    let settings = hermes_config::browser::BrowserSettings::parse(&raw).unwrap_or_default();
+    if !settings.use_real_profile {
+        return json!({
+            "success": false,
+            "error_type": "browser_profile_disabled",
+            "error": "browser.use_real_profile is off; the real-profile saved-login source is disabled."
+        })
+        .to_string();
+    }
+    let session = match crate::browser::real_profile_lifecycle::real_profile_cdp(profile, &settings)
+        .await
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return json!({
+                "success": false,
+                "error_type": "browser_profile_disabled",
+                "error": "browser.use_real_profile is off; the real-profile saved-login source is disabled."
+            })
+            .to_string();
+        }
+        Err(error) => {
+            return json!({
+                "success": false,
+                "error_type": "real_profile_unavailable",
+                "error": crate::redact::redact_sensitive_text(&error, true)
+            })
+            .to_string();
+        }
+    };
+    let Some(password) = crate::browser::real_profile_logins::resolve_login_password(
+        &session.cdp_url,
+        nav_url,
+        &actual_origin,
+        username,
+    )
+    .await
+    else {
+        return json!({
+            "success": false,
+            "error_type": "resolve_failed",
+            "error": "The browser did not autofill a saved password for this login. It may have been removed, need a chooser (several accounts on this site), redirect off its origin, or be unavailable in this session. Save it to the Hermes vault, or sign in in the browser."
+        })
+        .to_string();
+    };
+    register_secret_value(&password);
+    if !username.is_empty() {
+        register_secret_value(username);
+    }
+    let secret_json = json!({"password": password, "identifier": username});
+    let nonce = operation_nonce();
+    let outcome = fill_login_on_page(
+        &client,
+        &session_id,
+        &meta,
+        username,
+        &password,
+        &actual_origin,
+        &nonce,
+        timeout,
+        &secret_json,
+    )
+    .await;
+    let _ = evaluate_script(&client, &session_id, &build_unstamp_js(&nonce), timeout).await;
+    match outcome {
+        Ok(result) => result.to_string(),
+        Err(refusal) => refusal.to_string(),
+    }
+}
+
 pub async fn vault_fill(
     profile: &Path,
     handle: &str,
@@ -1269,6 +1743,9 @@ async fn vault_enter_code_with_prompts(
             "error": "This login has no saved authenticator key; ask the user for the one-time code."
         })
         .to_string();
+    }
+    if let Some(refusal) = human_lease_refusal(prompts) {
+        return refusal.to_string();
     }
     let Some(code) = runtime.resolve_otp(profile, handle) else {
         return json!({"success": false, "error_type": "no_otp", "error": "The saved authenticator key could not be used."}).to_string();
@@ -1347,7 +1824,13 @@ async fn vault_enter_code_with_prompts(
 
 pub fn vault_list_with_runtime(profile: &Path, runtime: &VaultRuntime) -> String {
     match runtime.list_items(profile) {
-        Ok(items) => {
+        Ok(mut items) => {
+            for meta in browser_profile_login_items(profile) {
+                items.push(hermes_config::vault::backends::ListedVaultItem {
+                    backend: "browser".to_owned(),
+                    meta,
+                });
+            }
             let mut entries = Vec::new();
             for item in items {
                 let meta = item.meta;
@@ -1495,12 +1978,10 @@ pub async fn handle_vault_with_runtime_and_prompts(
             }
             vault_enter_code_with_prompts(profile, handle, endpoint, timeout, runtime, prompts).await
         }
-        "save_login" => json!({
-            "success": false,
-            "error_type": "prompt_unavailable",
-            "error": "This session has no masked credential prompt surface. Ask the user to add the login via `hermes vault add` / the desktop settings, then retry."
-        })
-        .to_string(),
+        "save_login" => {
+            let label = args.get("label").and_then(Value::as_str).unwrap_or("");
+            vault_save_login_with_prompts(profile, label, endpoint, timeout, runtime, prompts).await
+        }
         "unlock" => {
             let backend = args.get("backend").and_then(Value::as_str).unwrap_or("");
             vault_unlock(profile, backend, runtime, prompts)
@@ -1522,6 +2003,57 @@ fn _policy_marker() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_login_handles_and_snapshot_metadata_respect_consent() {
+        let handle = browser_login_handle("https://example.com/login", "me@example.com");
+        assert_eq!(
+            handle,
+            "browser:https://example.com/login\u{1f}me@example.com"
+        );
+        assert_eq!(
+            parse_browser_login_handle(&handle),
+            Some((
+                "https://example.com/login".to_owned(),
+                "me@example.com".to_owned()
+            ))
+        );
+        assert!(parse_browser_login_handle("vault_x").is_none());
+        let meta = browser_login_meta("https://example.com/login", "me@example.com").unwrap();
+        assert_eq!(meta.kind, "login");
+        assert_eq!(meta.origin.as_deref(), Some("https://example.com"));
+        assert_eq!(meta.identifier.as_deref(), Some("me@example.com"));
+        assert_eq!(meta.identifier_type.as_deref(), Some("username"));
+        assert_eq!(meta.allowed_origins, vec!["https://example.com".to_owned()]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let copy = temp.path().join("copy");
+        std::fs::create_dir_all(copy.join("Default")).unwrap();
+        let connection = rusqlite::Connection::open(copy.join("Default/Login Data")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE logins (origin_url TEXT, username_value TEXT, password_value BLOB, blacklisted_by_user INTEGER);
+                 INSERT INTO logins VALUES ('https://example.com/login', 'me@example.com', x'deadbeef', 0);
+                 INSERT INTO logins VALUES ('https://example.com/login', 'me@example.com', x'deadbeef', 0);
+                 INSERT INTO logins VALUES ('file:///local', 'nobody', x'', 0);
+                 INSERT INTO logins VALUES ('https://blocked.example/', 'x', x'', 1);",
+            )
+            .unwrap();
+        drop(connection);
+        let settings = hermes_config::browser::BrowserSettings {
+            use_real_profile: true,
+            ..hermes_config::browser::BrowserSettings::default()
+        };
+        let items = browser_profile_login_items_with(&settings, Some("chrome"), &copy);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, handle);
+        assert_eq!(items[0].origin.as_deref(), Some("https://example.com"));
+        assert_eq!(items[0].label, "example.com (me@example.com)");
+        let mut consent_off = settings.clone();
+        consent_off.use_real_profile = false;
+        assert!(browser_profile_login_items_with(&consent_off, Some("chrome"), &copy).is_empty());
+        assert!(browser_profile_login_items_with(&settings, Some("firefox"), &copy).is_empty());
+    }
 
     #[test]
     fn origins_are_normalized_exactly() {

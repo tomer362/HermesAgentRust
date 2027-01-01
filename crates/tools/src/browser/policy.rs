@@ -203,6 +203,86 @@ fn collect_param_literals(value: &Value, key: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Raw CDP methods that never read page content/state; they stay usable while a private page
+/// is open so the model can list/open/close tabs or navigate away.
+pub const CDP_PRIVATE_PAGE_ALLOWED_METHODS: [&str; 9] = [
+    "Browser.getVersion",
+    "Target.getTargets",
+    "Target.attachToTarget",
+    "Target.detachFromTarget",
+    "Target.createTarget",
+    "Target.activateTarget",
+    "Target.closeTarget",
+    "Page.navigate",
+    "Page.reload",
+];
+
+const ORIGINLESS_PAGE_PREFIXES: [&str; 7] = [
+    "about:",
+    "chrome:",
+    "chrome-untrusted:",
+    "chrome-search:",
+    "devtools:",
+    "edge:",
+    "brave:",
+];
+
+/// Whether raw CDP `method` must pass the fail-closed private-page target probe. Browser-level
+/// and worker/iframe calls borrow some page's origin/state, so while any page is private they
+/// are refused (unless `browser.allow_private_urls` opts out).
+pub fn cdp_private_page_probe_required(method: &str, policy: &PolicyContext) -> bool {
+    !policy.allow_private && !CDP_PRIVATE_PAGE_ALLOWED_METHODS.contains(&method)
+}
+
+async fn page_url_blocked(url: &str, policy: &PolicyContext) -> bool {
+    !url.is_empty() && check_url_allowed(url, policy).await.is_err()
+}
+
+/// The private/internal URL a non-allow-listed call would reach, or `None` when verified safe.
+/// `target_infos` comes from `Target.getTargets` on the same endpoint. Only a page target whose
+/// own URL is known public passes on that URL alone; browser-level calls (no target) or
+/// worker/iframe/unknown targets are refused while ANY page target is private.
+pub async fn private_page_violation(
+    target_infos: &[Value],
+    target_id: Option<&str>,
+    policy: &PolicyContext,
+) -> Option<String> {
+    if policy.allow_private {
+        return None;
+    }
+    let acted = target_id.and_then(|id| {
+        target_infos
+            .iter()
+            .find(|target| target.get("targetId").and_then(Value::as_str) == Some(id))
+    });
+    if let Some(acted) = acted {
+        let url = acted.get("url").and_then(Value::as_str).unwrap_or("");
+        if page_url_blocked(url, policy).await {
+            return Some(url.to_owned());
+        }
+        if !url.is_empty() && acted.get("type").and_then(Value::as_str) == Some("page") {
+            return None;
+        }
+    }
+    for target in target_infos {
+        if target.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        let url = target.get("url").and_then(Value::as_str).unwrap_or("");
+        if url.is_empty()
+            || ORIGINLESS_PAGE_PREFIXES
+                .iter()
+                .any(|prefix| url.starts_with(prefix))
+        {
+            continue;
+        }
+        if page_url_blocked(url, policy).await {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
 /// Guard for a raw CDP call, mirroring upstream `_browser_cdp_private_guard`.
 pub async fn cdp_guard(
     method: &str,
@@ -347,6 +427,69 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn private_page_violation_blocks_browser_level_and_worker_calls_but_allows_public_page() {
+        let private_page =
+            json!({"targetId": "priv", "type": "page", "url": "http://127.0.0.1:8080/admin"});
+        let public_page = json!({"targetId": "pub", "type": "page", "url": "https://1.1.1.1/"});
+        let worker =
+            json!({"targetId": "w1", "type": "worker", "url": "https://1.1.1.1/worker.js"});
+        let infos = vec![public_page, private_page, worker];
+        let policy = PolicyContext::default();
+        assert!(cdp_private_page_probe_required("Runtime.evaluate", &policy));
+        assert!(cdp_private_page_probe_required(
+            "Storage.getCookies",
+            &policy
+        ));
+        assert!(!cdp_private_page_probe_required(
+            "Target.getTargets",
+            &policy
+        ));
+        assert!(!cdp_private_page_probe_required("Page.navigate", &policy));
+
+        // Browser-level call (no target) sees the private page and fails closed.
+        let violation = private_page_violation(&infos, None, &policy).await.unwrap();
+        assert!(violation.contains("127.0.0.1"), "{violation}");
+        // Worker/iframe target borrows page state: still blocked while a private page is open.
+        assert!(
+            private_page_violation(&infos, Some("w1"), &policy)
+                .await
+                .is_some()
+        );
+        // An explicit public page target passes on its own URL alone.
+        assert!(
+            private_page_violation(&infos, Some("pub"), &policy)
+                .await
+                .is_none()
+        );
+        // An explicit private page target names itself.
+        assert!(
+            private_page_violation(&infos, Some("priv"), &policy)
+                .await
+                .is_some()
+        );
+        // Unknown target fails closed against the page list.
+        assert!(
+            private_page_violation(&infos, Some("missing"), &policy)
+                .await
+                .is_some()
+        );
+        // Originless browser pages do not lock every target-less call.
+        let blank_only = vec![json!({"targetId": "p", "type": "page", "url": "about:blank"})];
+        assert!(
+            private_page_violation(&blank_only, None, &policy)
+                .await
+                .is_none()
+        );
+        // allow_private_urls opts out of the private-page guard.
+        let open = PolicyContext {
+            allow_private: true,
+            website: None,
+        };
+        assert!(!cdp_private_page_probe_required("Runtime.evaluate", &open));
+        assert!(private_page_violation(&infos, None, &open).await.is_none());
     }
 
     #[tokio::test]
