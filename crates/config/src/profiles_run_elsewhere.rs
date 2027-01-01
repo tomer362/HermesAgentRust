@@ -248,6 +248,11 @@ pub fn run_elsewhere_for_home(home: &Path) -> Option<RunElsewhere> {
     None
 }
 
+/// `run_elsewhere_refusal` as a message, or `None` when the profile at `home` runs here.
+pub fn run_elsewhere_refusal(home: &Path) -> Option<String> {
+    run_elsewhere_for_home(home).map(|entry| entry.message())
+}
+
 /// `run_elsewhere_for_home(home).is_some()`: host features that start profile commands ask this.
 pub fn home_runs_elsewhere(home: &Path) -> bool {
     run_elsewhere_for_home(home).is_some()
@@ -451,6 +456,11 @@ mod tests {
         assert_eq!(marked.plugin.as_deref(), Some("sandbox-plugin"));
         assert!(marked.message().contains("'sandbox-plugin'"));
         assert!(marked.keys_note().contains("runs elsewhere"));
+        assert_eq!(
+            run_elsewhere_refusal(&ops).as_deref(),
+            Some(marked.message().as_str())
+        );
+        assert_eq!(run_elsewhere_refusal(&root.join("profiles/dev")), None);
         assert!(run_elsewhere_for_home(&root.join("profiles/dev")).is_none());
 
         // Same plugin keeps `since`; another plugin can neither take over nor clear it.

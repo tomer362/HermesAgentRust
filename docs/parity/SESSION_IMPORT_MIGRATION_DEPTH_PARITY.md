@@ -161,7 +161,10 @@ write) and `parent_session_id` is trimmed, with empty/whitespace parents stored 
   `hermes` binary (e.g. dashboard unit tests constructing `Profiles` directly) do not auto-migrate
   until the hook is installed by a host process.
 - Profile clone channel stripping/`--clone-channels`, MCP seeding, `--keep-skills` pruning,
-  hub-skill provisioning warnings and `hermes migrate <agent>` agent importers are covered in
-  [`PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`](PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md); credential
-  mirroring/auth sharing and hub skill asynchronous installs remain unported. Relay TOML
-  validation through `nemo_relay` is skipped because the Python package is not a Rust dependency.
+  hub-skill installer seam, wrapper alias lifecycle and `hermes migrate <agent>` agent importers
+  are covered in
+  [`PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md`](PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md) and
+  [`PROFILE_CONFIG_DEPTH_PARITY.md`](PROFILE_CONFIG_DEPTH_PARITY.md); dynamic plugin channel
+  inventory hooks, live multiplexer control-socket hot-serve notifications and library-only
+  config migration hook installation remain unported. Relay TOML validation through `nemo_relay`
+  is skipped because the Python package is not a Rust dependency.

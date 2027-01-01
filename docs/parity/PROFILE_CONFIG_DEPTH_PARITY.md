@@ -80,7 +80,41 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
   empty) and atomic write preserving the existing mode;
 - `PUT /api/profiles/{name}/description` — user-authored description metadata
   (`description_auto: false`);
-- profile export/import and desktop overlay read above.
+- profile export/import and desktop overlay read above;
+- wrapper alias lifecycle through an injectable `ProfileAliasManager` seam: create/import create
+  the wrapper, rename removes the old alias and creates the new one, delete removes it, and dry
+  runs never touch aliases. The wrapper implementation moved from the CLI to
+  `crates/config/src/profile_alias.rs` so both surfaces share it;
+- async Skills Hub installs for `hub_skills` through the injectable
+  `ProfileHubSkillInstaller` seam (default spawns detached
+  `hermes -p <name> skills install <identifier> --yes` and reaps the child); the response returns
+  `hub_installs` `{identifier, pid}` entries and a warning when spawning fails.
+
+`profiles_extras.rs` ports the remaining profile detail routes with injectable seams:
+`GET /api/profiles/{name}/setup-command`, `POST /api/profiles/{name}/open-terminal`,
+`PUT /api/profiles/{name}/model` (provider validation + comment-preserving model pinning) and
+`POST /api/profiles/{name}/describe-auto` (preserves user-authored descriptions unless
+`overwrite`).
+
+### Multiplexer served set, run-elsewhere gates and gateway stop
+
+- `crates/config/src/multiplexer_served.rs` is a bounded port of upstream
+  `gateway_multiplex_served.py`: `recorded_served_profiles` only trusts `gateway_state.json`
+  `served_profiles` while the default root has a live verified gateway pid record;
+  `profile_served_now`, `served_profile_unserved_platforms`, `served_profile_ingress_urls` and
+  `format_ingress_url_lines` expose the same runtime view. `profile_channels::clone_channels_refusal`
+  now reads that seam, and `Profiles::create_with_report` returns `served_now` so CLI create
+  prints the upstream "served now" / "gateway restart" next-step line when a live multiplexer
+  recorded a served set.
+- `profiles_run_elsewhere::run_elsewhere_refusal` joins the marker helpers. Dashboard profile-work
+  routes (cron, profile session fan-out/sidebar, files, Webapp and session tickets) resolve
+  through `scope::resolve_requested_gated` and answer 409 with the marker message, including the
+  dashboard's own profile when omitted; backend migration keeps its target resolution and answers
+  the upstream structured 409 (`ok: false`, `error: "blocked"`, blockers) before any move/undo.
+- `gateway_pid::force_kill` now escalates on every platform (SIGKILL on Unix, `taskkill /PID /T
+  /F` on Windows; graceful Windows terminate uses `taskkill /PID /T`). `profile_remove` exposes
+  the injectable `GatewayStopHooks` trait plus `stop_gateway_with` so the SIGTERM → 20 × 500 ms
+  poll → force-kill sequence is deterministic in tests without real signals or sleeps.
 
 ### Managed configuration & migration reconciliation
 
@@ -158,25 +192,39 @@ config migration, `--sync-imports`, Relay config migration, and profile transfer
   path, skin fork palette + symlinked skin, migrate rendered-personality scrub + managed strip,
   doctor structural diagnostics.
 - `crates/gateway/src/api_server/dashboard/admin_tests.rs`: dashboard soul/description/rename/
-  export/import/desktop-overlay routes and guards.
+  export/import/desktop-overlay routes and guards; hub-skill installer seam in create.
+- `crates/gateway/src/api_server/dashboard/profile_depth_tests.rs`: wrapper alias lifecycle on
+  create/rename/import/delete and dry-run guards, recording hub-skill installer success/failure
+  payloads+warning, cron/profile-run-elsewhere 409 gates and backend migration structured 409.
+- `crates/config/src/multiplexer_served.rs` unit tests: live-pid requirement, empty vs missing
+  served set, unserved platform map and ingress URL filtering/formatting.
+- `crates/config/src/profile_channels.rs` unit test: clone-channels refusal from the live
+  multiplexer served set.
+- `crates/config/src/profile_remove.rs` unit tests: stop escalation after the poll window,
+  graceful stop, already-stopped short circuit via injectable hooks.
+- `crates/cli/tests/profile_provision_cli.rs`: create next-step output for none / served-now /
+  restart-needed multiplexer states.
 - Existing tests preserved (`profile_lifecycle`, `profile_show`, `profile_env`, `config_cli`,
   `doctor_cli`, dashboard `admin_tests`).
 
 ## Known gaps
 
-- Credential mirroring/auth sharing (`mirror_credentials`, `share_auth`, `--isolated-auth`,
-  `--no-credentials`, voice/auth mirroring), hub skill installs (reported as a warning), and
-  dynamic plugin channel-inventory hooks remain open; see
+- Dynamic plugin channel-inventory hooks (plugin platform `shared_env_prefixes` /
+  `credential_exclusive` evaluation) remain unported; See
   `docs/parity/PROFILE_TRANSFER_AGENT_IMPORT_PARITY.md` for the bounded clone/provision/agent
   import slice and its gaps.
 - Library-only config migration requires the CLI-installed hook; dashboard unit tests constructing
   `Profiles` directly do not auto-migrate until a host process installs it.
-- Dashboard profile model pinning (`PUT /api/profiles/{name}/model`), describe-auto, wrapper
-  alias creation/removal on dashboard rename/import, setup-command/open-terminal, and live
-  multiplexer hot-serving remain unported.
+- Live multiplexer control-socket hot-serving (`rescan-profiles` / `serve-profile` /
+  `unserve-profile` notifications on create/rename/delete and rename-time route rekeying) is not
+  ported; the gateway publishes its served roster and the CLI reads it through
+  `multiplexer_served`, but Rust profile create/rename/delete do not signal a running gateway.
+  Dashboard profile model pinning/describe-auto/setup-command/open-terminal and wrapper alias
+  lifecycle are ported (see above).
 - Archive export builds entries in memory and caps expansion at 1 GiB / 100k members; Windows
   junction re-creation uses `cmd /C mklink /J` from safe Rust (no unsafe WinAPI) and symlink
   creation still needs the OS symlink privilege. Mirroring copies config/env/auth/voice sections;
-  provider-specific credential pool merging beyond the single-use OAuth strip is unchanged.
+  provider-specific credential pool merging beyond the single-use OAuth strip is unchanged and
+  archive staging cleanup does not add a dedicated NTFS junction pre-pass.
 - Doctor structural validation reports warnings/errors using Rust's IANA tz database; the
   Python interpreter's `zoneinfo` availability check has no separate analogue.

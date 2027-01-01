@@ -144,7 +144,7 @@ fn candidates_with_hint(
     let is_all = raw.is_empty() || raw.eq_ignore_ascii_case("all");
     let mut candidates = Vec::new();
     if !is_all && !raw.eq_ignore_ascii_case("current") {
-        let hint = scope::resolve_requested(state, Some(raw), true)
+        let hint = scope::resolve_requested_gated(state, Some(raw), true)
             .map_err(|error| json_error(error.status(), error.detail()))?;
         let hint_root = hint.root.canonicalize().unwrap_or(hint.root);
         candidates.push((hint.name, hint_root));
@@ -236,7 +236,7 @@ fn scoped_root(
     state: &GatewayState,
     query: &HashMap<String, String>,
 ) -> Result<scope::ProfileScope, Response> {
-    scope::resolve_query(state, query, true)
+    scope::resolve_query_gated(state, query, true)
 }
 
 fn script_path(root: &Path, value: &Value, field: &str) -> Result<Option<String>, String> {
@@ -1412,7 +1412,7 @@ pub(super) async fn list_jobs(
             Err(response) => return response,
         }
     } else {
-        let scope = match scope::resolve_requested(&state, requested.as_deref(), true) {
+        let scope = match scope::resolve_requested_gated(&state, requested.as_deref(), true) {
             Ok(scope) => scope,
             Err(error) => return json_error(error.status(), error.detail()),
         };

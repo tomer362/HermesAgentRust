@@ -101,6 +101,9 @@ impl Default for CreateOptions {
 pub struct CreatedProfile {
     pub path: PathBuf,
     pub mirror: crate::profile_provision::CredentialMirror,
+    /// Whether the live default multiplexer recorded the new profile in its served set (`None`
+    /// when no live multiplexer recorded one, or the record predates the key).
+    pub served_now: Option<bool>,
 }
 
 /// Upstream `_profile_exists_error` wording.
@@ -392,9 +395,11 @@ impl Profiles {
             pending.armed = false;
         }
         self.notify_profile_created(&name, &target);
+        let served_now = crate::multiplexer_served::profile_served_now(&self.root, &name);
         Ok(CreatedProfile {
             path: target,
             mirror,
+            served_now,
         })
     }
 

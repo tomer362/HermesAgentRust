@@ -1025,6 +1025,18 @@ async fn dashboard_profiles_soul_description_rename_export_import_routes() {
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
 }
 
+struct RecordingHubSkillInstaller;
+
+impl super::profiles_admin::ProfileHubSkillInstaller for RecordingHubSkillInstaller {
+    fn install(
+        &self,
+        _profile_name: &str,
+        _identifier: &str,
+    ) -> super::profiles_admin::ProfileHubSkillOutcome {
+        super::profiles_admin::ProfileHubSkillOutcome::Started(Some(4321))
+    }
+}
+
 #[tokio::test]
 async fn dashboard_profile_create_clone_channels_and_provisioning_options() {
     let (_dir, root) = test_root();
@@ -1034,7 +1046,9 @@ async fn dashboard_profile_create_clone_channels_and_provisioning_options() {
         "model:\n  default: tester-model\n",
     )
     .unwrap();
-    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let dash = dashboard(None);
+    dash.set_profile_hub_skill_installer(Arc::new(RecordingHubSkillInstaller));
+    let state = test_state(&root, dash, Arc::new(ScriptedRunner));
     let (base, _server) = spawn_gateway(state).await;
     let client = admin_client();
 
@@ -1143,9 +1157,12 @@ async fn dashboard_profile_create_clone_channels_and_provisioning_options() {
     assert_eq!(body["model_error"], "");
     assert_eq!(body["mcp_written"], 2);
     assert_eq!(body["skills_disabled"], 1);
-    assert_eq!(body["hub_installs"], json!([]));
+    assert_eq!(
+        body["hub_installs"],
+        json!([{"identifier": "demo/skill", "pid": 4321}])
+    );
     assert!(
-        body["warnings"]
+        !body["warnings"]
             .as_array()
             .unwrap()
             .iter()

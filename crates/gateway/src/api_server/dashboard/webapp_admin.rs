@@ -277,7 +277,7 @@ pub(super) async fn issue_socket_ticket(
             .map(|value| value.trim())
             .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("current"))
     {
-        match scope::resolve_requested(&state, Some(raw), true) {
+        match scope::resolve_requested_gated(&state, Some(raw), true) {
             Ok(resolved) => profile = Some(resolved.name),
             Err(error) => return json_error(error.status(), error.detail()),
         }

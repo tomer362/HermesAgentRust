@@ -25,6 +25,7 @@ pub(super) struct ProfileScope {
 pub(super) enum ProfileScopeError {
     Invalid(String),
     NotFound(String),
+    RunsElsewhere(String),
     Internal(String),
 }
 
@@ -33,13 +34,17 @@ impl ProfileScopeError {
         match self {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::RunsElsewhere(_) => StatusCode::CONFLICT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     pub(super) fn detail(&self) -> &str {
         match self {
-            Self::Invalid(message) | Self::NotFound(message) | Self::Internal(message) => message,
+            Self::Invalid(message)
+            | Self::NotFound(message)
+            | Self::RunsElsewhere(message)
+            | Self::Internal(message) => message,
         }
     }
 }
@@ -76,19 +81,44 @@ pub(super) fn resolve_requested(
     requested: Option<&str>,
     allow_sibling: bool,
 ) -> Result<ProfileScope, ProfileScopeError> {
+    resolve_requested_inner(state, requested, allow_sibling, false)
+}
+
+/// `resolve_requested` for routes that run profile work (cron, session/file, Webapp, session
+/// tickets): a profile a plugin runs elsewhere answers 409 like upstream `_cron_profile_home`.
+pub(super) fn resolve_requested_gated(
+    state: &GatewayState,
+    requested: Option<&str>,
+    allow_sibling: bool,
+) -> Result<ProfileScope, ProfileScopeError> {
+    resolve_requested_inner(state, requested, allow_sibling, true)
+}
+
+fn resolve_requested_inner(
+    state: &GatewayState,
+    requested: Option<&str>,
+    allow_sibling: bool,
+    gate_run_elsewhere: bool,
+) -> Result<ProfileScope, ProfileScopeError> {
     let served = served_profile_name(state);
     if is_current(requested) {
-        return Ok(ProfileScope {
-            name: served,
-            root: state.profile_root.clone(),
-        });
+        return gated_scope(
+            ProfileScope {
+                name: served,
+                root: state.profile_root.clone(),
+            },
+            gate_run_elsewhere,
+        );
     }
     let raw = requested.unwrap_or("").trim();
     if raw.eq_ignore_ascii_case(&served) {
-        return Ok(ProfileScope {
-            name: served,
-            root: state.profile_root.clone(),
-        });
+        return gated_scope(
+            ProfileScope {
+                name: served,
+                root: state.profile_root.clone(),
+            },
+            gate_run_elsewhere,
+        );
     }
     if !allow_sibling {
         return Err(ProfileScopeError::NotFound(format!(
@@ -102,10 +132,26 @@ pub(super) fn resolve_requested(
     let details = profiles
         .show_details(&name)
         .map_err(|_| ProfileScopeError::NotFound(format!("Profile '{name}' does not exist.")))?;
-    Ok(ProfileScope {
-        name,
-        root: details.path,
-    })
+    gated_scope(
+        ProfileScope {
+            name,
+            root: details.path,
+        },
+        gate_run_elsewhere,
+    )
+}
+
+fn gated_scope(
+    scope: ProfileScope,
+    gate_run_elsewhere: bool,
+) -> Result<ProfileScope, ProfileScopeError> {
+    if gate_run_elsewhere
+        && let Some(entry) =
+            hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&scope.root)
+    {
+        return Err(ProfileScopeError::RunsElsewhere(entry.message()));
+    }
+    Ok(scope)
 }
 
 /// All local profile homes in deterministic order: `default` first, then the served profile,
@@ -154,6 +200,20 @@ pub(super) fn resolve_query(
     allow_sibling: bool,
 ) -> Result<ProfileScope, Response> {
     resolve_requested(
+        state,
+        query.get("profile").map(String::as_str),
+        allow_sibling,
+    )
+    .map_err(|error| json_error(error.status(), error.detail()))
+}
+
+/// `resolve_query` for profile-work routes (`_cron_profile_home` gating).
+pub(super) fn resolve_query_gated(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+    allow_sibling: bool,
+) -> Result<ProfileScope, Response> {
+    resolve_requested_gated(
         state,
         query.get("profile").map(String::as_str),
         allow_sibling,
