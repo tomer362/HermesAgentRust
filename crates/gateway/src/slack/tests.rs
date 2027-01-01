@@ -192,6 +192,7 @@ struct Fake {
     api_base: Mutex<String>,
     uploads: Mutex<Vec<Vec<u8>>>,
     stream_seq: AtomicUsize,
+    users_list_override: Mutex<Option<Vec<Value>>>,
 }
 
 impl Fake {
@@ -360,6 +361,39 @@ async fn api(
             let dm = format!("D{}", users.trim_start_matches('U'));
             json!({"ok": true, "channel": {"id": dm}})
         }
+        "users.list" => {
+            if let Some(members) = fake.users_list_override.lock().unwrap().clone() {
+                return Json(json!({"ok": true, "members": members, "response_metadata": {}}))
+                    .into_response();
+            }
+            let cursor = body.get("cursor").and_then(Value::as_str).unwrap_or("");
+            if cursor == "cur1" {
+                json!({
+                    "ok": true,
+                    "members": [{"id": "U3", "name": "bob"}],
+                    "response_metadata": {}
+                })
+            } else {
+                json!({
+                    "ok": true,
+                    "members": [
+                        {"id": "U0", "name": "ann", "deleted": true},
+                        {"id": "UBOT", "name": "ann", "is_bot": true},
+                        {"id": "U1", "name": "ann", "profile": {"display_name": "Ann"}},
+                        {"id": "U2", "name": "notann"}
+                    ],
+                    "response_metadata": {"next_cursor": "cur1"}
+                })
+            }
+        }
+        "users.conversations" => json!({
+            "ok": true,
+            "channels": [
+                {"id": "C0TESTCHAN", "name": "general", "is_private": false},
+                {"id": "G0PRIVCHAN", "name": "secret", "is_private": true}
+            ],
+            "response_metadata": {}
+        }),
         "conversations.replies" => {
             let ts = body.get("ts").and_then(Value::as_str).unwrap_or("");
             if let Some(messages) = fake.reply_threads.lock().unwrap().get(ts).cloned() {
@@ -711,6 +745,22 @@ async fn auth_failures_stop_and_redact_tokens() {
 }
 
 #[tokio::test]
+async fn list_channels_enumerates_workspace_conversations() {
+    let (fake, base) = server().await;
+    let adapter = Arc::new(platform(&base));
+    assert!(Platform::list_channels(adapter.as_ref()).await.is_none());
+    assert!(adapter.connect().await.unwrap());
+    let channels = Platform::list_channels(adapter.as_ref()).await.unwrap();
+    let ids: Vec<&str> = channels.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids, vec!["C0TESTCHAN", "G0PRIVCHAN"]);
+    assert_eq!(channels[0].name, "general");
+    assert_eq!(channels[0].kind, "channel");
+    assert_eq!(channels[1].kind, "private");
+    assert_eq!(fake.bodies("users.conversations").len(), 1);
+    adapter.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn send_formats_chunks_threads_and_maps_errors() {
     let (fake, base) = server().await;
     let extra = BTreeMap::from([
@@ -768,6 +818,65 @@ async fn send_formats_chunks_threads_and_maps_errors() {
         fake.bodies("chat.postMessage").last().unwrap()["channel"],
         "D9"
     );
+
+    let before_users_list = fake.bodies("users.list").len();
+    let named = adapter.send("user_name:ann", "hello ann", None, None).await;
+    assert!(named.success, "{named:?}");
+    let list_bodies = fake.bodies("users.list");
+    assert_eq!(list_bodies.len(), before_users_list + 2);
+    assert_eq!(list_bodies[before_users_list]["limit"], json!(200));
+    assert_eq!(list_bodies[before_users_list + 1]["cursor"], json!("cur1"));
+    assert_eq!(
+        fake.bodies("conversations.open").last().unwrap()["users"],
+        json!("U1")
+    );
+    assert_eq!(
+        fake.bodies("chat.postMessage").last().unwrap()["channel"],
+        "D1"
+    );
+    let opened_before = fake.bodies("conversations.open").len();
+    let again = adapter
+        .send("user_name:ann", "second ann", None, None)
+        .await;
+    assert!(again.success);
+    assert_eq!(fake.bodies("conversations.open").len(), opened_before);
+
+    let missing = adapter.send("user_name:nobody", "hi", None, None).await;
+    assert!(!missing.success);
+    assert!(
+        missing
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Could not resolve Slack user '@nobody'")
+    );
+    *fake.users_list_override.lock().unwrap() = Some(vec![
+        json!({"id": "U1", "name": "ann"}),
+        json!({"id": "U4", "name": "Ann"}),
+    ]);
+    let ambiguous = adapter.send("@ann", "hi", None, None).await;
+    assert!(!ambiguous.success);
+    assert!(
+        ambiguous
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("matched multiple Slack users")
+    );
+    *fake.users_list_override.lock().unwrap() = Some(vec![
+        json!({"id": "U0", "name": "ann", "deleted": true}),
+        json!({"id": "UBOT", "name": "ann", "is_bot": true}),
+    ]);
+    let only_hidden = adapter.send("user_name:ann", "hi", None, None).await;
+    assert!(!only_hidden.success);
+    assert!(
+        only_hidden
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Could not resolve Slack user '@ann'")
+    );
+    *fake.users_list_override.lock().unwrap() = None;
 
     let extra = BTreeMap::from([("ignored_channels".to_owned(), json!(["C_PRD"]))]);
     let ignored = platform(&base).with_extra(extra);

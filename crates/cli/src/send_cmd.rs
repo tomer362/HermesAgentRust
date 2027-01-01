@@ -9,6 +9,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
 use anyhow::Result;
+use hermes_gateway::channel_directory;
 use hermes_gateway::messaging::outbound;
 use hermes_gateway::registry::PlatformRegistry;
 use hermes_gateway::settings::GatewaySettings;
@@ -178,6 +179,7 @@ fn list_targets(root: &Path, platform_filter: Option<&str>, json_mode: bool) -> 
     platform_names.sort();
     platform_names.dedup();
     let mut platforms = outbound::configured_home_targets(&settings, &lookup, &platform_names);
+    platforms = channel_directory::merge_list_targets(root, platforms);
     if let Some(filter) = platform_filter {
         let key = filter.trim().to_ascii_lowercase();
         let Some(entries) = platforms.remove(&key) else {
@@ -283,7 +285,16 @@ pub async fn run(root: &Path, options: SendOptions) -> Result<i32> {
         let payload = outbound::error_payload(&format!("Unknown platform: {platform_name}"));
         return Ok(emit_result(&payload, options.json, options.quiet));
     }
-    let resolved = match outbound::resolve_target(target, &settings, &lookup) {
+    let registry = PlatformRegistry::with_builtin();
+    let directory = channel_directory::load_directory(root);
+    let resolved = match outbound::resolve_target_for_send(
+        target,
+        &settings,
+        &lookup,
+        &registry,
+        Some(&directory),
+        false,
+    ) {
         Ok(resolved) => resolved,
         Err(error) => {
             let payload = outbound::error_payload(&error);
@@ -299,11 +310,58 @@ pub async fn run(root: &Path, options: SendOptions) -> Result<i32> {
             return Ok(emit_result(&payload, options.json, options.quiet));
         }
     };
+    let send_options = outbound::OutboundOptions {
+        mentions: options.mentions,
+        notify: None,
+        force_document: false,
+        job_id: None,
+    };
+    let process_env = |name: &str| std::env::var(name).ok();
     if !messenger
         .platform_ids()
         .iter()
         .any(|id| id.as_str() == platform_name)
     {
+        if let Some(entry) = registry.get(&platform_name)
+            && entry.standalone_sender().is_some()
+        {
+            if let Some(skipped) = outbound::maybe_skip_cron_duplicate_send(
+                &process_env,
+                &resolved.platform,
+                &resolved.chat_id,
+                resolved.thread_id.as_deref(),
+            ) {
+                return Ok(emit_result(&skipped.to_json(), options.json, options.quiet));
+            }
+            let mut config = settings
+                .platform(&platform_name)
+                .cloned()
+                .unwrap_or_default();
+            config.enabled = true;
+            let mut result = outbound::send_via_standalone(
+                entry,
+                &config,
+                Some(root),
+                &resolved,
+                &message,
+                &send_options,
+            )
+            .await;
+            if result.success
+                && outbound::mirror_sent_message(
+                    root,
+                    &resolved.platform,
+                    &resolved.chat_id,
+                    resolved.thread_id.as_deref(),
+                    &message,
+                    "cli",
+                    std::env::var("HERMES_SESSION_USER_ID").ok().as_deref(),
+                )
+            {
+                result.mirrored = true;
+            }
+            return Ok(emit_result(&result.to_json(), options.json, options.quiet));
+        }
         let payload = outbound::error_payload(&format!(
             "Platform '{platform_name}' is not configured or enabled for this profile. Looked in: \
              {} (.env/config.yaml) and the environment.",
@@ -311,14 +369,29 @@ pub async fn run(root: &Path, options: SendOptions) -> Result<i32> {
         ));
         return Ok(emit_result(&payload, options.json, options.quiet));
     }
-    let send_options = outbound::OutboundOptions {
-        mentions: options.mentions,
-        notify: None,
-        force_document: false,
-        job_id: None,
-    };
-    let result = messenger
+    if let Some(skipped) = outbound::maybe_skip_cron_duplicate_send(
+        &process_env,
+        &resolved.platform,
+        &resolved.chat_id,
+        resolved.thread_id.as_deref(),
+    ) {
+        return Ok(emit_result(&skipped.to_json(), options.json, options.quiet));
+    }
+    let mut result = messenger
         .send_outbound(&resolved, &message, &send_options)
         .await;
+    if result.success
+        && outbound::mirror_sent_message(
+            root,
+            &resolved.platform,
+            &resolved.chat_id,
+            resolved.thread_id.as_deref(),
+            &message,
+            "cli",
+            std::env::var("HERMES_SESSION_USER_ID").ok().as_deref(),
+        )
+    {
+        result.mirrored = true;
+    }
     Ok(emit_result(&result.to_json(), options.json, options.quiet))
 }

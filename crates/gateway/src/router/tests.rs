@@ -14,6 +14,8 @@ struct Sent {
     reply_to: Option<String>,
 }
 
+type ImageCall = (String, Vec<(String, String)>, Option<Value>);
+
 #[derive(Default)]
 struct StubPlatform {
     sent: StdMutex<Vec<Sent>>,
@@ -21,6 +23,7 @@ struct StubPlatform {
     limit: Option<usize>,
     buttons: bool,
     retired_approvals: StdMutex<Vec<(String, String)>>,
+    images: StdMutex<Vec<ImageCall>>,
 }
 
 impl StubPlatform {
@@ -31,6 +34,10 @@ impl StubPlatform {
             .iter()
             .map(|sent| sent.text.clone())
             .collect()
+    }
+
+    fn image_calls(&self) -> Vec<ImageCall> {
+        self.images.lock().unwrap().clone()
     }
 }
 
@@ -68,6 +75,18 @@ impl Platform for StubPlatform {
         });
         self.sent_notify.notify_one();
         SendResult::ok(Some("1".into()))
+    }
+    async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.images
+            .lock()
+            .unwrap()
+            .push((chat_id.to_owned(), images.to_vec(), metadata.cloned()));
+        SendResult::ok(Some("imgs".into()))
     }
     async fn retire_approval_card(&self, request_id: &str, notice: &str) {
         self.retired_approvals
@@ -116,6 +135,9 @@ impl TurnRunner for StubRunner {
         }
         if request.text == "boom" {
             anyhow::bail!("model unavailable");
+        }
+        if request.text == "image reply" {
+            return Ok("Here is a photo: ![cat](https://example.com/cat.png)\n<img src=\"https://example.com/chart.png\">".to_owned());
         }
         Ok(format!("echo: {}", request.text))
     }
@@ -437,6 +459,62 @@ async fn queue_command_waits_behind_a_running_turn_and_steer_falls_back() {
     assert!(texts.contains(&"echo: slow task".to_owned()), "{texts:?}");
     assert!(texts.contains(&"echo: next".to_owned()), "{texts:?}");
     assert!(texts.contains(&"echo: later".to_owned()), "{texts:?}");
+}
+
+#[tokio::test]
+async fn turn_reply_markdown_images_deliver_via_send_multiple_images() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "image reply")).await;
+    h.router.wait_idle().await;
+    let calls = h.platform.image_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "1");
+    assert_eq!(
+        calls[0].1,
+        vec![
+            ("https://example.com/cat.png".to_owned(), "cat".to_owned()),
+            ("https://example.com/chart.png".to_owned(), String::new())
+        ]
+    );
+    let texts = h.platform.texts();
+    assert_eq!(texts, vec!["Here is a photo:".to_owned()]);
+}
+
+#[tokio::test]
+async fn dead_target_replies_short_circuit_and_self_heal() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform::default());
+    let registry = Arc::new(crate::dead_targets::DeadTargetRegistry::in_memory());
+    assert!(registry.mark_dead("telegram", Some("1"), "forbidden: bot was blocked"));
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        GatewaySettings::default(),
+        None,
+        Some(pairing),
+        routes,
+        runner,
+        Arc::new(move |name| vars.get(name).cloned()),
+    )
+    .with_dead_targets(Arc::clone(&registry));
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    router.handle(dm("1", "hello")).await;
+    router.wait_idle().await;
+    assert!(platform.texts().is_empty(), "{:?}", platform.texts());
+    assert!(registry.clear("telegram", Some("1")));
+    router.handle(dm("1", "hello again")).await;
+    router.wait_idle().await;
+    assert_eq!(platform.texts(), vec!["echo: hello again".to_owned()]);
 }
 
 #[tokio::test]

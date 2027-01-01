@@ -801,6 +801,11 @@ impl Platform for SimplexPlatform {
         }
     }
 
+    async fn list_channels(&self) -> Option<Vec<crate::channel_directory::ChannelEntry>> {
+        let raw = SimplexPlatform::list_channels(self).await?;
+        Some(crate::channel_directory::channels_from_values(&raw))
+    }
+
     async fn connect(&self) -> Result<bool> {
         if !self.inner.config.configured() {
             eprintln!("[simplex] SIMPLEX_WS_URL is required");

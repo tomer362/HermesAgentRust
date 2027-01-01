@@ -20,7 +20,7 @@ use crate::chunking::chunk_markdown_message_with;
 use crate::dead_targets::DeadTargetRegistry;
 use crate::delivery::{
     DEAD_TARGET_ERROR, DeliveryResult, DeliveryTarget, OUTBOUND_DISABLED, PARTIAL_DELIVERY_PREFIX,
-    classify_dead_error, is_silence_narration,
+    is_silence_narration,
 };
 use crate::platform::{MediaAttachment, MessageType, Platform, PlatformId};
 
@@ -79,18 +79,14 @@ impl GatewayMessenger {
         let Some(registry) = self.dead_targets.as_deref() else {
             return;
         };
-        if error.is_none() {
-            registry.clear(platform, Some(chat_id));
-            return;
-        }
-        if let Some(kind) = error.and_then(classify_dead_error) {
-            let detail = error.unwrap_or_default();
-            registry.mark_dead(
-                platform,
-                Some(chat_id),
-                &format!("{kind}: {}", detail.chars().take(120).collect::<String>()),
-            );
-        }
+        crate::dead_targets::record_send_outcome(registry, platform, chat_id, error);
+    }
+
+    fn dead_target_short_circuit(&self, platform: &str, chat_id: &str) -> Option<String> {
+        let registry = self.dead_targets.as_deref()?;
+        registry
+            .is_dead(platform, Some(chat_id))
+            .then(|| DEAD_TARGET_ERROR.to_owned())
     }
 
     /// Publish a platform adapter for outbound delivery. Later calls replace the same id.
@@ -347,6 +343,9 @@ impl PlatformMessenger for GatewayMessenger {
             return Err("message body is empty".to_owned());
         }
         let (platform_name, chat_id, thread_id) = parse_target(target)?;
+        if let Some(error) = self.dead_target_short_circuit(&platform_name, &chat_id) {
+            return Err(error);
+        }
         let platform = self.platform(&platform_name)?;
         let capabilities = platform.capabilities();
         let chunks = match capabilities.max_message_length {
@@ -364,11 +363,9 @@ impl PlatformMessenger for GatewayMessenger {
                 .send(&chat_id, chunk, None, metadata.as_ref())
                 .await;
             if !result.success {
-                let error = format!(
-                    "{} rejected the message: {}",
-                    platform.id(),
-                    result.error.as_deref().unwrap_or("unknown error")
-                );
+                let detail = result.error.as_deref().unwrap_or("unknown error");
+                let error = format!("{} rejected the message: {detail}", platform.id(),);
+                self.report_dead_target_outcome(&platform_name, &chat_id, Some(detail));
                 return Err(if delivered > 0 {
                     partial_error(delivered, chunks.len(), &error)
                 } else {
@@ -379,6 +376,7 @@ impl PlatformMessenger for GatewayMessenger {
                 message_id = Some(id);
             }
         }
+        self.report_dead_target_outcome(&platform_name, &chat_id, None);
         Ok(AgentDelivery {
             target: target.trim().to_owned(),
             platform: Some(platform.id().to_string()),
@@ -485,6 +483,9 @@ impl PlatformMessenger for GatewayMessenger {
         if platform_name == "local" {
             return Err("target 'local' is not a platform chat and cannot be messaged".to_owned());
         }
+        if let Some(error) = self.dead_target_short_circuit(&platform_name, chat_id) {
+            return Err(error);
+        }
         let platform = self.platform(&platform_name)?;
         let capabilities = platform.capabilities();
         let chunks = match capabilities.max_message_length {
@@ -509,11 +510,9 @@ impl PlatformMessenger for GatewayMessenger {
                 .send(chat_id, chunk, None, metadata_value.as_ref())
                 .await;
             if !result.success {
-                let error = format!(
-                    "{} rejected the notification: {}",
-                    platform.id(),
-                    result.error.as_deref().unwrap_or("unknown error")
-                );
+                let detail = result.error.as_deref().unwrap_or("unknown error");
+                let error = format!("{} rejected the notification: {detail}", platform.id(),);
+                self.report_dead_target_outcome(&platform_name, chat_id, Some(detail));
                 return Err(if delivered > 0 {
                     partial_error(delivered, chunks.len(), &error)
                 } else {
@@ -524,6 +523,7 @@ impl PlatformMessenger for GatewayMessenger {
                 final_message_id = result.message_id;
             }
         }
+        self.report_dead_target_outcome(&platform_name, chat_id, None);
         Ok(AgentDelivery {
             target: format!("{platform_name}:{chat_id}"),
             platform: Some(platform.id().to_string()),
@@ -564,6 +564,10 @@ impl GatewayMessenger {
         };
         if platform_name.is_empty() || chat_id.is_empty() {
             result.error = Some("target requires a platform and chat id".to_owned());
+            return result;
+        }
+        if let Some(error) = self.dead_target_short_circuit(&platform_name, chat_id) {
+            result.error = Some(error);
             return result;
         }
         let mentions = match outbound::normalize_mentions(&platform_name, &options.mentions) {
@@ -663,6 +667,7 @@ impl GatewayMessenger {
             if !sent.success {
                 let detail =
                     outbound::bounded_send_error(sent.error.as_deref().unwrap_or("unknown error"));
+                self.report_dead_target_outcome(&platform_name, chat_id, sent.error.as_deref());
                 result.error = Some(outbound::sanitize_error_text(&format!(
                     "Adapter send failed: {detail}"
                 )));
@@ -705,6 +710,7 @@ impl GatewayMessenger {
                 .send_media_in(chat_id, &media, media_caption, None, metadata.as_ref())
                 .await;
             if !sent.success {
+                self.report_dead_target_outcome(&platform_name, chat_id, sent.error.as_deref());
                 let detail = outbound::bounded_send_error(
                     sent.error.as_deref().unwrap_or("media send failed"),
                 );
@@ -739,6 +745,7 @@ impl GatewayMessenger {
         }
         result.success = true;
         result.message_id = final_message_id;
+        self.report_dead_target_outcome(&platform_name, chat_id, None);
         if target.used_home_channel {
             result.note = Some(format!(
                 "Sent to {platform_name} home channel (chat_id: {chat_id})"
@@ -1327,6 +1334,53 @@ mod tests {
             media[0].3.as_ref().unwrap(),
             &serde_json::json!({"job_id": "job-1", "thread_id": "7", "notify": false})
         );
+    }
+
+    #[tokio::test]
+    async fn direct_messenger_sends_short_circuit_dead_targets_and_mark_forbidden() {
+        let registry = Arc::new(DeadTargetRegistry::in_memory());
+        let messenger = GatewayMessenger::new().with_dead_targets(registry.clone());
+        let fake = Arc::new(FakePlatform::new("telegram", true));
+        messenger.register(fake.clone());
+        assert!(registry.mark_dead("telegram", Some("42"), "forbidden: blocked"));
+        let error = messenger
+            .send_agent_message("telegram:42", "hello", true)
+            .await
+            .unwrap_err();
+        assert_eq!(error, DEAD_TARGET_ERROR);
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let error = messenger
+            .send_notification("telegram", "42", None, "hi", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, DEAD_TARGET_ERROR);
+        registry.clear("telegram", Some("42"));
+        assert!(
+            messenger
+                .send_agent_message("telegram:42", "hello again", true)
+                .await
+                .is_ok()
+        );
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+
+        let failing_registry = Arc::new(DeadTargetRegistry::in_memory());
+        let failing_messenger = GatewayMessenger::new().with_dead_targets(failing_registry.clone());
+        let forbidden = Arc::new(FakePlatform::new("telegram", true).with_send_failure(
+            "Forbidden: bot was blocked by the user",
+            crate::platform::SendErrorKind::Forbidden,
+        ));
+        failing_messenger.register(forbidden.clone());
+        let error = failing_messenger
+            .send_agent_message("telegram:77", "hello", true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Forbidden"));
+        assert!(failing_registry.is_dead("telegram", Some("77")));
+        let short_circuited = failing_messenger
+            .send_agent_message("telegram:77", "again", true)
+            .await
+            .unwrap_err();
+        assert_eq!(short_circuited, DEAD_TARGET_ERROR);
     }
 
     #[tokio::test]

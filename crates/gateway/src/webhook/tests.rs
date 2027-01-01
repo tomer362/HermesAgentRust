@@ -972,6 +972,58 @@ async fn deliver_only_routes_to_cross_platform_messenger() {
 }
 
 #[tokio::test]
+async fn deliver_only_short_circuits_dead_targets() {
+    let routes = json!({
+        "notify": {
+            "secret": "sec",
+            "prompt": "Alert: {message}",
+            "deliver": "telegram",
+            "deliver_extra": {"chat_id": "42"},
+            "deliver_only": true
+        }
+    });
+    let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({}))).unwrap());
+    let registry = Arc::new(crate::dead_targets::DeadTargetRegistry::in_memory());
+    assert!(registry.mark_dead("telegram", Some("42"), "forbidden: blocked"));
+    let messenger = Arc::new(GatewayMessenger::new().with_dead_targets(registry));
+    let telegram = Arc::new(RecordingPlatform {
+        id: PlatformId::new("telegram"),
+        sent: Mutex::default(),
+    });
+    messenger.register(telegram.clone());
+    platform.attach_messenger(messenger);
+    assert!(platform.connect().await.unwrap());
+    let (inbound_tx, _inbound_rx) = tokio::sync::mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn({
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let _ = platform.listen(inbound_tx, shutdown).await;
+        }
+    });
+    let addr = wait_bound(&platform).await;
+    let body = json!({"message": "disk full"}).to_string();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/webhooks/notify"))
+        .headers(headers_with(
+            &v2_headers("sec", body.as_bytes())
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(response.status(), 200);
+    assert!(telegram.sent.lock().unwrap().is_empty());
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    platform.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_event_control_and_dynamic_routes() {
     let dir = tempfile::tempdir().unwrap();
     let route_name = "mcp-feed";

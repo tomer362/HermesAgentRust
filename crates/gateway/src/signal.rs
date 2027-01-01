@@ -2464,6 +2464,7 @@ pub fn entry() -> PlatformEntry {
         },
     )
     .with_authz(authz_names())
+    .with_target_syntax(crate::target_syntax::parse_signal)
 }
 
 #[cfg(test)]
