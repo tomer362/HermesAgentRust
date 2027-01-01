@@ -25,6 +25,7 @@ use hermes_tools::media_providers::{
 };
 use hermes_tools::registry::{self, Toolset};
 use hermes_tools::speech::{TextToSpeech, TranscribeAudio};
+use hermes_tools::speech_audio::SttAudioProcessor;
 use hermes_tools::speech_tags::SpeechTagRewriter;
 use hermes_tools::video_generate::VideoGenerate;
 use hermes_tools::video_xai::{XaiVideoAction, XaiVideoTool};
@@ -2915,4 +2916,620 @@ async fn openrouter_video_catalog_clamps_payload_caches_and_reports_cost() {
     let value = parse(&tool.invoke(&arguments).await);
     assert_eq!(value["success"], true, "{value}");
     assert_eq!(catalog_calls(&calls), 2);
+}
+
+#[derive(Clone)]
+struct FakeAudioProcessor {
+    log: Arc<Mutex<Vec<String>>>,
+    silk_bytes: Vec<u8>,
+    passthrough_huge: bool,
+    duration: Option<f64>,
+    parts: Vec<Vec<u8>>,
+}
+
+impl FakeAudioProcessor {
+    fn new() -> Self {
+        Self {
+            log: Arc::new(Mutex::new(Vec::new())),
+            silk_bytes: b"RIFF-silk-wav".to_vec(),
+            passthrough_huge: false,
+            duration: None,
+            parts: Vec::new(),
+        }
+    }
+
+    fn huge(duration: f64, parts: Vec<Vec<u8>>) -> Self {
+        Self {
+            log: Arc::new(Mutex::new(Vec::new())),
+            silk_bytes: b"RIFF-silk-wav".to_vec(),
+            passthrough_huge: true,
+            duration: Some(duration),
+            parts,
+        }
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SttAudioProcessor for FakeAudioProcessor {
+    async fn transcode_to_m4a(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        input: &std::path::Path,
+        output_dir: &std::path::Path,
+    ) -> Result<PathBuf, String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("transcode:{}", input.display()));
+        if self.passthrough_huge
+            && std::fs::metadata(input).map(|m| m.len()).unwrap_or(0) > 25 * 1024 * 1024
+        {
+            return Ok(input.to_path_buf());
+        }
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio");
+        let output = output_dir.join(format!("{stem}-stt.m4a"));
+        std::fs::write(&output, b"m4a-bytes").map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+
+    async fn silk_to_wav(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        input: &std::path::Path,
+        output_dir: &std::path::Path,
+    ) -> Result<PathBuf, String> {
+        self.log.lock().unwrap().push("silk".to_owned());
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio");
+        let output = output_dir.join(format!("{stem}.wav"));
+        std::fs::write(&output, &self.silk_bytes).map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+
+    async fn probe_duration(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        _input: &std::path::Path,
+    ) -> Option<f64> {
+        self.duration
+    }
+
+    async fn split_audio(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        _input: &std::path::Path,
+        output_dir: &std::path::Path,
+        target_seconds: f64,
+    ) -> Result<Vec<PathBuf>, String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("split:{target_seconds:.2}"));
+        let mut paths = Vec::new();
+        for (index, bytes) in self.parts.iter().enumerate() {
+            let path = output_dir.join(format!("part{index:03}.m4a"));
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+}
+
+#[tokio::test]
+async fn builtin_external_image_providers_wire_routes_and_cache_results() {
+    let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, PNG);
+    let dynamic_png_b64 = png_b64.clone();
+    let (base, calls) = serve_dynamic(move |call, base| match (call.method.as_str(), call.path.as_str()) {
+        ("POST", "/or/chat/completions") => {
+            assert_eq!(header(call, "authorization"), "Bearer or-key");
+            assert_eq!(
+                header(call, "http-referer"),
+                "https://github.com/NousResearch/hermes-agent"
+            );
+            assert_eq!(header(call, "x-title"), "Hermes Agent");
+            let body = body_json(call);
+            assert_eq!(body["model"], "openai/gpt-5.4-image-2");
+            assert_eq!(body["modalities"], json!(["image", "text"]));
+            assert_eq!(body["image_config"]["aspect_ratio"], "16:9");
+            let content = body["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(content[0]["type"], "text");
+            assert!(
+                content[1]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+            (
+                200,
+                json!({"choices": [{"message": {"images": [{"image_url": {"url": format!("data:image/png;base64,{dynamic_png_b64}")}}]}}]})
+                    .to_string(),
+                "application/json",
+            )
+        }
+        ("POST", "/or/images/generations") => {
+            assert_eq!(header(call, "authorization"), "Bearer or-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "openai/gpt-image-2");
+            assert_eq!(body["prompt"], "api cat");
+            assert_eq!(body["aspect_ratio"], "16:9");
+            assert_eq!(body["quality"], "high");
+            assert!(body.get("seed").is_none());
+            (
+                200,
+                json!({
+                    "data": [{"b64_json": dynamic_png_b64, "media_type": "image/png"}],
+                    "usage": {"cost": 0.04, "total_tokens": 120}
+                })
+                .to_string(),
+                "application/json",
+            )
+        }
+        ("GET", "/di/models") => {
+            assert_eq!(header(call, "authorization"), "Bearer di-key");
+            (
+                200,
+                json!({"data": [
+                    {"id": "vendor/chat", "metadata": {"tags": ["chat"]}},
+                    {"id": "vendor/img", "metadata": {
+                        "tags": ["image-gen"],
+                        "description": "Nice image model",
+                        "pricing": {"per_image_unit": 0.005},
+                        "default_width": 1024
+                    }}
+                ]})
+                .to_string(),
+                "application/json",
+            )
+        }
+        ("POST", "/di/images/generations") => {
+            assert_eq!(header(call, "authorization"), "Bearer di-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "vendor/img");
+            assert_eq!(body["size"], "1536x1024");
+            assert_eq!(body["n"], 1);
+            (
+                200,
+                json!({"data": [{"b64_json": dynamic_png_b64}]}).to_string(),
+                "application/json",
+            )
+        }
+        ("POST", "/meta/images/generations") => {
+            assert_eq!(header(call, "authorization"), "Bearer meta-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "muse-image-1.0");
+            assert_eq!(body["size"], "1536x1024");
+            (
+                200,
+                json!({"data": [{"b64_json": dynamic_png_b64, "revised_prompt": "A tidy cat"}]})
+                    .to_string(),
+                "application/json",
+            )
+        }
+        ("GET", "/xai/image-generation-models") => {
+            assert_eq!(header(call, "authorization"), "Bearer xai-key");
+            (
+                200,
+                json!({"models": [
+                    {"id": "grok-imagine-image", "input_modalities": ["text"]},
+                    {"id": "grok-imagine-image-3.0", "input_modalities": ["text", "image"]}
+                ]})
+                .to_string(),
+                "application/json",
+            )
+        }
+        ("POST", "/xai/images/generations") => {
+            assert_eq!(header(call, "authorization"), "Bearer xai-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "grok-imagine-image-3.0");
+            assert_eq!(body["aspect_ratio"], "16:9");
+            assert_eq!(body["resolution"], "1k");
+            assert_eq!(body["storage_options"]["public_url"], true);
+            assert_eq!(body["storage_options"]["expires_after"], 120);
+            assert!(
+                body["storage_options"]["filename"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("hermes-xai-image-")
+            );
+            (
+                200,
+                json!({"data": [{"url": format!("{base}/files/xai.png")}]}).to_string(),
+                "application/json",
+            )
+        }
+        ("POST", "/xai/images/edits") => {
+            let body = body_json(call);
+            assert_eq!(body["model"], "grok-imagine-image-3.0");
+            assert!(
+                body["image"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+            (
+                200,
+                json!({"data": [{
+                    "file_output": {"public_url": "https://cdn.test/public.png", "filename": "stored.png"},
+                    "b64_json": dynamic_png_b64
+                }]})
+                .to_string(),
+                "application/json",
+            )
+        }
+        ("GET", "/files/xai.png") => (
+            200,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>".to_owned(),
+            "image/svg+xml",
+        ),
+        _ => (404, "not found".to_owned(), "text/plain"),
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "security:\n  allow_private_urls: true\nimage_gen:\n  provider: openrouter\n  model: openai/gpt-5.4-image-2\n  openrouter:\n    base_url: {base}/or\n"
+    ));
+    fixture.env("OPENROUTER_API_KEY", "or-key");
+    fixture.env("DEEPINFRA_API_KEY", "di-key");
+    fixture.env("META_MODEL_API_KEY", "meta-key");
+    fixture.env("XAI_API_KEY", "xai-key");
+    let tool = ImageGenerate::new(&fixture.profile);
+    let local_image = fixture.write_file("source.png", PNG);
+    let cache_root = std::fs::canonicalize(fixture.profile.join("cache/generated/images"))
+        .unwrap_or_else(|_| {
+            std::fs::create_dir_all(fixture.profile.join("cache/generated/images")).unwrap();
+            std::fs::canonicalize(fixture.profile.join("cache/generated/images")).unwrap()
+        });
+    let check_saved = |value: &Value| {
+        let path = PathBuf::from(value["image"].as_str().unwrap());
+        assert!(path.starts_with(&cache_root), "{}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), PNG);
+    };
+
+    // OpenRouter chat-completions surface saves the returned data URI locally.
+    let value = parse(
+        &tool
+            .invoke(&json!({
+                "prompt": "a cat",
+                "image_url": local_image.display().to_string()
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "openrouter");
+    assert_eq!(value["model"], "openai/gpt-5.4-image-2");
+    assert_eq!(value["modality"], "image");
+    check_saved(&value);
+
+    // OpenRouter Dedicated Image API surface.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nimage_gen:\n  provider: openrouter\n  model: openai/gpt-image-2\n  openrouter:\n    base_url: {base}/or\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.profile.join(".env"),
+        "OPENROUTER_API_KEY=or-key\nDEEPINFRA_API_KEY=di-key\nMETA_MODEL_API_KEY=meta-key\nXAI_API_KEY=xai-key\nOPENROUTER_IMAGE_API_QUALITY=high\n",
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "api cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "openrouter");
+    assert_eq!(value["model"], "openai/gpt-image-2");
+    assert_eq!(value["endpoint"], "images/generations");
+    assert_eq!(value["cost_usd"], 0.04);
+    check_saved(&value);
+
+    // DeepInfra live catalog selection + base64 cache.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nimage_gen:\n  provider: deepinfra\n  deepinfra:\n    base_url: {base}/di\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "di cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "deepinfra");
+    assert_eq!(value["model"], "vendor/img");
+    assert_eq!(value["size"], "1536x1024");
+    check_saved(&value);
+
+    // Meta muse-image wire + revised_prompt passthrough.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nimage_gen:\n  provider: meta-ai\n  meta-ai:\n    base_url: {base}/meta\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "meta cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "meta-ai");
+    assert_eq!(value["model"], "muse-image-1.0");
+    assert_eq!(value["revised_prompt"], "A tidy cat");
+    check_saved(&value);
+
+    // xAI: live model metadata resolves the model, storage options ride the payload, URL caches.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nimage_gen:\n  provider: xai\n  xai:\n    base_url: {base}/xai\n    model: grok-imagine-image-3.0\n    storage:\n      enabled: true\n      expires_after: 120\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "xai cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "xai");
+    assert_eq!(value["model"], "grok-imagine-image-3.0");
+    assert_eq!(value["storage_enabled"], true);
+    let xai_saved = PathBuf::from(value["image"].as_str().unwrap());
+    assert!(xai_saved.starts_with(&cache_root));
+    assert_eq!(
+        std::fs::read_to_string(&xai_saved).unwrap(),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>"
+    );
+
+    // xAI edit path with an image-capable live model and public_url preference.
+    let value = parse(
+        &tool
+            .invoke(&json!({
+                "prompt": "edit cat",
+                "image_url": local_image.display().to_string()
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["model"], "grok-imagine-image-3.0");
+    assert_eq!(value["modality"], "image");
+    assert_eq!(value["image"], "https://cdn.test/public.png");
+    assert_eq!(value["public_url"], "https://cdn.test/public.png");
+    assert_eq!(value["filename"], "stored.png");
+    let xai_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.path == "/xai/image-generation-models")
+        .count();
+    assert!(xai_calls >= 1);
+}
+
+#[tokio::test]
+async fn krea_result_urls_are_cached_locally_when_allowed() {
+    let (base, _calls) = serve_dynamic(|call, base| {
+        match (call.method.as_str(), call.path.as_str()) {
+        ("POST", "/generate/image/krea/krea-2/medium") => (
+            200,
+            json!({"job_id": "job-1"}).to_string(),
+            "application/json",
+        ),
+        ("GET", "/jobs/job-1") => (
+            200,
+            json!({"status": "completed", "result": {"urls": [format!("{base}/files/krea.png")]}})
+                .to_string(),
+            "application/json",
+        ),
+        ("GET", "/files/krea.png") => (
+            200,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>".to_owned(),
+            "image/svg+xml",
+        ),
+        _ => (404, "not found".to_owned(), "text/plain"),
+    }
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "security:\n  allow_private_urls: true\nimage_gen:\n  provider: krea\n  model: krea-2-medium\n  krea:\n    base_url: {base}\n"
+    ));
+    fixture.env("KREA_API_KEY", "krea-key");
+    let tool = ImageGenerate::new(&fixture.profile);
+    let value = parse(&tool.invoke(&json!({"prompt": "krea cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    let saved = PathBuf::from(value["image"].as_str().unwrap());
+    let cache_root = std::fs::canonicalize(fixture.profile.join("cache/generated/images")).unwrap();
+    assert!(saved.starts_with(&cache_root));
+    assert_eq!(
+        std::fs::read_to_string(&saved).unwrap(),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>"
+    );
+}
+
+#[tokio::test]
+async fn transcription_command_normalize_and_silk_conversion_seams() {
+    let runner = FakeRunner::new(|command| {
+        if let Some(output) = arg_value(command, "--out=") {
+            std::fs::write(output, "normalized transcript").unwrap();
+        }
+        Ok(CommandOutput::default())
+    });
+    let fixture = Fixture::new(
+        "stt:\n  provider: fake-norm\n  providers:\n    fake-norm:\n      type: command\n      command: \"fake-norm --in={input_path} --out={output_path}\"\n      normalize: true\n",
+    );
+    let audio = fixture.write_file("voice.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let processor = Arc::new(FakeAudioProcessor::new());
+    let tool = TranscribeAudio::new(&fixture.profile)
+        .with_command_runner(Arc::new(runner.clone()))
+        .with_audio_processor(processor.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "normalized transcript");
+    assert!(
+        processor
+            .log()
+            .iter()
+            .any(|entry| entry.starts_with("transcode:"))
+    );
+    let command = runner.commands().last().unwrap().clone();
+    assert!(command.contains("-stt.m4a"), "{command}");
+
+    // .silk source converts through the seam before the cloud upload.
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/audio/transcriptions");
+        (200, "silk transcript".to_owned(), "text/plain")
+    })
+    .await;
+    let silk_fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+    ));
+    silk_fixture.env("OPENAI_API_KEY", "stt-key");
+    let silk_file = silk_fixture.write_file("voice.silk", b"silk-bytes");
+    let default_tool = TranscribeAudio::new(&silk_fixture.profile);
+    let value = parse(
+        &default_tool
+            .invoke(&json!({"file_path": silk_file.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("pilk"));
+    let processor = Arc::new(FakeAudioProcessor::new());
+    let tool = TranscribeAudio::new(&silk_fixture.profile).with_audio_processor(processor.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": silk_file.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "silk transcript");
+    assert_eq!(processor.log(), vec!["silk".to_owned()]);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transcription_container_retry_and_oversize_chunking() {
+    let (base, calls) = serve_sequence(vec![
+        (
+            400,
+            json!({"error": {"message": "Unsupported format"}}).to_string(),
+            "application/json",
+        ),
+        (200, "retried transcript".to_owned(), "text/plain"),
+    ])
+    .await;
+    let fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+    ));
+    fixture.env("OPENAI_API_KEY", "stt-key");
+    let audio = fixture.write_file("clip.ogg", b"OggS");
+    let processor = Arc::new(FakeAudioProcessor::new());
+    let tool = TranscribeAudio::new(&fixture.profile).with_audio_processor(processor.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "retried transcript");
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(body_text(&recorded[0]).contains("clip.ogg"));
+        assert!(body_text(&recorded[1]).contains("clip-stt.m4a"));
+    }
+    assert!(
+        processor
+            .log()
+            .iter()
+            .any(|entry| entry.starts_with("transcode:"))
+    );
+
+    // >25 MB upload re-encodes then splits into ordered segments and joins transcripts.
+    let (split_base, split_calls) = serve(|call| {
+        assert_eq!(call.path, "/audio/transcriptions");
+        (200, "part transcript".to_owned(), "text/plain")
+    })
+    .await;
+    let split_fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  openai:\n    base_url: {split_base}\n    model: whisper-1\n"
+    ));
+    split_fixture.env("OPENAI_API_KEY", "stt-key");
+    let big = split_fixture.write_file("big.wav", b"");
+    let file = std::fs::File::create(&big).unwrap();
+    file.set_len(26 * 1024 * 1024).unwrap();
+    let processor = Arc::new(FakeAudioProcessor::huge(
+        100.0,
+        vec![b"part-one".to_vec(), b"part-two".to_vec()],
+    ));
+    let tool = TranscribeAudio::new(&split_fixture.profile).with_audio_processor(processor.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": big.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "part transcript part transcript");
+    assert_eq!(value["segments"], 2);
+    assert_eq!(split_calls.lock().unwrap().len(), 2);
+    assert!(
+        processor
+            .log()
+            .iter()
+            .any(|entry| entry.starts_with("split:"))
+    );
+}
+
+#[tokio::test]
+async fn managed_audio_gateway_retries_429_with_injected_sleeper() {
+    let (base, calls) = serve_sequence(vec![
+        (
+            429,
+            json!({"error": {"message": "rate limited", "retryAfter": 2}}).to_string(),
+            "application/json",
+        ),
+        (200, "gateway-audio".to_owned(), "audio/mpeg"),
+        (
+            429,
+            json!({"error": {"message": "rate limited", "retryAfter": 1}}).to_string(),
+            "application/json",
+        ),
+        (200, "gateway transcript".to_owned(), "text/plain"),
+    ])
+    .await;
+    let fixture = Fixture::new("tts:\n  provider: nous\nstt:\n  provider: nous\n");
+    fixture.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    fixture.env("OPENAI_AUDIO_GATEWAY_URL", &base);
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let sleeper: Arc<dyn hermes_tools::media::MediaSleeper> = Arc::new(RecordingSleeper {
+        sleeps: Arc::clone(&sleeps),
+    });
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_managed_gateway(Arc::new(EnvManagedGateway))
+        .with_sleeper(Arc::clone(&sleeper));
+    let output = fixture.profile.join("retry.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello retry", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"gateway-audio");
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0]);
+
+    let audio = fixture.write_file("retry.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt = TranscribeAudio::new(&fixture.profile)
+        .with_managed_gateway(Arc::new(EnvManagedGateway))
+        .with_sleeper(Arc::clone(&sleeper));
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "gateway transcript");
+    assert_eq!(calls.lock().unwrap().len(), 4);
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0, 1.0]);
 }

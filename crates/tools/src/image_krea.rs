@@ -705,6 +705,17 @@ pub async fn generate(
         image_url = enhanced;
         upscaled = true;
     }
+    // Krea result URLs expire; materialize locally best-effort and fall back to the bare URL.
+    let image_ref = if image_url.starts_with("http://") || image_url.starts_with("https://") {
+        media::cache_generated_image_url_best_effort(
+            profile,
+            &image_url,
+            &format!("krea_{}", model.id),
+        )
+        .await
+    } else {
+        image_url.clone()
+    };
     let mut extra = Map::new();
     if let Some(value) = payload.get("resolution") {
         extra.insert("resolution".to_owned(), value.clone());
@@ -722,7 +733,7 @@ pub async fn generate(
     }
     let mut object = Map::new();
     object.insert("success".to_owned(), json!(true));
-    object.insert("image".to_owned(), json!(image_url));
+    object.insert("image".to_owned(), json!(image_ref));
     object.insert("model".to_owned(), json!(model.id));
     object.insert("prompt".to_owned(), json!(prompt));
     object.insert("aspect_ratio".to_owned(), json!(aspect));

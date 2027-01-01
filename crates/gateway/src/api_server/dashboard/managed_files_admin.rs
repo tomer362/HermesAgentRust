@@ -12,12 +12,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::Json;
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::GatewayState;
 use super::uploads_admin::{boundary_from_content_type, parse_multipart_parts};
-use super::{DashboardState, fs_safety, json_error, scope};
+use super::{DashboardState, file_http, fs_safety, json_error, scope};
 use hermes_sqlite::{SessionTargetLookup, lookup_session_target};
 
 const MANAGED_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -36,12 +36,13 @@ const MANAGED_UPLOAD_BODY_LIMIT: usize = (MANAGED_FILE_MAX_BYTES as usize) * 4 /
 const MANAGED_STREAM_BODY_LIMIT: usize = (MANAGED_FILE_MAX_BYTES as usize) + 1024 * 1024;
 const MEDIA_PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const MEDIA_PROXY_MAX_REDIRECTS: usize = 3;
-const MEDIA_PROXY_ALLOWED_HOSTS: [&str; 5] = [
+const MEDIA_PROXY_ALLOWED_HOSTS: [&str; 6] = [
     "fal.media",
     "fal.run",
     "v3.fal.media",
     "storage.googleapis.com",
     "*.fal.media",
+    "*.fal.run",
 ];
 const STREAMABLE_MEDIA_EXTENSIONS_TYPED: [&str; 11] = [
     ".avi", ".flac", ".m4a", ".mkv", ".mov", ".mp3", ".mp4", ".ogg", ".opus", ".wav", ".webm",
@@ -56,15 +57,24 @@ const MEDIA_CONTENT_TYPES: [(&str, &str); 8] = [
     (".bmp", "image/bmp"),
     (".ico", "image/x-icon"),
 ];
-const MIME_TYPES: [(&str, &str); 24] = [
+const MIME_TYPES: [(&str, &str); 38] = [
     (".avi", "video/x-msvideo"),
     (".bmp", "image/bmp"),
+    (".css", "text/css"),
+    (".csv", "text/csv"),
     (".flac", "audio/flac"),
     (".gif", "image/gif"),
+    (".gz", "application/gzip"),
+    (".htm", "text/html"),
+    (".html", "text/html"),
     (".jpeg", "image/jpeg"),
     (".jpg", "image/jpeg"),
+    (".js", "application/javascript"),
     (".json", "application/json"),
+    (".jsx", "text/jsx"),
     (".m4a", "audio/mp4"),
+    (".md", "text/markdown"),
+    (".mjs", "application/javascript"),
     (".mkv", "video/x-matroska"),
     (".mov", "video/quicktime"),
     (".mp3", "audio/mpeg"),
@@ -73,14 +83,19 @@ const MIME_TYPES: [(&str, &str); 24] = [
     (".opus", "audio/ogg; codecs=opus"),
     (".pdf", "application/pdf"),
     (".png", "image/png"),
+    (".py", "text/x-python"),
+    (".rs", "text/x-rust"),
+    (".sh", "text/x-shellscript"),
     (".svg", "image/svg+xml"),
+    (".toml", "application/toml"),
+    (".ts", "text/typescript"),
+    (".tsx", "text/tsx"),
     (".txt", "text/plain"),
     (".wav", "audio/wav"),
     (".webm", "video/webm"),
     (".webp", "image/webp"),
     (".xml", "application/xml"),
     (".yaml", "application/yaml"),
-    (".yml", "application/yaml"),
 ];
 
 const DOWNLOAD_TTL: Duration = Duration::from_secs(60);
@@ -315,6 +330,12 @@ fn resolve_managed_path(
     if text.contains('\0') {
         return Err(json_error(StatusCode::BAD_REQUEST, "Invalid path"));
     }
+    if fs_safety::is_nt_namespace_path(&text) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Access to sensitive files is not allowed",
+        ));
+    }
     let locked = policy.locked_root.as_deref();
     let candidate = if locked.is_some() && (text.is_empty() || text == "." || text == "/") {
         locked.map(Path::to_path_buf).unwrap_or_default()
@@ -383,7 +404,7 @@ fn resolve_managed_path(
 }
 
 fn is_managed_sensitive(path: &Path) -> bool {
-    if fs_safety::is_sensitive_path(path) {
+    if fs_safety::is_resolved_sensitive_path(path) {
         return true;
     }
     let lowered_parts: Vec<String> = path
@@ -424,11 +445,24 @@ fn decode_raw_path(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-fn refuse_sensitive_write(target: &Path, requested: &str) -> Result<(), Response> {
+fn refuse_sensitive_write(
+    target: &Path,
+    requested: &str,
+    root: Option<&Path>,
+) -> Result<(), Response> {
     let raw = decode_raw_path(requested);
     let raw_path = PathBuf::from(&raw);
+    let anchor = if raw_path.is_absolute() {
+        raw_path.clone()
+    } else if let Some(root) = root {
+        root.join(&raw_path)
+    } else {
+        raw_path.clone()
+    };
     if fs_safety::is_sensitive_path(&raw_path)
         || fs_safety::is_sensitive_path(target)
+        || fs_safety::has_sensitive_link_chain(&anchor)
+        || fs_safety::is_resolved_sensitive_path(target)
         || target
             .file_name()
             .and_then(|name| name.to_str())
@@ -765,163 +799,6 @@ fn write_result(policy: &ManagedPolicy, target: &Path, display: &str) -> Result<
     Ok(Value::Object(object))
 }
 
-fn encoded_content_disposition(kind: &str, filename: &str) -> String {
-    let mut encoded = String::new();
-    for byte in filename.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(*byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    format!("{kind}; filename*=UTF-8''{encoded}")
-}
-
-/// `Range: bytes=start-end` (single range; `bytes=start-` and `bytes=-suffix` supported).
-fn parse_range(header_value: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(raw) = header_value else {
-        return Ok(None);
-    };
-    let raw = raw.trim();
-    let Some(spec) = raw.strip_prefix("bytes=") else {
-        return Ok(None);
-    };
-    if spec.contains(',') {
-        return Err(());
-    }
-    let (start_raw, end_raw) = spec.split_once('-').ok_or(())?;
-    let start_raw = start_raw.trim();
-    let end_raw = end_raw.trim();
-    if start_raw.is_empty() {
-        let suffix: u64 = end_raw.parse().map_err(|_| ())?;
-        if suffix == 0 || len == 0 {
-            return Err(());
-        }
-        let start = len.saturating_sub(suffix);
-        return Ok(Some((start, len - 1)));
-    }
-    let start: u64 = start_raw.parse().map_err(|_| ())?;
-    if start >= len {
-        return Err(());
-    }
-    let end = if end_raw.is_empty() {
-        len - 1
-    } else {
-        let requested: u64 = end_raw.parse().map_err(|_| ())?;
-        if requested < start {
-            return Err(());
-        }
-        requested.min(len - 1)
-    };
-    Ok(Some((start, end)))
-}
-
-fn read_range(target: &Path, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = fs::File::open(target)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut data = vec![0u8; (end - start + 1) as usize];
-    file.read_exact(&mut data)?;
-    Ok(data)
-}
-
-fn file_response(
-    target: &Path,
-    mime: &str,
-    disposition: &str,
-    head: bool,
-    range: Option<&str>,
-    nosniff: bool,
-) -> Response {
-    let metadata = match fs::metadata(target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json_error(StatusCode::NOT_FOUND, "File not found");
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return json_error(StatusCode::FORBIDDEN, "File is not readable");
-        }
-        Err(error) => return json_error(StatusCode::BAD_REQUEST, error.to_string()),
-    };
-    let len = metadata.len();
-    let parsed = match parse_range(range, len) {
-        Ok(parsed) => parsed,
-        Err(()) => {
-            let mut response = Response::new(Body::empty());
-            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
-                response.headers_mut().insert(header::CONTENT_RANGE, value);
-            }
-            return response;
-        }
-    };
-    let (status, body, content_length, content_range) = match parsed {
-        Some((start, end)) => {
-            let data = if head {
-                Vec::new()
-            } else {
-                match read_range(target, start, end) {
-                    Ok(data) => data,
-                    Err(_) => {
-                        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "File read failed");
-                    }
-                }
-            };
-            (
-                StatusCode::PARTIAL_CONTENT,
-                data,
-                end - start + 1,
-                Some(format!("bytes {start}-{end}/{len}")),
-            )
-        }
-        None => {
-            let data = if head {
-                Vec::new()
-            } else {
-                match fs::read(target) {
-                    Ok(data) => data,
-                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                        return json_error(StatusCode::FORBIDDEN, "File is not readable");
-                    }
-                    Err(error) => {
-                        return json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("File read failed: {error}"),
-                        );
-                    }
-                }
-            };
-            (StatusCode::OK, data, len, None)
-        }
-    };
-    let filename = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("download");
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(mime) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&encoded_content_disposition(disposition, filename)) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
-    if let Some(range) = content_range
-        && let Ok(value) = HeaderValue::from_str(&range)
-    {
-        headers.insert(header::CONTENT_RANGE, value);
-    }
-    if nosniff {
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-    }
-    response
-}
-
 /// `GET /api/files?path=` — list one directory of the managed files root.
 pub(super) async fn list_managed_files(
     State(state): State<GatewayState>,
@@ -1090,6 +967,9 @@ pub(super) async fn download_managed_file(
     headers: HeaderMap,
     method: Method,
 ) -> Response {
+    if let Err(response) = validate_session_query(&state, &query) {
+        return response;
+    }
     let Some(raw) = query.get("path").cloned() else {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1139,13 +1019,14 @@ pub(super) async fn download_managed_file(
         Ok(Err(response)) => return response,
         Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file"),
     };
-    file_response(
+    file_http::file_response(
         &target,
         mime,
         if media_only { "inline" } else { "attachment" },
         head,
         range_header.as_deref(),
         media_only,
+        true,
     )
 }
 
@@ -1211,7 +1092,15 @@ pub(super) async fn stream_managed_file(
         Ok(Err(response)) => return response,
         Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file"),
     };
-    file_response(&target, mime, "inline", head, range_header.as_deref(), true)
+    file_http::file_response(
+        &target,
+        mime,
+        "inline",
+        head,
+        range_header.as_deref(),
+        true,
+        true,
+    )
 }
 
 /// `POST /api/files/upload` — JSON data-URL upload.
@@ -1241,7 +1130,7 @@ pub(super) async fn upload_managed_file(
     let raw_path = raw_path.to_owned();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
         let (policy, target, display) = resolve_managed_path(&state, Some(&raw_path), true, true)?;
-        refuse_sensitive_write(&target, &raw_path)?;
+        refuse_sensitive_write(&target, &raw_path, policy.locked_root.as_deref())?;
         if target.exists() && target.is_dir() {
             return Err(json_error(
                 StatusCode::CONFLICT,
@@ -1331,7 +1220,7 @@ pub(super) async fn upload_managed_file_stream(
     }
     let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
         let (policy, target, display) = resolve_managed_path(&state, Some(&raw_path), true, true)?;
-        refuse_sensitive_write(&target, &raw_path)?;
+        refuse_sensitive_write(&target, &raw_path, policy.locked_root.as_deref())?;
         if target.exists() && target.is_dir() {
             return Err(json_error(
                 StatusCode::CONFLICT,
@@ -1367,7 +1256,7 @@ pub(super) async fn create_managed_directory(
     let raw_path = raw_path.to_owned();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
         let (policy, target, display) = resolve_managed_path(&state, Some(&raw_path), true, true)?;
-        refuse_sensitive_write(&target, &raw_path)?;
+        refuse_sensitive_write(&target, &raw_path, policy.locked_root.as_deref())?;
         if target.exists() && !target.is_dir() {
             return Err(json_error(
                 StatusCode::CONFLICT,
@@ -1417,7 +1306,7 @@ pub(super) async fn delete_managed_file(
     let raw_path = raw_path.to_owned();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
         let (policy, target, display) = resolve_managed_path(&state, Some(&raw_path), false, true)?;
-        refuse_sensitive_write(&target, &raw_path)?;
+        refuse_sensitive_write(&target, &raw_path, policy.locked_root.as_deref())?;
         if policy
             .locked_root
             .as_ref()

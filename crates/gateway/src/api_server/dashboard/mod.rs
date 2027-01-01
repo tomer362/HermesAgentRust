@@ -8,7 +8,8 @@
 //! routers slices (`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE2_PARITY.md`,
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE3_PARITY.md`,
 //! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`,
-//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md` and
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`,
+//! `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md` and
 //! `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`). Remaining gaps
 //! are recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
@@ -59,6 +60,7 @@ mod delegation_admin;
 mod desktop_plugins;
 mod env;
 pub(crate) mod event_relay;
+mod file_http;
 mod files_admin;
 mod fs_safety;
 mod gateway_connections_admin;
@@ -4181,6 +4183,9 @@ mod slice4_tests;
 
 #[cfg(test)]
 mod slice5_tests;
+
+#[cfg(test)]
+mod slice6_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

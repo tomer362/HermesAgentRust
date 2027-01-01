@@ -8875,8 +8875,13 @@ impl RpcServer {
         None
     }
 
-    /// Background idle poll for live RPC sessions (loop ticks, heartbeats, lifted goal barriers).
+    /// Background idle poll for live RPC sessions (loop ticks, heartbeats, lifted goal barriers,
+    /// stale-runner sweeps, automatic resume and queued completion-notice turns).
     async fn poll_idle_sessions(self) {
+        if let Some(registry) = self.subagent_registry() {
+            registry.sweep_stalled();
+            registry.auto_resume_tick();
+        }
         let sessions: Vec<Arc<LiveSession>> = {
             let guard = lock(&self.inner.sessions);
             guard.values().cloned().collect()
@@ -8889,7 +8894,11 @@ impl RpcServer {
             if busy {
                 continue;
             }
-            if let Some((request, cancel)) = self.next_idle_turn(&session).await {
+            let next_turn = match self.next_idle_turn(&session).await {
+                Some(turn) => Some(turn),
+                None => self.next_notification_turn(&session),
+            };
+            if let Some((request, cancel)) = next_turn {
                 let server = self.clone();
                 let session = Arc::clone(&session);
                 tokio::spawn(async move {

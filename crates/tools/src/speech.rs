@@ -24,6 +24,7 @@ use crate::media_providers::{
     self, EnvManagedGateway, ManagedGateway, MediaProviderRegistry, SttRequest, TtsProvider,
     TtsRequest,
 };
+use crate::speech_audio::{self, FfmpegSttAudioProcessor, SttAudioProcessor};
 use crate::speech_command;
 use crate::speech_local;
 use crate::speech_tags::{self, AuxiliarySpeechTagRewriter, SpeechTagRewriter};
@@ -160,6 +161,7 @@ pub struct TextToSpeech {
     managed_gateway: Arc<dyn ManagedGateway>,
     command_runner: Arc<dyn CommandRunner>,
     tag_rewriter: Arc<dyn SpeechTagRewriter>,
+    sleeper: Arc<dyn media::MediaSleeper>,
 }
 
 impl TextToSpeech {
@@ -170,6 +172,7 @@ impl TextToSpeech {
             managed_gateway: Arc::new(EnvManagedGateway),
             command_runner: Arc::new(ProcessCommandRunner),
             tag_rewriter: Arc::new(AuxiliarySpeechTagRewriter::new(profile, None)),
+            sleeper: Arc::new(media::TokioSleeper),
         }
     }
 
@@ -180,6 +183,7 @@ impl TextToSpeech {
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -190,6 +194,7 @@ impl TextToSpeech {
             managed_gateway: gateway,
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -200,6 +205,7 @@ impl TextToSpeech {
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: runner,
             tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -210,6 +216,19 @@ impl TextToSpeech {
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: rewriter,
+            sleeper: Arc::clone(&self.sleeper),
+        }
+    }
+
+    /// Inject the managed-audio 429 backoff sleeper (deterministic tests avoid real sleeps).
+    pub fn with_sleeper(&self, sleeper: Arc<dyn media::MediaSleeper>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper,
         }
     }
 
@@ -225,6 +244,7 @@ impl TextToSpeech {
             managed_gateway: gateway,
             command_runner,
             tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -723,7 +743,9 @@ impl TextToSpeech {
             .build()
             .map_err(|error| error.to_string())?;
         let mut current_format = response_format;
-        for attempt in 0..2 {
+        let mut retried_opus = false;
+        let mut retried_rate_limit = false;
+        for _ in 0..4 {
             let response = client
                 .post(format!("{base_url}/audio/speech"))
                 .bearer_auth(&api_key)
@@ -733,11 +755,28 @@ impl TextToSpeech {
                 .await
                 .map_err(request_error)?;
             let status = response.status();
+            let retry_after_header = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
             if status.is_success() {
                 return Ok(bytes);
             }
             let body_text = String::from_utf8_lossy(&bytes);
+            if managed_gateway
+                && status.as_u16() == 429
+                && !retried_rate_limit
+                && let Some(delay) = media_providers::managed_audio_retry_delay(
+                    retry_after_header.as_deref(),
+                    &body_text,
+                )
+            {
+                retried_rate_limit = true;
+                self.sleeper.sleep(delay).await;
+                continue;
+            }
             let detail = if managed_gateway {
                 self.managed_gateway
                     .translate_error("openai-audio", status.as_u16(), &body_text)
@@ -746,11 +785,12 @@ impl TextToSpeech {
                 media::error_detail(&bytes)
             };
             // Several OpenAI-compatible servers reject opus; retry once as mp3.
-            if attempt == 0
+            if !retried_opus
                 && current_format == "opus"
                 && matches!(status.as_u16(), 400 | 422)
                 && detail.to_ascii_lowercase().contains("response_format")
             {
+                retried_opus = true;
                 current_format = "mp3";
                 continue;
             }
@@ -759,7 +799,7 @@ impl TextToSpeech {
                 status.as_u16()
             ));
         }
-        Err("OpenAI TTS failed after response_format fallback".to_owned())
+        Err("OpenAI TTS failed after retries".to_owned())
     }
 
     async fn elevenlabs_speech(
@@ -1499,6 +1539,8 @@ pub struct TranscribeAudio {
     providers: Arc<MediaProviderRegistry>,
     managed_gateway: Arc<dyn ManagedGateway>,
     command_runner: Arc<dyn CommandRunner>,
+    audio_processor: Arc<dyn SttAudioProcessor>,
+    sleeper: Arc<dyn media::MediaSleeper>,
 }
 
 impl TranscribeAudio {
@@ -1508,6 +1550,8 @@ impl TranscribeAudio {
             providers: Arc::new(MediaProviderRegistry::new()),
             managed_gateway: Arc::new(EnvManagedGateway),
             command_runner: Arc::new(ProcessCommandRunner),
+            audio_processor: Arc::new(FfmpegSttAudioProcessor),
+            sleeper: Arc::new(media::TokioSleeper),
         }
     }
 
@@ -1517,6 +1561,8 @@ impl TranscribeAudio {
             providers,
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: Arc::clone(&self.command_runner),
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -1526,6 +1572,8 @@ impl TranscribeAudio {
             providers: Arc::clone(&self.providers),
             managed_gateway: gateway,
             command_runner: Arc::clone(&self.command_runner),
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -1535,6 +1583,32 @@ impl TranscribeAudio {
             providers: Arc::clone(&self.providers),
             managed_gateway: Arc::clone(&self.managed_gateway),
             command_runner: runner,
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper: Arc::clone(&self.sleeper),
+        }
+    }
+
+    /// Inject the audio preprocessing/transcoding seam (normalize/silk/container retry/splitting).
+    pub fn with_audio_processor(&self, processor: Arc<dyn SttAudioProcessor>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            audio_processor: processor,
+            sleeper: Arc::clone(&self.sleeper),
+        }
+    }
+
+    /// Inject the managed-audio 429 backoff sleeper (deterministic tests avoid real sleeps).
+    pub fn with_sleeper(&self, sleeper: Arc<dyn media::MediaSleeper>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper,
         }
     }
 
@@ -1549,6 +1623,8 @@ impl TranscribeAudio {
             providers,
             managed_gateway: gateway,
             command_runner,
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper: Arc::clone(&self.sleeper),
         }
     }
 
@@ -1680,30 +1756,47 @@ impl TranscribeAudio {
         if !metadata.is_file() {
             return Err(format!("Path is not a file: {raw_path}"));
         }
-        let extension = expanded
+        let mut extension = expanded
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
             .unwrap_or_default();
+        let mut effective_path = expanded.clone();
+        let _silk_temp: Option<tempfile::TempDir>;
         if extension == ".silk" {
-            return Err(
-                "Unsupported format: .silk. Install the optional 'pilk' dependency to enable WeChat voice transcription."
-                    .to_owned(),
-            );
+            if metadata.len() > MAX_AUDIO_UPLOAD {
+                return Err(format!(
+                    "File too large: {:.1}MB (max {}MB)",
+                    metadata.len() as f64 / (1024.0 * 1024.0),
+                    MAX_AUDIO_UPLOAD / (1024 * 1024)
+                ));
+            }
+            let temp = tempfile::tempdir()
+                .map_err(|error| format!("silk conversion tempdir failed: {error}"))?;
+            let converted = self
+                .audio_processor
+                .silk_to_wav(
+                    self.command_runner.as_ref(),
+                    &self.profile,
+                    &expanded,
+                    temp.path(),
+                )
+                .await?;
+            effective_path = converted;
+            extension = ".wav".to_owned();
+            _silk_temp = Some(temp);
+        } else {
+            _silk_temp = None;
         }
         if !SUPPORTED_AUDIO_FORMATS.contains(&extension.as_str()) {
             return Err(format!(
                 "Unsupported format: {extension}. Supported: {SUPPORTED_AUDIO_DISPLAY}"
             ));
         }
-        if metadata.len() > MAX_AUDIO_UPLOAD {
-            return Err(format!(
-                "File too large: {:.1}MB (max {}MB)",
-                metadata.len() as f64 / (1024.0 * 1024.0),
-                MAX_AUDIO_UPLOAD / (1024 * 1024)
-            ));
-        }
-        if metadata.len() == 0 {
+        let effective_len = std::fs::metadata(&effective_path)
+            .map(|entry| entry.len())
+            .unwrap_or(metadata.len());
+        if effective_len == 0 {
             return Err(format!("Audio file is empty: {raw_path}"));
         }
         let config = media::media_config(&self.profile).stt;
@@ -1714,8 +1807,19 @@ impl TranscribeAudio {
         if provider == "none" {
             return Err("No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe, configure xAI OAuth or set XAI_API_KEY for xAI Grok STT, set ELEVENLABS_API_KEY for ElevenLabs Scribe, or set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY for the OpenAI Whisper API.".to_owned());
         }
+        let enforce_basic_size = |len: u64| -> Result<(), String> {
+            if len > MAX_AUDIO_UPLOAD {
+                return Err(format!(
+                    "File too large: {:.1}MB (max {}MB)",
+                    len as f64 / (1024.0 * 1024.0),
+                    MAX_AUDIO_UPLOAD / (1024 * 1024)
+                ));
+            }
+            Ok(())
+        };
         let local_template = speech_command::local_stt_command_template(&self.profile);
         if provider == "local_command" || (provider == "local" && local_template.is_some()) {
+            enforce_basic_size(effective_len)?;
             let Some(template) = local_template else {
                 return Err(format!(
                     "{} not configured and no local whisper binary was found",
@@ -1744,7 +1848,7 @@ impl TranscribeAudio {
                 self.command_runner.as_ref(),
                 &self.profile,
                 &template,
-                &expanded,
+                &effective_path,
                 temp.path(),
                 &language,
                 &model,
@@ -1764,6 +1868,7 @@ impl TranscribeAudio {
         }
         let is_builtin = media_providers::BUILTIN_STT_PROVIDERS.contains(&provider.as_str());
         if !is_builtin {
+            enforce_basic_size(effective_len)?;
             if let Some(command) = config
                 .providers
                 .get(&provider)
@@ -1771,11 +1876,12 @@ impl TranscribeAudio {
             {
                 let transcript = speech_command::transcribe_command_stt(
                     self.command_runner.as_ref(),
+                    self.audio_processor.as_ref(),
                     &self.profile,
                     &provider,
                     command,
                     &config,
-                    &expanded,
+                    &effective_path,
                     model_override.as_deref(),
                     language_override.as_deref(),
                 )
@@ -1794,7 +1900,7 @@ impl TranscribeAudio {
                 }
                 let transcript = plugin
                     .transcribe(SttRequest {
-                        file_path: expanded.display().to_string(),
+                        file_path: effective_path.display().to_string(),
                         model: model_override.clone(),
                         language: language_override.clone(),
                         prompt: prompt_override.clone(),
@@ -1813,98 +1919,61 @@ impl TranscribeAudio {
         }
         let selection = media_providers::selection_name(&config.provider, config.use_gateway);
         let managed_openai = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);
-        let bytes = std::fs::read(&expanded).map_err(|error| {
+        let limit_model = self.limit_model_name(&provider, &config, model_override.as_deref());
+        let limit = speech_audio::upload_limit(&provider, Some(&limit_model));
+        let duration = if limit.1.is_some() {
+            self.audio_processor
+                .probe_duration(self.command_runner.as_ref(), &self.profile, &effective_path)
+                .await
+        } else {
+            None
+        };
+        let exceeds = effective_len > limit.0
+            || limit
+                .1
+                .zip(duration)
+                .is_some_and(|(cap, actual)| actual > cap);
+        if exceeds {
+            return self
+                .transcribe_oversized(
+                    &config,
+                    &provider,
+                    &effective_path,
+                    effective_len,
+                    limit,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                    managed_openai,
+                )
+                .await;
+        }
+        let bytes = std::fs::read(&effective_path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 format!("Permission denied: {raw_path}")
             } else {
                 format!("Failed to access file: {error}")
             }
         })?;
-        let filename = expanded
+        let filename = effective_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("audio")
             .to_owned();
-        let result = match provider.as_str() {
-            "openai" => {
-                self.openai_compatible(
-                    &config,
-                    "openai",
-                    &bytes,
-                    &filename,
-                    &extension,
-                    model_override,
-                    language_override,
-                    prompt_override,
-                    managed_openai,
-                )
-                .await?
-            }
-            "groq" => {
-                self.openai_compatible(
-                    &config,
-                    "groq",
-                    &bytes,
-                    &filename,
-                    &extension,
-                    model_override,
-                    language_override,
-                    prompt_override,
-                    false,
-                )
-                .await?
-            }
-            "deepinfra" => {
-                self.openai_compatible(
-                    &config,
-                    "deepinfra",
-                    &bytes,
-                    &filename,
-                    &extension,
-                    model_override,
-                    language_override,
-                    prompt_override,
-                    false,
-                )
-                .await?
-            }
-            "mistral" => {
-                self.mistral(
-                    &config,
-                    &bytes,
-                    &filename,
-                    model_override,
-                    language_override,
-                    prompt_override,
-                )
-                .await?
-            }
-            "xai" => {
-                self.xai(
-                    &config,
-                    &bytes,
-                    &filename,
-                    model_override,
-                    language_override,
-                )
-                .await?
-            }
-            "elevenlabs" => {
-                self.elevenlabs(
-                    &config,
-                    &bytes,
-                    &filename,
-                    model_override,
-                    language_override,
-                )
-                .await?
-            }
-            other => {
-                return Err(format!(
-                    "STT provider '{other}' is not registered. Run `hermes tools` → Speech-to-Text to configure one, or install a provider plugin."
-                ));
-            }
-        };
+        let result = self
+            .dispatch_builtin_stt(
+                &config,
+                &provider,
+                &effective_path,
+                &bytes,
+                &filename,
+                &extension,
+                model_override,
+                language_override,
+                prompt_override,
+                managed_openai,
+            )
+            .await?;
         Ok(json!({
             "success": true,
             "transcript": result,
@@ -1912,11 +1981,278 @@ impl TranscribeAudio {
         }))
     }
 
+    fn limit_model_name(
+        &self,
+        provider: &str,
+        config: &SttConfig,
+        model_override: Option<&str>,
+    ) -> String {
+        if let Some(model) = model_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return model.to_owned();
+        }
+        let section = match provider {
+            "openai" => config.openai.model.trim(),
+            "groq" => config.groq.model.trim(),
+            "deepinfra" => config.deepinfra.model.trim(),
+            "mistral" => config.mistral.model.trim(),
+            "xai" => config.xai.model.trim(),
+            "elevenlabs" => config.elevenlabs.model.trim(),
+            _ => "",
+        };
+        section.to_owned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_oversized(
+        &self,
+        config: &SttConfig,
+        provider: &str,
+        source: &Path,
+        original_len: u64,
+        limit: (u64, Option<f64>),
+        model_override: Option<String>,
+        language_override: Option<String>,
+        prompt_override: Option<String>,
+        managed_openai: bool,
+    ) -> Result<Value, String> {
+        let max_bytes = limit.0;
+        let max_seconds = limit.1;
+        let temp =
+            tempfile::tempdir().map_err(|error| format!("STT split tempdir failed: {error}"))?;
+        let compact = self
+            .audio_processor
+            .transcode_to_m4a(
+                self.command_runner.as_ref(),
+                &self.profile,
+                source,
+                temp.path(),
+            )
+            .await
+            .map_err(|error| speech_audio::format_too_large(original_len, max_bytes, &error))?;
+        let compact_len = std::fs::metadata(&compact)
+            .map(|entry| entry.len())
+            .unwrap_or(0);
+        let compact_duration = if max_seconds.is_some() {
+            self.audio_processor
+                .probe_duration(self.command_runner.as_ref(), &self.profile, &compact)
+                .await
+        } else {
+            None
+        };
+        let fits = compact_len > 0
+            && compact_len <= max_bytes
+            && max_seconds
+                .zip(compact_duration)
+                .is_none_or(|(cap, actual)| actual <= cap);
+        if fits {
+            let bytes = std::fs::read(&compact)
+                .map_err(|error| format!("Failed to access transcoded audio: {error}"))?;
+            let filename = compact
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("audio.m4a")
+                .to_owned();
+            let transcript = self
+                .dispatch_builtin_stt(
+                    config,
+                    provider,
+                    &compact,
+                    &bytes,
+                    &filename,
+                    ".m4a",
+                    model_override,
+                    language_override,
+                    prompt_override,
+                    managed_openai,
+                )
+                .await?;
+            return Ok(json!({
+                "success": true,
+                "transcript": transcript,
+                "provider": provider
+            }));
+        }
+        let duration = compact_duration.or({
+            self.audio_processor
+                .probe_duration(self.command_runner.as_ref(), &self.profile, &compact)
+                .await
+        });
+        let Some(duration) = duration.filter(|value| value.is_finite() && *value > 0.0) else {
+            return Err(speech_audio::format_too_large(
+                original_len,
+                max_bytes,
+                "its duration could not be read",
+            ));
+        };
+        if compact_len == 0 {
+            return Err(speech_audio::format_too_large(
+                original_len,
+                max_bytes,
+                "re-encoding produced no file",
+            ));
+        }
+        let mut target = max_bytes as f64 * 0.9 * duration / compact_len as f64;
+        if let Some(max_seconds) = max_seconds {
+            target = target.min(max_seconds * 0.9);
+        }
+        let parts = self
+            .audio_processor
+            .split_audio(
+                self.command_runner.as_ref(),
+                &self.profile,
+                &compact,
+                temp.path(),
+                target,
+            )
+            .await
+            .map_err(|error| speech_audio::format_too_large(original_len, max_bytes, &error))?;
+        if parts.is_empty() {
+            return Err(speech_audio::format_too_large(
+                original_len,
+                max_bytes,
+                "segmentation produced no parts",
+            ));
+        }
+        let total = parts.len();
+        let mut transcripts = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let bytes = std::fs::read(part)
+                .map_err(|error| format!("Segment {}/{} failed: {error}", index + 1, total))?;
+            let filename = part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("audio.m4a")
+                .to_owned();
+            let extension = part
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| format!(".{}", value.to_ascii_lowercase()))
+                .unwrap_or_else(|| ".m4a".to_owned());
+            let transcript = self
+                .dispatch_builtin_stt(
+                    config,
+                    provider,
+                    part,
+                    &bytes,
+                    &filename,
+                    &extension,
+                    model_override.clone(),
+                    language_override.clone(),
+                    prompt_override.clone(),
+                    managed_openai,
+                )
+                .await
+                .map_err(|error| format!("Segment {}/{} failed: {error}", index + 1, total))?;
+            let text = transcript.trim();
+            if !text.is_empty() {
+                transcripts.push(text.to_owned());
+            }
+        }
+        if transcripts.is_empty() {
+            return Err("Transcription returned an empty transcript".to_owned());
+        }
+        Ok(json!({
+            "success": true,
+            "transcript": transcripts.join(" "),
+            "provider": provider,
+            "segments": total
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_builtin_stt(
+        &self,
+        config: &SttConfig,
+        provider: &str,
+        source_path: &Path,
+        bytes: &[u8],
+        filename: &str,
+        extension: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+        prompt_override: Option<String>,
+        managed_openai: bool,
+    ) -> Result<String, String> {
+        match provider {
+            "openai" => {
+                self.openai_compatible(
+                    config,
+                    "openai",
+                    source_path,
+                    bytes,
+                    filename,
+                    extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                    managed_openai,
+                )
+                .await
+            }
+            "groq" => {
+                self.openai_compatible(
+                    config,
+                    "groq",
+                    source_path,
+                    bytes,
+                    filename,
+                    extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                    false,
+                )
+                .await
+            }
+            "deepinfra" => {
+                self.openai_compatible(
+                    config,
+                    "deepinfra",
+                    source_path,
+                    bytes,
+                    filename,
+                    extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                    false,
+                )
+                .await
+            }
+            "mistral" => {
+                self.mistral(
+                    config,
+                    bytes,
+                    filename,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                )
+                .await
+            }
+            "xai" => {
+                self.xai(config, bytes, filename, model_override, language_override)
+                    .await
+            }
+            "elevenlabs" => {
+                self.elevenlabs(config, bytes, filename, model_override, language_override)
+                    .await
+            }
+            other => Err(format!(
+                "STT provider '{other}' is not registered. Run `hermes tools` → Speech-to-Text to configure one, or install a provider plugin."
+            )),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn openai_compatible(
         &self,
         config: &SttConfig,
         provider: &str,
+        source_path: &Path,
         bytes: &[u8],
         filename: &str,
         extension: &str,
@@ -2045,9 +2381,15 @@ impl TranscribeAudio {
             .build()
             .map_err(|error| error.to_string())?;
         let url = format!("{base_url}/audio/transcriptions");
-        let attempts = config.openai.max_retries.saturating_add(1).max(1);
-        let mut last_error = None;
-        for _ in 0..attempts {
+        let attempts =
+            usize::try_from(config.openai.max_retries.saturating_add(1).max(1)).unwrap_or(1);
+        let mut current_bytes = bytes.to_vec();
+        let mut current_filename = filename.to_owned();
+        let mut current_extension = extension.to_owned();
+        let mut retried_container = false;
+        let mut retried_rate_limit = false;
+        let mut transport_failures = 0usize;
+        loop {
             let mut form = reqwest::multipart::Form::new()
                 .text("model", model.clone())
                 .text("response_format", response_format);
@@ -2061,7 +2403,7 @@ impl TranscribeAudio {
             if let Some(prompt) = &prompt {
                 form = form.text("prompt", prompt.clone());
             }
-            let mime = match extension {
+            let mime = match current_extension.as_str() {
                 ".wav" => "audio/wav",
                 ".mp3" => "audio/mpeg",
                 ".m4a" | ".mp4" => "audio/mp4",
@@ -2070,8 +2412,8 @@ impl TranscribeAudio {
                 ".flac" => "audio/flac",
                 _ => "application/octet-stream",
             };
-            let part = reqwest::multipart::Part::bytes(bytes.to_vec())
-                .file_name(filename.to_owned())
+            let part = reqwest::multipart::Part::bytes(current_bytes.clone())
+                .file_name(current_filename.clone())
                 .mime_str(mime)
                 .map_err(|error| error.to_string())?;
             form = form.part("file", part);
@@ -2084,24 +2426,78 @@ impl TranscribeAudio {
             {
                 Ok(response) => {
                     let status = response.status();
+                    let retry_after_header = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
                     let body =
                         media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
                     if !status.is_success() {
-                        if managed_gateway {
-                            let body_text = String::from_utf8_lossy(&body);
-                            if let Some(translated) = self.managed_gateway.translate_error(
-                                "openai-audio",
-                                status.as_u16(),
+                        let status_code = status.as_u16();
+                        let body_text = String::from_utf8_lossy(&body).into_owned();
+                        if managed_gateway
+                            && status_code == 429
+                            && !retried_rate_limit
+                            && let Some(delay) = media_providers::managed_audio_retry_delay(
+                                retry_after_header.as_deref(),
                                 &body_text,
-                            ) {
-                                return Err(format!(
-                                    "API error: HTTP {}: {translated}",
-                                    status.as_u16()
-                                ));
+                            )
+                        {
+                            retried_rate_limit = true;
+                            self.sleeper.sleep(delay).await;
+                            continue;
+                        }
+                        let is_server_error = status_code >= 500;
+                        let lower = body_text.to_ascii_lowercase();
+                        let container_rejected = matches!(status_code, 400 | 422)
+                            && ["unsupported", "corrupted", "invalid file"]
+                                .iter()
+                                .any(|needle| lower.contains(needle));
+                        if !retried_container && (is_server_error || container_rejected) {
+                            retried_container = true;
+                            let temp = tempfile::tempdir()
+                                .map_err(|error| format!("STT retry tempdir failed: {error}"))?;
+                            match self
+                                .audio_processor
+                                .transcode_to_m4a(
+                                    self.command_runner.as_ref(),
+                                    &self.profile,
+                                    source_path,
+                                    temp.path(),
+                                )
+                                .await
+                            {
+                                Ok(converted) => {
+                                    current_bytes = std::fs::read(&converted).map_err(|error| {
+                                        format!("read transcoded STT audio: {error}")
+                                    })?;
+                                    current_filename = converted
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("audio.m4a")
+                                        .to_owned();
+                                    current_extension = ".m4a".to_owned();
+                                    continue;
+                                }
+                                Err(transcode_error) => {
+                                    if !is_server_error {
+                                        return Err(transcode_error);
+                                    }
+                                }
                             }
                         }
+                        if managed_gateway
+                            && let Some(translated) = self.managed_gateway.translate_error(
+                                "openai-audio",
+                                status_code,
+                                &body_text,
+                            )
+                        {
+                            return Err(format!("API error: HTTP {status_code}: {translated}"));
+                        }
                         let detail = media::error_detail(&body);
-                        return Err(format!("API error: HTTP {}: {detail}", status.as_u16()));
+                        return Err(format!("API error: HTTP {status_code}: {detail}"));
                     }
                     return extract_transcript_bytes(&body, response_format);
                 }
@@ -2111,11 +2507,13 @@ impl TranscribeAudio {
                     } else {
                         format!("Connection error: {}", request_error(error))
                     };
-                    last_error = Some(message);
+                    transport_failures += 1;
+                    if transport_failures >= attempts {
+                        return Err(message);
+                    }
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| "Transcription failed".to_owned()))
     }
 
     async fn mistral(

@@ -47,6 +47,12 @@ pub struct DelegationConfig {
     pub oneshot_max_children: usize,
     pub subagent_auto_approve: bool,
     pub compression_threshold_tokens: u64,
+    /// `delegation.auto_resume`: opt-in automatic resume of persisted resumable children.
+    pub auto_resume: bool,
+    /// `delegation.auto_resume_deadline_minutes` (default 360).
+    pub auto_resume_deadline_minutes: f64,
+    /// `delegation.worktree_isolation`: opt-in per-child git worktree isolation.
+    pub worktree_isolation: bool,
 }
 
 impl Default for DelegationConfig {
@@ -66,6 +72,9 @@ impl Default for DelegationConfig {
             oneshot_max_children: DEFAULT_ONESHOT_MAX_CHILDREN,
             subagent_auto_approve: false,
             compression_threshold_tokens: 0,
+            auto_resume: false,
+            auto_resume_deadline_minutes: 360.0,
+            worktree_isolation: false,
         }
     }
 }
@@ -200,6 +209,17 @@ impl DelegationConfig {
             && value >= 16_000
         {
             config.compression_threshold_tokens = u64::try_from(value).unwrap_or(0);
+        }
+        if let Some(value) = field(section, "auto_resume").and_then(bool_setting) {
+            config.auto_resume = value;
+        }
+        if let Some(value) = field(section, "auto_resume_deadline_minutes").and_then(float_setting)
+            && value >= 0.0
+        {
+            config.auto_resume_deadline_minutes = value;
+        }
+        if let Some(value) = field(section, "worktree_isolation").and_then(bool_setting) {
+            config.worktree_isolation = value;
         }
         Ok(config)
     }

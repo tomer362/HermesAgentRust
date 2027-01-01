@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -23,7 +24,15 @@ use crate::plugins;
 
 pub const NOUS_MANAGED_PROVIDER: &str = "nous";
 
-pub const BUILTIN_IMAGE_PROVIDERS: [&str; 3] = ["fal", "openai", "krea"];
+pub const BUILTIN_IMAGE_PROVIDERS: [&str; 7] = [
+    "fal",
+    "openai",
+    "krea",
+    "openrouter",
+    "xai",
+    "deepinfra",
+    "meta-ai",
+];
 pub const BUILTIN_VIDEO_PROVIDERS: [&str; 3] = ["fal", "xai", "openrouter"];
 pub const BUILTIN_TTS_PROVIDERS: [&str; 11] = [
     "edge",
@@ -643,6 +652,49 @@ pub fn managed_fal_billing_error(body: &str, what: &str) -> Option<String> {
     Some(format!(
         "{message} (BILLING_ERROR; {code}: {detail}). This is a Nous Portal billing configuration issue, not a missing local API key. The managed route cannot run this {what} until Nous enables its billing meter; a direct FAL_KEY is an optional bypass."
     ))
+}
+
+/// Managed OpenAI-audio gateway 429 retry cap (mirrors the managed FAL rate-limit safety cap).
+pub const MANAGED_AUDIO_RATE_LIMIT_RETRY_CAP_SECONDS: f64 = 30.0;
+
+/// Parse a managed-audio rate-limit delay from a `Retry-After` header or a JSON body carrying
+/// `error.retryAfter`, `retry_after`, `retryAfter` or `retry_after_ms`. Returns `None` when the
+/// status carries no usable delay or when the requested wait exceeds the 30s retry cap.
+pub fn managed_audio_retry_delay(retry_after_header: Option<&str>, body: &str) -> Option<Duration> {
+    let header_value = retry_after_header
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<f64>().ok());
+    let body_value = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|payload| {
+            let numeric = |value: &Value| {
+                value.as_f64().or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<f64>().ok())
+                })
+            };
+            numeric(
+                payload
+                    .pointer("/error/retryAfter")
+                    .or_else(|| payload.get("retryAfter"))
+                    .or_else(|| payload.get("retry_after"))?,
+            )
+            .or_else(|| {
+                payload
+                    .get("retry_after_ms")
+                    .and_then(numeric)
+                    .map(|millis| millis / 1000.0)
+            })
+        });
+    let seconds = header_value.or(body_value)?;
+    if seconds.is_finite() && (0.0..=MANAGED_AUDIO_RATE_LIMIT_RETRY_CAP_SECONDS).contains(&seconds)
+    {
+        Some(Duration::from_secs_f64(seconds))
+    } else {
+        None
+    }
 }
 
 pub fn retry_after_seconds(body: &str) -> Option<f64> {

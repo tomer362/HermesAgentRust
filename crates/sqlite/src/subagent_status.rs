@@ -8,7 +8,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use hermes_runtime::subagent::{SubagentJournal, SubagentStatusRecord};
+use hermes_runtime::subagent::{SubagentCompletionRecord, SubagentJournal, SubagentStatusRecord};
 use rusqlite::{TransactionBehavior, params};
 
 use crate::{
@@ -16,10 +16,15 @@ use crate::{
 };
 
 pub const SUBAGENT_STATUS_PREFIX: &str = "subagent.status.";
+pub const SUBAGENT_COMPLETION_PREFIX: &str = "subagent.completion.";
 pub const SUBAGENT_LINEAGE_STATUS_KEY: &str = "_delegate_status";
 
 pub fn status_key(subagent_id: &str) -> String {
     format!("{SUBAGENT_STATUS_PREFIX}{subagent_id}")
+}
+
+pub fn completion_key(delegation_id: &str) -> String {
+    format!("{SUBAGENT_COMPLETION_PREFIX}{delegation_id}")
 }
 
 /// Persist one status record into the profile's existing `state_meta` table.
@@ -65,6 +70,50 @@ pub fn list_subagent_statuses(root: &Path) -> Result<Vec<SubagentStatusRecord>, 
         left.started_at
             .total_cmp(&right.started_at)
             .then_with(|| left.subagent_id.cmp(&right.subagent_id))
+    });
+    Ok(records)
+}
+
+/// Persist one durable completion-delivery row under `subagent.completion.<delegation_id>`.
+pub fn save_subagent_completion(
+    root: &Path,
+    record: &SubagentCompletionRecord,
+) -> Result<(), AdapterError> {
+    let value = serde_json::to_string(record).map_err(io::Error::other)?;
+    state_meta_set_sync(root, &completion_key(&record.delegation_id), &value)
+}
+
+pub fn load_subagent_completion(
+    root: &Path,
+    delegation_id: &str,
+) -> Result<Option<SubagentCompletionRecord>, AdapterError> {
+    let Some(raw) = state_meta_get_sync(root, &completion_key(delegation_id))? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&raw) {
+        Ok(record) => Ok(Some(record)),
+        Err(error) => Err(io::Error::other(format!(
+            "invalid persisted subagent completion for {delegation_id}: {error}"
+        ))
+        .into()),
+    }
+}
+
+/// List every durable completion-delivery row; malformed rows are ignored for replay safety.
+pub fn list_subagent_completions(
+    root: &Path,
+) -> Result<Vec<SubagentCompletionRecord>, AdapterError> {
+    let rows = state_meta_list_prefix(root, SUBAGENT_COMPLETION_PREFIX)?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (_, raw) in rows {
+        if let Ok(record) = serde_json::from_str::<SubagentCompletionRecord>(&raw) {
+            records.push(record);
+        }
+    }
+    records.sort_by(|left, right| {
+        left.created_at
+            .total_cmp(&right.created_at)
+            .then_with(|| left.delegation_id.cmp(&right.delegation_id))
     });
     Ok(records)
 }
@@ -145,5 +194,19 @@ impl SubagentJournal for SqliteSubagentJournal {
 
     fn list(&self) -> Vec<SubagentStatusRecord> {
         list_subagent_statuses(&self.root).unwrap_or_default()
+    }
+
+    fn record_completion(&self, record: &SubagentCompletionRecord) {
+        let _ = save_subagent_completion(&self.root, record);
+    }
+
+    fn load_completion(&self, delegation_id: &str) -> Option<SubagentCompletionRecord> {
+        load_subagent_completion(&self.root, delegation_id)
+            .ok()
+            .flatten()
+    }
+
+    fn list_completions(&self) -> Vec<SubagentCompletionRecord> {
+        list_subagent_completions(&self.root).unwrap_or_default()
     }
 }

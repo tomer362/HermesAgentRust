@@ -23,6 +23,7 @@ struct Wire {
     reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     next_id: u64,
+    pending: VecDeque<Value>,
 }
 
 impl Wire {
@@ -37,6 +38,7 @@ impl Wire {
             reader: BufReader::new(client_read),
             writer: client_write,
             next_id: 1,
+            pending: VecDeque::new(),
         };
         let ready = wire.read_frame().await;
         assert_eq!(ready["params"]["type"], "gateway.ready");
@@ -58,10 +60,12 @@ impl Wire {
             .unwrap();
         self.writer.flush().await.unwrap();
         loop {
-            let frame = self.read_frame().await;
+            let frame = self.read_transport_frame().await;
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
                 return frame;
             }
+            // Preserve event frames that raced ahead of the response so later waits see them.
+            self.pending.push_back(frame);
         }
     }
 
@@ -80,6 +84,13 @@ impl Wire {
     }
 
     async fn read_frame(&mut self) -> Value {
+        if let Some(frame) = self.pending.pop_front() {
+            return frame;
+        }
+        self.read_transport_frame().await
+    }
+
+    async fn read_transport_frame(&mut self) -> Value {
         loop {
             let mut line = String::new();
             let read =
@@ -481,6 +492,110 @@ impl TurnRunner for NoticeRunner {
             transcript: None,
         })
     }
+}
+
+struct DoneRunner;
+
+#[async_trait]
+impl BackgroundSubagentRunner for DoneRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request.activity.set_child_session_id("child-reentry");
+        Ok(json!({
+            "task_index": request.task_index,
+            "status": "completed",
+            "summary": "background child done",
+            "api_calls": 1,
+            "exit_reason": "completed",
+            "model": "fake-model",
+        }))
+    }
+}
+
+struct ReentryRunner {
+    registry: Arc<BackgroundSubagentRegistry>,
+    texts: Mutex<Vec<String>>,
+    runs: Mutex<usize>,
+}
+
+#[async_trait]
+impl TurnRunner for ReentryRunner {
+    async fn run(
+        &self,
+        request: TurnRunRequest,
+        _events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        self.texts.lock().unwrap().push(request.text.clone());
+        let run = {
+            let mut runs = self.runs.lock().unwrap();
+            let current = *runs;
+            *runs += 1;
+            current
+        };
+        if run == 0 {
+            let handle = self
+                .registry
+                .dispatch(
+                    Some(request.session_id.to_string()),
+                    vec![task("reenter background child")],
+                    BackgroundDispatchOptions::default(),
+                )
+                .unwrap();
+            let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+            let _ = self.registry.wait_for_terminal(&id).await;
+        }
+        Ok(TurnOutcome {
+            response: format!("reply-{run}"),
+            usage: TokenUsage::default(),
+            model: "fake".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn rpc_background_subagent_completion_reenters_as_followup_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(BackgroundSubagentRegistry::new(
+        Arc::new(DoneRunner) as Arc<dyn BackgroundSubagentRunner>,
+        Arc::new(FakeClock::new(10.0)),
+        dir.path().to_path_buf(),
+    ));
+    let runner = Arc::new(ReentryRunner {
+        registry: Arc::clone(&registry),
+        texts: Mutex::new(Vec::new()),
+        runs: Mutex::new(0),
+    });
+    let server = RpcServer::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&runner) as Arc<dyn TurnRunner>,
+    )
+    .with_subagent_registry(Arc::clone(&registry));
+    let mut wire = Wire::connect(server).await;
+    let created = wire
+        .result("session.create", json!({"title": "Reentry"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "dispatch background child"}),
+        )
+        .await;
+    assert_eq!(submitted, json!({"status": "streaming"}));
+    let first = wire.wait_completion().await;
+    assert_eq!(first["text"], json!("reply-0"));
+    let second = wire.wait_completion().await;
+    assert_eq!(second["text"], json!("reply-1"));
+    let texts = runner.texts.lock().unwrap();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[1].contains("[ASYNC DELEGATION COMPLETE")
+            && texts[1].contains("background child done"),
+        "{}",
+        texts[1]
+    );
 }
 
 #[tokio::test]
