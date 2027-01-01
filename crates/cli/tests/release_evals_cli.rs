@@ -226,6 +226,8 @@ fn batch_run_cli_replays_fixture_redacts_resumes_and_writes_stats() {
             output_dir.to_str().unwrap(),
             "--results-fixture",
             fixture.to_str().unwrap(),
+            "--seed",
+            "42",
         ],
     );
     assert!(result.status.success(), "{}", stderr(&result));
@@ -752,5 +754,232 @@ fn release_candidate_docs_installer_and_checksum_cli() {
     assert_eq!(
         parsed["stages"][5]["title"],
         "Install command and app + desktop"
+    );
+}
+
+#[test]
+fn eval_readtool_ab_runner_and_release_docs_mirror_cli() {
+    let (temporary, state, home) = setup();
+    let root = temporary.path().join("slice");
+    fs::create_dir_all(&root).unwrap();
+
+    // Hostile workspace fixture builder (FIFO skipped for cross-platform determinism).
+    let workspace = root.join("ws");
+    let built = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "readtool-workspace",
+            workspace.to_str().unwrap(),
+            "--skip-fifo",
+        ],
+    );
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(workspace.join("package.json").is_file());
+    assert!(workspace.join("logs/server.log").is_file());
+    assert!(workspace.join("notes").is_dir());
+    assert!(stdout(&built).contains("ws"));
+
+    // Readtool per-model label report.
+    let results = root.join("readtool-results");
+    for (label, score) in [("baseline", 0.5), ("feature", 1.0)] {
+        let model = results.join(label).join("vendor_model");
+        fs::create_dir_all(&model).unwrap();
+        fs::write(
+            model.join("rep1.json"),
+            json!({"records": [{
+                "task_id": "lockfile_version",
+                "score": score,
+                "api_turns": 3,
+                "total_tokens": 12000,
+                "wall_s": 12.0
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let report = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "readtool-report",
+            "--results-dir",
+            results.to_str().unwrap(),
+            "--labels",
+            "baseline",
+            "feature",
+        ],
+    );
+    assert!(report.status.success(), "{}", stderr(&report));
+    let text = stdout(&report);
+    assert!(text.contains("=== vendor_model ==="), "{text}");
+    assert!(text.contains("MEAN score"), "{text}");
+    assert!(text.contains("(+100%)"), "{text}");
+    let missing = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "readtool-report",
+            "--results-dir",
+            results.to_str().unwrap(),
+            "--labels",
+            "missing",
+        ],
+    );
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("no results for label 'missing'"));
+
+    // A/B runner fixture client, resume skip, and report table.
+    let ab_root = root.join("abeval");
+    let fixture = root.join("ab-fixture.json");
+    fs::write(
+        &fixture,
+        json!({
+            "err_python_env": {
+                "stdout": "VALUE=ENV_OK_4477",
+                "exit_code": 0,
+                "wall_s": 2.0,
+                "atof": [
+                    {"kind": "scope", "category": "llm", "scope_category": "end"},
+                    {"kind": "scope", "category": "tool", "scope_category": "start", "name": "read_file"},
+                    {"kind": "scope", "category": "tool", "scope_category": "end", "name": "read_file", "data": "ok"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ab_run = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "ab-run",
+            "--root",
+            ab_root.to_str().unwrap(),
+            "--arm",
+            "baseline",
+            "--model",
+            "vendor/model",
+            "--reps",
+            "1",
+            "--only",
+            "err_python_env",
+            "--fixture",
+            fixture.to_str().unwrap(),
+        ],
+    );
+    assert!(ab_run.status.success(), "{}", stderr(&ab_run));
+    assert!(stdout(&ab_run).contains("recorded 1 run(s)"));
+    let resumed = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "ab-run",
+            "--root",
+            ab_root.to_str().unwrap(),
+            "--arm",
+            "baseline",
+            "--model",
+            "vendor/model",
+            "--reps",
+            "1",
+            "--only",
+            "err_python_env",
+            "--fixture",
+            fixture.to_str().unwrap(),
+        ],
+    );
+    assert!(resumed.status.success(), "{}", stderr(&resumed));
+    assert!(stdout(&resumed).contains("skipped 1 completed"));
+    let ab_report = cli(
+        &state,
+        &home,
+        &[
+            "eval",
+            "ab-report",
+            "--root",
+            ab_root.to_str().unwrap(),
+            "--models",
+            "vendor/model",
+        ],
+    );
+    assert!(ab_report.status.success(), "{}", stderr(&ab_report));
+    let table = stdout(&ab_report);
+    assert!(table.contains("MODEL: vendor/model"), "{table}");
+    assert!(table.contains("err_python_env"), "{table}");
+    assert!(table.contains("TOTAL"), "{table}");
+
+    // Docs link checker auto-scans the zh-Hans mirror and rewrites virtual relative links.
+    let website = root.join("website");
+    let docs = website.join("docs");
+    fs::create_dir_all(docs.join("getting-started")).unwrap();
+    fs::write(docs.join("getting-started/install.md"), "# Install\n").unwrap();
+    let mirror = website.join("i18n/zh-Hans/docusaurus-plugin-content-docs/current");
+    fs::create_dir_all(mirror.join("guides")).unwrap();
+    fs::write(
+        mirror.join("guides/start.md"),
+        "see [install](/docs/getting-started/install#x)\n",
+    )
+    .unwrap();
+    let check = cli(
+        &state,
+        &home,
+        &[
+            "release",
+            "docs-links",
+            "--docs-dir",
+            docs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "{} {}",
+        stdout(&check),
+        stderr(&check)
+    );
+    let fixed = cli(
+        &state,
+        &home,
+        &[
+            "release",
+            "docs-links",
+            "--docs-dir",
+            docs.to_str().unwrap(),
+            "--fix",
+        ],
+    );
+    assert!(fixed.status.success(), "{}", stderr(&fixed));
+    let rewritten = fs::read_to_string(mirror.join("guides/start.md")).unwrap();
+    assert!(
+        rewritten.contains("../getting-started/install.md#x"),
+        "{rewritten}"
+    );
+    fs::write(
+        mirror.join("guides/start.md"),
+        "see [install](/docs/getting-started/install)\n",
+    )
+    .unwrap();
+    let en_only = cli(
+        &state,
+        &home,
+        &[
+            "release",
+            "docs-links",
+            "--docs-dir",
+            docs.to_str().unwrap(),
+            "--en-only",
+        ],
+    );
+    assert!(
+        en_only.status.success(),
+        "{} {}",
+        stdout(&en_only),
+        stderr(&en_only)
     );
 }

@@ -442,6 +442,45 @@ fn checkpoint_cwd(repl: &Repl) -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+fn session_diff_lines(
+    result: &hermes_tools::checkpoints::DiffResult,
+    stat_only: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !result.success {
+        lines.push(format!(
+            "  \u{274c} {}",
+            result
+                .error
+                .clone()
+                .unwrap_or_else(|| "Could not generate diff".into())
+        ));
+        return lines;
+    }
+    if result.empty == Some(true) || (result.stat.is_empty() && result.diff.is_empty()) {
+        lines.push("  No session changes.".to_owned());
+        return lines;
+    }
+    if !result.stat.is_empty() {
+        lines.push(String::new());
+        lines.push(result.stat.trim_end().to_owned());
+    }
+    if !stat_only && !result.diff.is_empty() {
+        let all: Vec<&str> = result.diff.lines().collect();
+        lines.push(String::new());
+        if all.len() > 80 {
+            lines.extend(all[..80].iter().map(|line| (*line).to_owned()));
+            lines.push(format!(
+                "  ... ({} more lines, showing first 80)",
+                all.len() - 80
+            ));
+        } else {
+            lines.extend(all.iter().map(|line| (*line).to_owned()));
+        }
+    }
+    lines
+}
+
 fn summarize_paths(paths: &[String]) -> String {
     let limit = 5;
     let mut shown = paths
@@ -1059,6 +1098,10 @@ impl Repl {
             "retry" => self.retry().await,
             "undo" => {
                 self.undo(args).await?;
+                Ok(Flow::Continue)
+            }
+            "diff" => {
+                self.diff_command(args);
                 Ok(Flow::Continue)
             }
             "rollback" => {
@@ -3525,6 +3568,47 @@ impl Repl {
         )
     }
 
+    /// `/diff session [--stat]` — cumulative checkpoint-baseline diff of everything changed in
+    /// the working directory since the earliest retained checkpoint.
+    fn diff_command(&self, args: &str) {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let stat_only = words
+            .iter()
+            .any(|word| matches!(word.to_ascii_lowercase().as_str(), "--stat" | "stat"));
+        if !words
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case("session"))
+        {
+            say(self.json, "  Usage: /diff session [--stat]");
+            return;
+        }
+        let Some(manager) = self.checkpoints.as_ref() else {
+            for line in [
+                "Checkpoints are not enabled.",
+                "Enable with: hermes --checkpoints",
+                "Or in config.yaml: checkpoints: { enabled: true }",
+            ] {
+                say(self.json, &format!("  {line}"));
+            }
+            return;
+        };
+        if !manager.enabled() {
+            say(self.json, "  Checkpoints are not enabled.");
+            return;
+        }
+        if let Some(reason) = hermes_tools::checkpoints::unsupported_backend_reason_from_config(
+            &crate::profiles::read_config(&self.root).unwrap_or_default(),
+        ) {
+            say(self.json, &format!("  {reason}"));
+            return;
+        }
+        let cwd = checkpoint_cwd(self);
+        let result = manager.session_diff(&cwd.to_string_lossy());
+        for line in session_diff_lines(&result, stat_only) {
+            say(self.json, &line);
+        }
+    }
+
     /// `/rollback [diff] <N|hash> [<file>|--all]` — list, diff, or restore checkpoints.
     async fn rollback(&mut self, args: &str) -> Result<()> {
         let Some(manager) = self.checkpoints.clone() else {
@@ -3543,6 +3627,23 @@ impl Repl {
         }
         let cwd = checkpoint_cwd(self);
         let cwd_string = cwd.to_string_lossy().into_owned();
+        if let Some(reason) = hermes_tools::checkpoints::unsupported_backend_reason_from_config(
+            &crate::profiles::read_config(&self.root).unwrap_or_default(),
+        ) {
+            if args.trim().is_empty() {
+                say(self.json, &format!("  {reason}"));
+                say(
+                    self.json,
+                    &hermes_tools::checkpoints::format_checkpoint_list(
+                        &manager.list_checkpoints(&cwd_string),
+                        &cwd_string,
+                    ),
+                );
+            } else {
+                say(self.json, &format!("  {reason}"));
+            }
+            return Ok(());
+        }
         let words: Vec<&str> = args.split_whitespace().collect();
         let restore_all = words
             .iter()

@@ -4,10 +4,29 @@
 //! `<profile>/logs/web_tools_debug_<session>.json`. Disabled by default (a cheap no-op).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOL_NAME: &str = "web_tools";
+
+/// Process-wide `WEB_TOOLS_DEBUG` snapshot. Upstream's `DebugSession` is constructed at module
+/// import and keeps that enabled flag for the process; reading the env per call would let a
+/// mid-process env change start/stop logging. The lock is initialized on first use.
+static ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `slot` exactly once with `read` (injectable clock/env seam for tests).
+pub(super) fn snapshot_enabled(slot: &OnceLock<bool>, read: impl FnOnce() -> bool) -> bool {
+    *slot.get_or_init(read)
+}
+
+/// Whether `WEB_TOOLS_DEBUG=true` was set when the web tools first checked.
+pub(super) fn env_debug_enabled() -> bool {
+    snapshot_enabled(&ENV_ENABLED, || {
+        std::env::var("WEB_TOOLS_DEBUG")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    })
+}
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -125,5 +144,25 @@ mod tests {
         .unwrap();
         assert_eq!(stored["total_calls"], 0);
         assert_eq!(stored["tool_calls"], json!([]));
+    }
+
+    #[test]
+    fn env_enabled_is_snapshotted_once_not_read_per_call() {
+        let slot = OnceLock::new();
+        let calls = std::cell::Cell::new(0u32);
+        let first = snapshot_enabled(&slot, || {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert!(!first);
+        // A second lookup never invokes the reader again even though the underlying env changed.
+        let second = snapshot_enabled(&slot, || -> bool { panic!("must not re-read the env") });
+        assert!(!second);
+        assert_eq!(calls.get(), 1);
+        let enabled = OnceLock::new();
+        assert!(snapshot_enabled(&enabled, || true));
+        assert!(snapshot_enabled(&enabled, || -> bool {
+            panic!("must keep the snapshotted true")
+        }));
     }
 }

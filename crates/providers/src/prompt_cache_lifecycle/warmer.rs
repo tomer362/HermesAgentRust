@@ -203,6 +203,18 @@ fn remembered_missed_route(session_id: &str) -> Option<Route> {
         .map(|(_, route)| route.clone())
 }
 
+/// Whether keep-alive warming is currently disabled for this session's exact route (a keep-alive
+/// miss ended it). Agentless `/context` projections use this for the `warming_off` suffix.
+pub fn warming_disabled_for_session(
+    session_id: &str,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    let route = route_key(provider, base_url, model);
+    remembered_missed_route(session_id).as_ref() == Some(&route)
+}
+
 /// A compaction continued the conversation in a child session: its keep-alive miss goes with it.
 pub fn carry_missed_route(old_session_id: Option<&str>, new_session_id: Option<&str>) {
     if let (Some(old), Some(new)) = (old_session_id, new_session_id) {

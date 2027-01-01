@@ -1122,6 +1122,7 @@ async fn managed_nous_routes_perplexity_search_and_firecrawl_extract() {
         nous_token: Some("nous-test-token".into()),
         perplexity_gateway_url: Some(format!("{url}/perplexity")),
         firecrawl_gateway_url: Some(url),
+        nous_entitlement: Some(true),
         ..Settings::default()
     });
     let value = parse(&web.search(&json!({"query": "q"})).await);
@@ -1166,6 +1167,7 @@ async fn managed_perplexity_failure_falls_back_to_managed_firecrawl_without_cach
         nous_token: Some("tok".into()),
         perplexity_gateway_url: Some(format!("{url}/perplexity")),
         firecrawl_gateway_url: Some(url),
+        nous_entitlement: Some(true),
         ..Settings::default()
     });
     for attempt in 1..=2 {
@@ -1594,6 +1596,7 @@ async fn managed_firecrawl_selection_outranks_direct_firecrawl_credentials() {
         api_url: Some(direct),
         nous_token: Some("nous-token".into()),
         firecrawl_gateway_url: Some(gateway),
+        nous_entitlement: Some(true),
         ..Settings::default()
     });
     let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
@@ -1649,4 +1652,456 @@ fn web_config_is_read_from_the_profile_config_file() {
     assert_eq!(settings.config.backend, "tavily");
     assert_eq!(settings.config.extract_backend, "exa");
     assert_eq!(settings.config.search_backend, "");
+}
+
+fn test_jwt(claims: Value) -> String {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = engine.encode(r#"{"alg":"none"}"#);
+    let payload = engine.encode(claims.to_string());
+    format!("{header}.{payload}.sig")
+}
+
+#[tokio::test]
+async fn unentitled_nous_identity_gets_free_fast_search_but_billed_firecrawl_stays_closed() {
+    let (url, calls) = serve(|path, _| match path {
+        "/perplexity/search" => (503, json!({"error": "down"})),
+        "/v2/search" => (
+            200,
+            json!({"success": true, "data": {"web": [
+                {"title": "fallback", "url": "https://fallback.test", "description": "d"}
+            ]}}),
+        ),
+        "/v2/scrape" => (
+            200,
+            json!({"success": true, "data": {"markdown": "page", "metadata": {"url": PAGE}}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let web = tool(Settings {
+        config: WebConfig {
+            backend: "nous".into(),
+            keyless_fallback: false,
+            keyless_rescue: false,
+            cache_enabled: true,
+            ..WebConfig::default()
+        },
+        nous_token: Some("guest-opaque-token".into()),
+        perplexity_gateway_url: Some(format!("{url}/perplexity")),
+        firecrawl_gateway_url: Some(url.clone()),
+        nous_entitlement: Some(false),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], false);
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert!(
+        value["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Nous Tool Gateway is not available"),
+        "{value}"
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        1,
+        "billed Firecrawl must not be called: {calls:?}"
+    );
+    assert_eq!(calls[0].target, "/perplexity/search");
+    assert_eq!(calls[0].body["search_type"], "fast");
+}
+
+#[tokio::test]
+async fn profile_jwt_and_portal_probe_entitlement_gate_billed_firecrawl() {
+    let token = test_jwt(json!({
+        "sub": "user-1",
+        "paid_access": true,
+        "exp": (chrono::Utc::now().timestamp() + 3600)
+    }));
+    let (url, _) = serve(|path, _| match path {
+        "/v2/scrape" => (
+            200,
+            json!({"success": true, "data": {"markdown": "paid page", "metadata": {"url": PAGE}}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let profile = tempfile::tempdir().unwrap();
+    let config = || WebConfig {
+        backend: "nous".into(),
+        keyless_fallback: false,
+        keyless_rescue: false,
+        cache_enabled: false,
+        ..WebConfig::default()
+    };
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "providers": {"nous": {"access_token": token, "portal_base_url": "https://portal.test"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = Web::with_settings(Settings {
+        config: config(),
+        profile: Some(profile.path().to_path_buf()),
+        nous_token: Some(token.clone()),
+        firecrawl_gateway_url: Some(url.clone()),
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(value["results"][0]["content"], "paid page");
+
+    // An opaque account token falls back to the local Portal account probe before billing.
+    let (portal_url, portal_calls) = serve(|path, _| match path {
+        "/api/oauth/account" => (200, json!({"paid_service_access": {"allowed": true}})),
+        "/v2/scrape" => (
+            200,
+            json!({"success": true, "data": {"markdown": "probed page", "metadata": {"url": PAGE}}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let profile = tempfile::tempdir().unwrap();
+    let opaque = format!("opaque-account-token-{}", url.rsplit(':').next().unwrap());
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "providers": {"nous": {"access_token": opaque, "portal_base_url": portal_url}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = Web::with_settings(Settings {
+        config: config(),
+        profile: Some(profile.path().to_path_buf()),
+        nous_token: Some(opaque),
+        firecrawl_gateway_url: Some(portal_url),
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(value["results"][0]["content"], "probed page");
+    {
+        let portal_calls = portal_calls.lock().unwrap();
+        assert_eq!(portal_calls.len(), 2);
+        assert_eq!(portal_calls[0].target, "/api/oauth/account");
+        assert_eq!(portal_calls[1].target, "/v2/scrape");
+    }
+
+    // A negative portal probe fails closed: no billed Firecrawl request is made.
+    let (denied_url, denied_calls) = serve(|path, _| match path {
+        "/api/oauth/account" => (200, json!({"paid_service_access": {"allowed": false}})),
+        "/v2/scrape" => (
+            200,
+            json!({"success": true, "data": {"markdown": "should not be fetched", "metadata": {"url": PAGE}}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let profile = tempfile::tempdir().unwrap();
+    let opaque = format!(
+        "opaque-denied-token-{}",
+        denied_url.rsplit(':').next().unwrap()
+    );
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "providers": {"nous": {"access_token": opaque, "portal_base_url": denied_url}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = Web::with_settings(Settings {
+        config: config(),
+        profile: Some(profile.path().to_path_buf()),
+        nous_token: Some(opaque),
+        firecrawl_gateway_url: Some(denied_url),
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert!(
+        value["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Nous Tool Gateway is not available"),
+        "{value}"
+    );
+    let denied_calls = denied_calls.lock().unwrap();
+    assert_eq!(denied_calls.len(), 1);
+    assert_eq!(denied_calls[0].target, "/api/oauth/account");
+}
+
+#[test]
+fn guest_disabled_hides_anonymous_nous_identity_from_web_routes() {
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(
+        profile.path().join("config.yaml"),
+        "nous:\n  guest: false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "providers": {"nous": {
+                "auth_method": "anonymous",
+                "access_token": "guest-access-token",
+                "connectors_token": {"access_token": "guest-connectors-token"}
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = managed::nous_state(Some(profile.path()));
+    assert!(state.token.is_none());
+    assert!(state.account_token.is_none());
+    std::fs::write(profile.path().join("config.yaml"), "nous:\n  guest: true\n").unwrap();
+    let state = managed::nous_state(Some(profile.path()));
+    assert_eq!(state.token.as_deref(), Some("guest-access-token"));
+    assert_eq!(state.account_token.as_deref(), Some("guest-access-token"));
+}
+
+#[tokio::test]
+async fn perplexity_direct_and_managed_user_agent_uses_injected_version() {
+    let (url, calls) = serve(|path, _| match path {
+        "/search" | "/perplexity/search" => (
+            200,
+            json!({"results": [{"title": "T", "url": "https://t.test", "snippet": "S"}]}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let direct = tool(Settings {
+        config: pinned("perplexity"),
+        perplexity_key: Some("pplx-test".into()),
+        perplexity_url: Some(url.clone()),
+        user_agent_version: Some("0.19.0".into()),
+        ..Settings::default()
+    });
+    let value = parse(&direct.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    let managed = tool(Settings {
+        config: WebConfig {
+            backend: "nous".into(),
+            keyless_fallback: false,
+            keyless_rescue: false,
+            ..WebConfig::default()
+        },
+        nous_token: Some("tok".into()),
+        perplexity_gateway_url: Some(format!("{url}/perplexity")),
+        firecrawl_gateway_url: Some(url),
+        nous_entitlement: Some(false),
+        user_agent_version: Some("0.19.0".into()),
+        ..Settings::default()
+    });
+    let value = parse(&managed.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        header(&calls[0], "user-agent").as_deref(),
+        Some("HermesAgent/0.19.0")
+    );
+    assert_eq!(
+        header(&calls[1], "user-agent").as_deref(),
+        Some("HermesAgent/0.19.0")
+    );
+    assert_eq!(header(&calls[1], "x-pplx-integration"), None);
+}
+
+#[tokio::test]
+async fn exa_and_parallel_sdk_missing_errors_match_upstream_wording() {
+    let web = tool(Settings {
+        config: pinned("exa"),
+        exa_key: Some("exa-key".into()),
+        exa_sdk_missing: Some("exa-py is not installed".into()),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(
+        value,
+        json!({"success": false, "error": "Exa SDK not installed: exa-py is not installed"})
+    );
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(
+        value["results"][0]["error"],
+        "Exa SDK not installed: exa-py is not installed"
+    );
+    let web = tool(Settings {
+        config: pinned("parallel"),
+        parallel_key: Some("par-key".into()),
+        parallel_sdk_missing: Some("parallel-web is not installed".into()),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(
+        value,
+        json!({"success": false, "error": "Parallel SDK not installed: parallel-web is not installed"})
+    );
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(
+        value["results"][0]["error"],
+        "Parallel SDK not installed: parallel-web is not installed"
+    );
+}
+
+static EXA_TRANSIENT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn exa_transient_then_ok(path: &str, _: &Value) -> (u16, Value) {
+    if path != "/search" {
+        return (404, json!({}));
+    }
+    if EXA_TRANSIENT_ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+        return (503, json!({"error": "temporary"}));
+    }
+    (
+        200,
+        json!({"results": [{"url": "https://e.test", "title": "E", "highlights": ["ok"]}]}),
+    )
+}
+
+#[tokio::test]
+async fn exa_retries_transient_5xx_once_with_bounded_backoff_and_never_401() {
+    let (url, calls) = serve(exa_transient_then_ok).await;
+    let web = tool(Settings {
+        config: pinned("exa"),
+        exa_key: Some("exa-test".into()),
+        exa_url: Some(url),
+        sdk_retry_delay_ms: Some(0),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["data"]["web"][0]["description"], "ok");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    let (url, calls) = serve(|_, _| (401, json!({"error": "bad key"}))).await;
+    let web = tool(Settings {
+        config: pinned("exa"),
+        exa_key: Some("exa-test".into()),
+        exa_url: Some(url),
+        sdk_retry_delay_ms: Some(0),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(
+        value["error"],
+        "Exa search failed: HTTP 401: {\"error\":\"bad key\"}"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn xai_pool_round_robin_selection_rotates_rows() {
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(
+        profile.path().join("config.yaml"),
+        "credential_pool_strategies:\n  xai-oauth: round_robin\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": {"xai-oauth": [
+                {"id": "row-a", "label": "a", "auth_type": "oauth", "priority": 0,
+                 "source": "manual:device_code", "access_token": "token-a",
+                 "refresh_token": "rt-a", "base_url": "https://api.x.ai/v1"},
+                {"id": "row-b", "label": "b", "auth_type": "oauth", "priority": 1,
+                 "source": "manual:device_code", "access_token": "token-b",
+                 "refresh_token": "rt-b", "base_url": "https://api.x.ai/v1"}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (first, _, oauth) = managed::xai_credentials(Some(profile.path()));
+    let (second, _, _) = managed::xai_credentials(Some(profile.path()));
+    let (third, _, _) = managed::xai_credentials(Some(profile.path()));
+    assert!(oauth);
+    assert_eq!(first.as_deref(), Some("token-a"));
+    assert_eq!(second.as_deref(), Some("token-b"));
+    assert_eq!(third.as_deref(), Some("token-a"));
+}
+
+static XAI_POOL_API_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn xai_pool_401_then_second_account(path: &str, _: &Value) -> (u16, Value) {
+    if path != "/v1/responses" {
+        return (404, json!({}));
+    }
+    let attempt = XAI_POOL_API_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    if attempt == 0 {
+        return (401, json!({"error": "unauthorized"}));
+    }
+    let text = "{\"results\":[{\"title\":\"Recovered\",\"url\":\"https://x.ai/recovered\",\"description\":\"ok\"}]}";
+    (
+        200,
+        json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}),
+    )
+}
+
+#[tokio::test]
+async fn xai_oauth_401_failed_refresh_rotates_to_next_healthy_pool_row() {
+    let (api, api_calls) = serve(xai_pool_401_then_second_account).await;
+    let (token, token_calls) = serve(|path, _| {
+        if path == "/oauth/token" {
+            (400, json!({"error": "invalid_grant"}))
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+    let profile = tempfile::tempdir().unwrap();
+    let endpoint = format!("{token}/oauth/token");
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": {"xai-oauth": [
+                {"id": "row-a", "label": "a", "auth_type": "oauth", "priority": 0,
+                 "source": "manual:device_code", "access_token": "stale-a",
+                 "refresh_token": "rt-a", "base_url": "https://api.x.ai/v1",
+                 "token_endpoint": endpoint},
+                {"id": "row-b", "label": "b", "auth_type": "oauth", "priority": 1,
+                 "source": "manual:device_code", "access_token": "alive-b",
+                 "refresh_token": "rt-b", "base_url": "https://api.x.ai/v1"}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = tool(Settings {
+        config: pinned("xai"),
+        profile: Some(profile.path().to_path_buf()),
+        xai_api_key: Some("stale-a".into()),
+        xai_base_url: Some(format!("{api}/v1")),
+        xai_oauth: true,
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "after failed refresh"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["data"]["web"][0]["url"], "https://x.ai/recovered");
+    let calls = api_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        header(&calls[0], "authorization").as_deref(),
+        Some("Bearer stale-a")
+    );
+    assert_eq!(
+        header(&calls[1], "authorization").as_deref(),
+        Some("Bearer alive-b")
+    );
+    assert_eq!(token_calls.lock().unwrap().len(), 1);
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(profile.path().join("auth.json")).unwrap())
+            .unwrap();
+    let rows = stored["credential_pool"]["xai-oauth"].as_array().unwrap();
+    let a = rows.iter().find(|row| row["id"] == "row-a").unwrap();
+    let b = rows.iter().find(|row| row["id"] == "row-b").unwrap();
+    assert_eq!(a["last_status"], "dead");
+    assert_eq!(b["access_token"], "alive-b");
 }

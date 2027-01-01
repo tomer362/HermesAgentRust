@@ -189,6 +189,9 @@ pub(super) fn apply_prompt_cache_points(body: &mut Value, model_id: &str) {
 mod tests {
     use super::*;
 
+    /// Serializes tests that share the process-wide rejection store.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn sample_body() -> Value {
         json!({
             "system": [{"text": "Be helpful."}],
@@ -203,6 +206,9 @@ mod tests {
 
     #[test]
     fn cache_points_apply_only_to_supported_families_on_three_placements() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();
         let mut claude = sample_body();
         apply_prompt_cache_points(&mut claude, "anthropic.claude-sonnet-4-6-20250514-v1:0");
@@ -227,6 +233,9 @@ mod tests {
 
     #[test]
     fn rejection_classification_and_stripping_are_scoped_to_placement() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();
         let nova = "us.amazon.nova-pro-v1:0";
         let detail = "An error occurred (ValidationException) when calling the ConverseStream operation: The model returned the following errors: Malformed input request: #/toolConfig/tools/18: extraneous key [cachePoint] is not permitted, please reformat your input and try again.";
@@ -294,6 +303,9 @@ mod tests {
 
     #[test]
     fn stripping_system_messages_and_tools_only_touches_markers() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_rejections();
         let mut body = sample_body();
         apply_prompt_cache_points(&mut body, "anthropic.claude-opus-4-8-v1:0");

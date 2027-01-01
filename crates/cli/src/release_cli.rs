@@ -12,7 +12,7 @@ use crate::release_candidate::{
     verify_sha256sums, write_appinstaller, write_sha256sums,
 };
 use crate::release_docs::{
-    DEFAULT_REPO, check_doc_links, render_channel_page_from_manifest, write_llms_files,
+    DEFAULT_REPO, check_doc_links_with_mirror, render_channel_page_from_manifest, write_llms_files,
 };
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -287,8 +287,10 @@ pub fn docs_index(
     Ok(0)
 }
 
-pub fn docs_links(
+pub fn docs_links_with_options(
     docs_dir: &Path,
+    mirror: Option<&Path>,
+    en_only: bool,
     fix: bool,
     include_generated: bool,
     json_output: bool,
@@ -299,7 +301,21 @@ pub fn docs_links(
             json_output,
         );
     }
-    let report = check_doc_links(docs_dir, fix, include_generated)?;
+    let mirror_path = if en_only {
+        None
+    } else if let Some(mirror) = mirror {
+        if !mirror.is_dir() {
+            return fail(
+                format!("mirror directory not found: {}", mirror.display()),
+                json_output,
+            );
+        }
+        Some(mirror.to_path_buf())
+    } else {
+        crate::release_docs::default_zh_mirror(docs_dir)
+    };
+    let report =
+        check_doc_links_with_mirror(docs_dir, mirror_path.as_deref(), fix, include_generated)?;
     let code = if !report.unresolved.is_empty() {
         1
     } else if fix {
@@ -360,7 +376,7 @@ pub fn downloads_page(
             Ok(value) => Some(value),
             Err(error) => return fail(error, json_output),
         },
-        None => None,
+        None => crate::release_docs::bundled_windows_vm_proofs(),
     };
     let repo = if repo.is_empty() { DEFAULT_REPO } else { repo };
     match render_channel_page_from_manifest(&manifest, base_url, repo, proofs.as_ref()) {
