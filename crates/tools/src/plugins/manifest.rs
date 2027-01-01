@@ -1065,7 +1065,94 @@ fn upper_env_name(plugin_key: &str, setting: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 
-fn version_spec_valid(spec: &str) -> bool {
+/// Running Hermes version used by runtime manifest gates (`HERMES_VERSION` override, matching
+/// the CLI's catalog/update checks; falls back to this crate's version).
+pub fn running_hermes_version() -> String {
+    std::env::var("HERMES_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+/// Parse a dotted version into `(major, minor, patch)`.
+pub fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default();
+    let mut parts = core.split('.').map(|segment| {
+        let digits = segment
+            .trim()
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        }
+    });
+    let major = parts.next()??;
+    let minor = match parts.next() {
+        Some(value) => value?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(value) => value?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+/// Evaluate a `requires_hermes` comparator spec (`>=0.19,<1.0`, bare version means `>=`).
+pub fn version_satisfies(spec: &str, current: &str) -> bool {
+    let Some(current) = version_tuple(current) else {
+        return true;
+    };
+    for clause in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+    {
+        let (operator, target) = if let Some(rest) = clause.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = clause.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = clause.strip_prefix("==") {
+            ("==", rest)
+        } else if let Some(rest) = clause.strip_prefix("!=") {
+            ("!=", rest)
+        } else if let Some(rest) = clause.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = clause.strip_prefix('<') {
+            ("<", rest)
+        } else {
+            (">=", clause)
+        };
+        let Some(target) = version_tuple(target) else {
+            continue;
+        };
+        let matches = match operator {
+            ">=" => current >= target,
+            "<=" => current <= target,
+            "==" => current == target,
+            "!=" => current != target,
+            ">" => current > target,
+            "<" => current < target,
+            _ => true,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a `requires_hermes` comparator spec parses (mirrors the CLI validation check).
+pub fn version_spec_valid(spec: &str) -> bool {
     for clause in spec.split(',') {
         let clause = clause.trim();
         if clause.is_empty() {

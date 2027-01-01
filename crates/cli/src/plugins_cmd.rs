@@ -432,6 +432,22 @@ pub(crate) fn show(root: &Path, name: &str) -> Result<()> {
     println!("Status: {}", status(entry, &enabled, &disabled));
     println!("Source: {}", entry.source);
     println!("Key: {}", entry.key);
+    if entry.source != "entrypoint" && entry.dir.is_dir() {
+        let isolation_host = doc::get_path(&config, "plugins.isolation")
+            .ok()
+            .flatten()
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("host"));
+        let audit = hermes_tools::plugins::audit_plugin_dir(&entry.dir, Some(&entry.manifest));
+        let runs_in = if isolation_host && audit.host_ready {
+            "plugin host"
+        } else if isolation_host {
+            "refused (plugins.isolation: host)"
+        } else {
+            "Hermes process"
+        };
+        println!("Runs in: {runs_in} \u{2014} {}", audit.summary());
+    }
     let emits = entry
         .manifest
         .get("emits")

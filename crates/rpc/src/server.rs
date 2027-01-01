@@ -779,12 +779,16 @@ impl RpcServer {
         session_id: &str,
         task: &str,
     ) -> AuxiliaryTaskClient {
-        AuxiliaryTaskClient::new(
+        let client = AuxiliaryTaskClient::new(
             self.inner.profile_root.clone(),
             Some(session_id.to_owned()),
             task,
         )
-        .with_plugin_tasks(lock(&self.inner.plugin_tasks).clone())
+        .with_plugin_tasks(lock(&self.inner.plugin_tasks).clone());
+        match self.inner.runner.auxiliary_call_observer() {
+            Some(observer) => client.with_aux_hooks(observer),
+            None => client,
+        }
     }
 
     pub fn subagent_registry(

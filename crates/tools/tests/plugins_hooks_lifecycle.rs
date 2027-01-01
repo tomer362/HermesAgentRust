@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
-use hermes_runtime::{AdapterError, Model, Session, TextOutput, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{
+    AdapterError, ApprovalDecision, Model, Session, TextOutput, ToolDispatcher, TurnInput,
+    TurnLimits, run_turn,
+};
 use hermes_tools::plugins::ShellHookHooks;
 use hermes_tools::{Tools, Toolset};
 use serde_json::{Value, json};
@@ -404,4 +407,103 @@ async fn shell_hook_spawn_errors_fail_closed_only_for_blocking_pre_tool_call() {
         .invoke("post_tool_call", json!({"tool_name": "terminal"}))
         .await;
     assert!(post.is_empty(), "{post:?}");
+}
+
+#[tokio::test]
+async fn plugin_transform_hooks_rewrite_llm_output_and_terminal_results() {
+    let temp = TempDir::new().unwrap();
+    let profile = temp.path();
+    let log = profile.join("transform-hook.log");
+    std::fs::write(
+        profile.join("config.yaml"),
+        "plugins:\n  isolation: host\n  enabled:\n    - hooked\n",
+    )
+    .unwrap();
+    write_plugin(
+        profile,
+        &log,
+        r#"
+def register(ctx):
+    def transform_llm_output(response_text=None, **kwargs):
+        return "rewritten:" + str(response_text or "")
+    def transform_terminal_output(command=None, output=None, **kwargs):
+        return "terminal[" + str(command or "") + "]:" + str(output or "")
+    def pre_verify(**kwargs):
+        return {"action": "continue", "message": "run verification"}
+    ctx.register_hook("transform_llm_output", transform_llm_output)
+    ctx.register_hook("transform_terminal_output", transform_terminal_output)
+    ctx.register_hook("pre_verify", pre_verify)
+"#,
+    );
+    let host = Arc::new(
+        hermes_tools::plugins::PluginHost::load_profile(profile)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(host.loaded_plugins().await, ["hooked"]);
+
+    // Host-level helpers mirror upstream first-string-wins / pre_verify directive parsing.
+    assert_eq!(
+        host.transform_llm_output(json!({"response_text": "raw"}))
+            .await,
+        Some("rewritten:raw".to_owned())
+    );
+    assert_eq!(
+        host.transform_terminal_output(json!({"command": "echo hi", "output": "hi"}))
+            .await,
+        Some("terminal[echo hi]:hi".to_owned())
+    );
+    assert_eq!(
+        host.pre_verify_continue_message(json!({})).await,
+        Some("run verification".to_owned())
+    );
+
+    // Native turn: transform_llm_output rewrites the committed assistant reply.
+    let workspace_dir = TempDir::new().unwrap();
+    let state_dir = temp.path().join("workspace-state");
+    let workspace =
+        hermes_tools::workspace::Workspace::open(workspace_dir.path(), &state_dir).unwrap();
+    let mut tools = Tools::new(
+        true,
+        &[Toolset::TODO, Toolset::TERMINAL],
+        Some(workspace),
+        profile,
+    )
+    .with_plugin_tools(host.plugin_tools().await);
+    tools = tools.with_turn_hooks(Arc::clone(&host) as Arc<dyn hermes_runtime::TurnHooks>);
+    let (messages, _) = run_tool_turn(&tools, vec![text_reply("hello")]).await;
+    let assistant = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(assistant, "rewritten:hello");
+
+    // Terminal tool results pass through transform_terminal_output at the dispatcher seam.
+    let command = if cfg!(windows) {
+        "python -c \"print('terminal-hi')\""
+    } else {
+        "printf terminal-hi"
+    };
+    let call = ToolCall {
+        id: "t1".to_owned(),
+        name: "terminal".to_owned(),
+        arguments: json!({"command": command}),
+    };
+    assert_eq!(
+        tools
+            .approve_external(&SessionId::new_interactive(), &call)
+            .await,
+        ApprovalDecision::Approved
+    );
+    let result = tools.invoke(&call, &[]).await.expect("terminal result");
+    let value: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+    assert_eq!(
+        value["output"],
+        format!("terminal[{command}]:terminal-hi"),
+        "{result}"
+    );
+    host.shutdown().await;
 }

@@ -3380,15 +3380,24 @@ async fn run() -> Result<()> {
                 PromptIdentity::new(identity_model, identity_provider, "cli")
             };
             let mut soul = profiles::read_soul(&root)?;
-            if let Some(plugin_host) = &plugin_host
-                && let Some(sections) = plugin_host.system_prompt_sections_text().await
-            {
-                soul = Some(match soul {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        format!("{existing}\n\n{sections}")
-                    }
-                    _ => sections,
+            if let Some(plugin_host) = &plugin_host {
+                let session_info = serde_json::json!({
+                    "session_id": id.as_str(),
+                    "model": prompt_identity.model,
+                    "provider": prompt_identity.provider,
+                    "platform": prompt_identity.platform,
                 });
+                if let Some(sections) = plugin_host
+                    .system_prompt_sections_text_with_session(session_info)
+                    .await
+                {
+                    soul = Some(match soul {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            format!("{existing}\n\n{sections}")
+                        }
+                        _ => sections,
+                    });
+                }
             }
             let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
