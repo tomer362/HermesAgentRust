@@ -50,6 +50,7 @@ fn test_state() -> (TempDir, GatewayState) {
         responses: Arc::new(SqliteResponseStore::open(root.clone()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
+        subagents: Arc::new(super::GatewaySubagents::new(&root)),
         reviews: Arc::default(),
         memory_sessions: Arc::default(),
         dashboard: Arc::new(

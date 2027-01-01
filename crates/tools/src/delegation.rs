@@ -8,8 +8,8 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,6 +32,9 @@ use crate::registry::Toolset;
 use crate::terminal::background::Registry as BackgroundRegistry;
 use crate::workspace::Workspace;
 use crate::write_file::ApprovalContext;
+
+pub mod worktree;
+use worktree::{GitWorktreeIsolator, WorktreeIsolator, WorktreeStore, build_worktree_context_note};
 
 /// Everything the host needs from the calling surface (CLI, gateway, cron).
 pub struct DelegationHostOptions {
@@ -78,6 +81,9 @@ pub struct DelegationHost {
     process_registry: Option<BackgroundRegistry>,
     process_parent: Mutex<(String, String)>,
     setup_lock: tokio::sync::Mutex<()>,
+    background_enabled: AtomicBool,
+    worktree_isolator: Option<Arc<dyn WorktreeIsolator>>,
+    worktrees: WorktreeStore,
 }
 
 impl DelegationHost {
@@ -101,7 +107,16 @@ impl DelegationHost {
             process_registry: options.process_registry,
             process_parent: Mutex::new((String::new(), String::new())),
             setup_lock: tokio::sync::Mutex::new(()),
+            background_enabled: AtomicBool::new(false),
+            worktree_isolator: None,
+            worktrees: WorktreeStore::default(),
         }
+    }
+
+    /// Inject an alternate worktree isolation backend (tests/embedders).
+    pub fn with_worktree_isolator(mut self, isolator: Arc<dyn WorktreeIsolator>) -> Self {
+        self.worktree_isolator = Some(isolator);
+        self
     }
 }
 
@@ -194,6 +209,35 @@ impl SubagentHost for DelegationHost {
             (parent_owner.to_owned(), parent_session_key.to_owned());
     }
 
+    fn background_session_key(&self) -> Option<String> {
+        let stored = self
+            .process_parent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !stored.1.is_empty() {
+            Some(stored.1)
+        } else {
+            self.parent_session_id()
+        }
+    }
+
+    fn set_background_enabled(&self, enabled: bool) {
+        self.background_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    fn background_enabled(&self) -> bool {
+        self.background_enabled.load(Ordering::Relaxed)
+    }
+
+    fn child_worktree_report(&self, subagent_id: &str) -> Value {
+        self.worktrees.report(subagent_id)
+    }
+
+    fn release_child_worktree(&self, subagent_id: &str) {
+        self.worktrees.release(subagent_id);
+    }
+
     fn child_process_report(&self, subagent_id: &str) -> Value {
         let Some(registry) = &self.process_registry else {
             return json!({});
@@ -244,9 +288,24 @@ impl SubagentHost for DelegationHost {
 
     async fn spawn(&self, request: ChildRequest) -> Result<ChildAgent, AdapterError> {
         let delegation = load_config(&self.profile);
+        let resuming = request.resume_session_id.is_some();
+        let mut effective_workspace_root = self.workspace_root.clone();
+        let mut child_system_prompt = request.system_prompt.clone();
+        if delegation.worktree_isolation && !resuming {
+            let isolator: Arc<dyn WorktreeIsolator> = self
+                .worktree_isolator
+                .clone()
+                .unwrap_or_else(|| Arc::new(GitWorktreeIsolator));
+            if let Some(root) = self.workspace_root.as_deref()
+                && let Some(info) = isolator.create(root, &request.subagent_id)
+            {
+                effective_workspace_root = Some(PathBuf::from(&info.path));
+                child_system_prompt.push_str(&build_worktree_context_note(&info));
+                self.worktrees.insert(&request.subagent_id, isolator, info);
+            }
+        }
         let selected = child_toolsets(&self.toolsets, request.role);
-        let workspace = self
-            .workspace_root
+        let workspace = effective_workspace_root
             .as_ref()
             .and_then(|root| Workspace::open(root, &self.workspace_state).ok());
         let mut child_tools = Tools::new(false, &selected, workspace, &self.profile)
@@ -289,7 +348,6 @@ impl SubagentHost for DelegationHost {
             child_tools
         };
 
-        let resuming = request.resume_session_id.is_some();
         let child_session_id = match request.resume_session_id.as_deref() {
             Some(raw) => SessionId::try_from(raw.to_owned()).map_err(|_| {
                 AdapterError::from(std::io::Error::other(format!(
@@ -351,7 +409,7 @@ impl SubagentHost for DelegationHost {
                 &self.profile,
                 Some(child_session_id.as_str()),
                 definitions,
-                Some(request.system_prompt.clone()),
+                Some(child_system_prompt.clone()),
             )
             .map_err(|error| -> AdapterError { std::io::Error::other(error).into() })?
         };
@@ -364,7 +422,7 @@ impl SubagentHost for DelegationHost {
                 hermes_sqlite::pin_system_prompt(
                     self.profile.clone(),
                     child_session_id.clone(),
-                    request.system_prompt.clone(),
+                    child_system_prompt.clone(),
                 )
                 .await?;
             }
@@ -385,7 +443,7 @@ impl SubagentHost for DelegationHost {
 
         let child_host = std::sync::Arc::new(DelegationHost::new(DelegationHostOptions {
             profile: self.profile.clone(),
-            workspace_root: self.workspace_root.clone(),
+            workspace_root: effective_workspace_root,
             workspace_state: self.workspace_state.clone(),
             toolsets: selected,
             mcp_tools: self.mcp_tools.clone(),

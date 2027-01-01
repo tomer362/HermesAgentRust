@@ -5,6 +5,7 @@
 //! tool approval with the classic CLI's plain `input()` prompt
 //! (`approval/prompt.py::_ask_human`, strings from `locales/en.yaml`).
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
@@ -497,6 +498,8 @@ struct Repl {
     memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
     /// Live background subagent registry for `/agents` and notice draining.
     subagents: Option<Arc<BackgroundSubagentRegistry>>,
+    /// Drained background-subagent notices waiting to re-enter as a model turn.
+    pending_subagent_notices: VecDeque<String>,
     /// Transparent filesystem checkpoint manager (when `checkpoints.enabled`).
     checkpoints: Option<Arc<hermes_tools::checkpoints::CheckpointManager>>,
 }
@@ -1149,13 +1152,28 @@ impl Repl {
         }
     }
 
-    fn drain_subagent_notices(&self) {
-        let Some(registry) = &self.subagents else {
+    fn drain_subagent_notices(&mut self) {
+        let Some(registry) = self.subagents.clone() else {
             return;
         };
         let owner = self.session.id().to_string();
         for (_event, text) in registry.drain_session_notices(&owner) {
             say(self.json, &text);
+            self.pending_subagent_notices.push_back(text);
+        }
+    }
+
+    /// Drain a background-subagent completion notice for the model's next turn.
+    fn take_subagent_notice_turn(&mut self) -> Option<String> {
+        if self.pending_subagent_notices.is_empty() {
+            None
+        } else {
+            Some(
+                self.pending_subagent_notices
+                    .drain(..)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
         }
     }
 
@@ -5718,6 +5736,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         plugin_tasks,
         memory_manager,
         subagents,
+        pending_subagent_notices: VecDeque::new(),
         checkpoints,
     };
     let tty = io::stdin().is_terminal();
@@ -5729,8 +5748,18 @@ pub async fn run(setup: Setup) -> Result<()> {
         Eof,
     }
     loop {
+        if let Some(registry) = &repl.subagents {
+            registry.sweep_stalled();
+            registry.auto_resume_tick();
+        }
         repl.drain_subagent_notices();
         repl.tools.inner.tick_process_background();
+        if let Some(notice) = repl.take_subagent_notice_turn() {
+            if let Err(error) = repl.execute_turn(&notice).await {
+                eprintln!("Error: {error:#}");
+            }
+            continue;
+        }
         if let Some(notice) = repl.take_process_turn_notice() {
             if let Err(error) = repl.execute_turn(&notice).await {
                 eprintln!("Error: {error:#}");
@@ -5742,6 +5771,10 @@ pub async fn run(setup: Setup) -> Result<()> {
             let _ = io::stderr().flush();
         }
         let next = loop {
+            repl.drain_subagent_notices();
+            if let Some(notice) = repl.take_subagent_notice_turn() {
+                break NextInput::Notice(notice);
+            }
             if let Some(notice) = repl.take_process_turn_notice() {
                 break NextInput::Notice(notice);
             }

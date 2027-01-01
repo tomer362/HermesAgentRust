@@ -1445,6 +1445,7 @@ async fn prepare_session_chat(
         messaging_context: Some(messaging),
         bot_mode: Some(Arc::new(hermes_tools::messaging::BotModeRuntime::system())),
         clarify_default,
+        subagents: Some(Arc::clone(&state.subagents)),
         ..Default::default()
     };
     Ok(SessionChatContext {

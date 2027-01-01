@@ -220,9 +220,10 @@ pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
 };
 pub use subagent_status::{
-    SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX, SqliteSubagentJournal,
-    list_subagent_statuses, load_subagent_status, save_subagent_status, status_key,
-    update_subagent_lineage_status,
+    SUBAGENT_COMPLETION_PREFIX, SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX,
+    SqliteSubagentJournal, completion_key, list_subagent_completions, list_subagent_statuses,
+    load_subagent_completion, load_subagent_status, save_subagent_completion, save_subagent_status,
+    status_key, update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
 pub use usage_analytics::{

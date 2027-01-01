@@ -40,7 +40,7 @@ use super::approval::{RunGuard, openai_error};
 use super::messages::{ChatTurn, normalize_chat_content};
 use super::{
     GatewayState, RequestedSession, StreamSetup, TURN_TIMEOUT, echo_session_key, merge_usage,
-    prepare_gateway_turn, session_key_header, tool_progress, validate_session_id,
+    prepare_gateway_turn_with_surfaces, session_key_header, tool_progress, validate_session_id,
 };
 use hermes_tools::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
 
@@ -1717,7 +1717,7 @@ async fn execute(
         run_id: run_id.clone(),
         events: prompts,
     };
-    let mut prepared = match prepare_gateway_turn(
+    let mut prepared = match prepare_gateway_turn_with_surfaces(
         &state.profile_root,
         &state.processes,
         &state.reviews,
@@ -1727,6 +1727,10 @@ async fn execute(
         &turn,
         super::API_SERVER_PLATFORM,
         None,
+        super::TurnSurfaces {
+            subagents: Some(Arc::clone(&state.subagents)),
+            ..Default::default()
+        },
     )
     .await
     {
