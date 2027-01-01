@@ -489,9 +489,10 @@ const KEPT_CACHE_SUBDIRS: [&str; 7] = [
     "citations",
     "generated",
 ];
-pub(crate) const EXCLUDED_NAMES: [&str; 5] = [
+pub(crate) const EXCLUDED_NAMES: [&str; 6] = [
     ".backup.lock",
     "gateway.pid",
+    "gateway.lock",
     "cron.pid",
     "gateway.sock",
     "gateway.sock.path",
