@@ -222,6 +222,14 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   handled reply, `pre_command`/session reset/finalize payloads, plugin+shell hook ordering and
   RPC session/command lifecycle hooks plus `accept_hooks`.
 - `crates/tools/tests/plugins_host.rs` additionally covers skipped foreign-harness/staging/dunder dirs and project-over-user discovery precedence.
+- `crates/tools/tests/plugins_host_depth4.rs`: CLI command registration/execution, automation
+  blueprint validation/namespacing, session env registration/resolution and callable system
+  prompt sections with session info; portable `plugin.json` skill + `mcp.json` stdio/remote
+  adaptation without a worker (containment/unsafe server rejection); closed-schema tool argument
+  refusal, `max_result_size_chars` truncation and static/callable `deadline_floor` metadata;
+  `requires_hermes` host gate. `crates/tools/tests/plugins_hooks_lifecycle.rs` adds native
+  `transform_llm_output` / terminal `transform_terminal_output` wiring; `shell_hooks.rs` unit
+  tests cover persisted `--accept-hooks` consent and live config/allowlist resync.
 
 ## Known gaps / parity notes
 
@@ -274,8 +282,12 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   response parsing (block/modify/approve/context, exit-2 `pre_tool_call` blocks, `fail_closed`),
   fullmatch tool matchers, and runtime `TurnHooks` integration in CLI/gateway/RPC/ACP turns plus
   gateway/RPC lifecycle hooks. Shell hooks run in their own Unix process group and timeout
-  cleanup now SIGTERM/SIGKILLs the group (Windows uses `taskkill /T /F`); live gateway
-  config/allowlist re-sync and allowlist persistence for `--accept-hooks` are gaps.
+  cleanup now SIGTERM/SIGKILLs the group (Windows uses `taskkill /T /F`). Live config/allowlist
+  re-sync runs lazily on invocation at the upstream 30-second cadence (adds/removes/revokes apply
+  without restart, malformed config/allowlist adds but never disarms), and `--accept-hooks` /
+  env / `hooks_auto_accept` consent is persisted atomically to `shell-hooks-allowlist.json`
+  under a cross-process lock. There is no dedicated gateway housekeeping loop, so a revoked hook
+  stops at the next hook invocation (/ gateway session open where the host opens a session).
 - **Plugin lifecycle and host depth** (`crates/tools/src/plugins/runtime.rs`): shared
   `ProfileHookRuntime` composes plugin host then shell hooks; manifest `platforms` runtime gating
   with `win32`/`darwin` aliases and skip diagnostics; `register_tool(default_platforms=...)`
@@ -294,6 +306,13 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   registries (synchronous/closed-enum adapters), session RPC, callable references and remote
   facades remain gaps. `ctx.set_config` persists plugin-relative settings under the profile config
   lock and `ctx.llm` routes through the host trust gate with an injectable
-  `PluginLlmBackend`. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (API-request, streaming,
-  approval, kanban, cron, auxiliary-call, platform events) and gateway API per-turn host reload
-  remain bounded gaps.
+  `PluginLlmBackend`. Depth slice 4 adds: shell-hook live resync/persisted consent; native
+  `transform_llm_output`/`transform_terminal_output` wiring and `pre_verify` host helper;
+  auxiliary-call hook bridge for CLI interactive and RPC auxiliary clients; CLI command
+  registration/execution, validated automation blueprints, session env resolution and callable
+  system prompt sections with session info; portable `plugin.json` skills/MCP adaptation without
+  the worker; `requires_hermes` runtime gating; `max_result_size_chars`/`deadline_floor` tool
+  metadata; and `plugins show` isolation `Runs in:` output. Remaining hooks listed in
+  `crates/tools/src/plugins/GAPS.md` (API-request, streaming, approval, kanban, cron, platform
+  events), child-spawn session env injection, locale/dashboard APIs, top-level plugin CLI clap
+  projection and gateway API per-turn host reload remain bounded gaps.

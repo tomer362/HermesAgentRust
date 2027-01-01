@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use hermes_config::model::{ModelConfig, ReasoningConfig, parse_reasoning_effort_value};
 use hermes_contracts::SessionId;
-use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn_with_policy};
 use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -495,7 +495,9 @@ pub(crate) async fn execute_claimed_prepared(
             }
         })
     };
-    let result = run_turn(
+    let policy = hermes_runtime::reliability::ReliabilityPolicy::legacy()
+        .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(&root));
+    let result = run_turn_with_policy(
         &mut session,
         model,
         tools,
@@ -508,6 +510,7 @@ pub(crate) async fn execute_claimed_prepared(
             compaction: None,
             max_input_tokens: None,
         },
+        policy,
     )
     .await;
     watcher.abort();

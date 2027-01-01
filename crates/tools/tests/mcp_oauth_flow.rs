@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hermes_tools::mcp::{
-    AuthorizationPrompt, DevicePrompt, LoginFlow, OAuthConfig, TokenStorage, access_token,
-    login_authorization_code, login_device, pkce_s256,
+    AuthorizationPrompt, DevicePollSeam, DevicePrompt, LoginFlow, OAuthConfig, TokenStorage,
+    access_token, login_authorization_code, login_device, login_device_with_seam, pkce_s256,
 };
 use serde_json::{Value, json};
 
@@ -446,6 +447,60 @@ async fn browser_login_state_mismatch_fails_closed_and_restores_old_tokens() {
     assert!(error.contains("state mismatch"), "{error}");
     assert_eq!(state.token_calls.load(Ordering::SeqCst), 0);
     assert_eq!(storage.load_tokens().unwrap().access_token, "old-access");
+}
+
+struct FakeDeviceSeam {
+    elapsed: Mutex<Duration>,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+#[async_trait]
+impl DevicePollSeam for FakeDeviceSeam {
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+        *self.elapsed.lock().unwrap() += duration;
+    }
+}
+
+#[tokio::test]
+async fn device_login_uses_injected_poll_seam_without_real_sleeps() {
+    let (base, state) = spawn_auth_server(false).await;
+    let home = tempfile::tempdir().unwrap();
+    let storage = TokenStorage::new("seam-srv", Some(home.path()));
+    let oauth = OAuthConfig {
+        timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let seam = Arc::new(FakeDeviceSeam {
+        elapsed: Mutex::new(Duration::ZERO),
+        sleeps: Mutex::new(Vec::new()),
+    });
+    let outcome = login_device_with_seam(
+        "seam-srv",
+        &format!("{base}/mcp"),
+        &oauth,
+        &storage,
+        Some(Arc::new(|_: &DevicePrompt| {})),
+        seam.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.flow, LoginFlow::Device);
+    assert_eq!(outcome.token.access_token, "device-access");
+    // The fixture answers one `authorization_pending` before the grant: two virtual polls.
+    let sleeps = seam.sleeps.lock().unwrap().clone();
+    assert_eq!(sleeps.len(), 2, "{sleeps:?}");
+    assert!(
+        sleeps
+            .iter()
+            .all(|duration| *duration <= Duration::from_secs(1))
+    );
+    assert!(*seam.elapsed.lock().unwrap() >= Duration::from_millis(100));
+    assert_eq!(state.device_polls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

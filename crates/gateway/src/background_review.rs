@@ -44,7 +44,7 @@ use hermes_config::review::{MemoryNotificationMode, ReviewConfig};
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, ToolDispatcher, ToolEffect,
-    ToolPreparation, TurnError, TurnInput, TurnLimits, pricing::UsageRecord, run_turn,
+    ToolPreparation, TurnError, TurnInput, TurnLimits, pricing::UsageRecord, run_turn_with_policy,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1731,7 +1731,10 @@ async fn run_review(
         ),
     ]
     .concat();
-    let result = run_turn(
+    let policy = hermes_runtime::reliability::ReliabilityPolicy::legacy().with_reasoning_redactor(
+        hermes_tools::redact::reasoning_redactor_for_profile(&setup.root),
+    );
+    let result = run_turn_with_policy(
         &mut session,
         &mut model,
         &tools,
@@ -1744,6 +1747,7 @@ async fn run_review(
             compaction: review_compaction,
             max_input_tokens: budget,
         },
+        policy,
     )
     .await;
     let _ = drain.await;

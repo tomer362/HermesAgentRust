@@ -5,10 +5,12 @@
 //! OpenBot). Named imports preview a deterministic plan first and only write with `--yes` (or an
 //! interactive confirmation). The importer is deliberately bounded: instructions/memories, skills,
 //! MCP servers (secret-looking env/headers stripped), permission allow/deny rules, a main model
-//! pin, OpenClaw's allowlisted secrets behind `--migrate-secrets`, and an `import-sync.json`
-//! registration for Claude Code / Codex / Cursor, plus Grok Bot's scheduled/event routine
-//! import. OpenBot imports its read-only `openbot.db` agents/memories/routines alongside the
-//! `Agents/` workspaces; chats and provider accounts stay in OpenBot.
+//! pin, OpenClaw's allowlisted secrets behind `--migrate-secrets`, OpenClaw custom provider
+//! catalogs, messaging allowlists/platform fields, workspace TTS assets, archived unmapped
+//! docs/config slices, a pre-migration backup archive, and an `import-sync.json` registration
+//! for Claude Code / Codex / Cursor, plus Grok Bot's scheduled/event routine import. OpenBot
+//! imports its read-only `openbot.db` agents/memories/routines alongside the `Agents/`
+//! workspaces; chats and provider accounts stay in OpenBot.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -246,6 +248,7 @@ pub struct AgentImportArgs {
     pub migrate_secrets: bool,
     pub activate_routines: bool,
     pub bots: Vec<String>,
+    pub no_backup: bool,
 }
 
 enum SkillSource {
@@ -265,6 +268,11 @@ struct ScheduledRoutine {
     timezone: Option<String>,
 }
 
+enum ArchivePayload {
+    File(PathBuf),
+    Text(String),
+}
+
 #[derive(Default)]
 pub(crate) struct ImportPlan {
     label: &'static str,
@@ -277,9 +285,13 @@ pub(crate) struct ImportPlan {
     deny: Vec<String>,
     model: Option<(String, String)>,
     config_updates: Vec<(String, Value)>,
+    custom_providers: Vec<Value>,
     mcp_servers: BTreeMap<String, Value>,
     env_values: BTreeMap<String, String>,
     skills: Vec<SkillImport>,
+    tts_assets: Option<PathBuf>,
+    archive_entries: BTreeMap<String, ArchivePayload>,
+    archive_stamp: Option<String>,
     routines: Vec<ScheduledRoutine>,
     event_routine_notes: BTreeMap<String, String>,
     activate_routines: bool,
@@ -797,6 +809,158 @@ fn provider_env_name(provider: &str) -> Option<&'static str> {
     }
 }
 
+const OPENCLAW_WELL_KNOWN_PROVIDERS: [&str; 10] = [
+    "openrouter",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "google",
+    "gemini",
+    "groq",
+    "zai",
+    "minimax",
+    "elevenlabs",
+];
+
+/// Env target for a `models.providers.*` API key, matching by name, base URL or API type the
+/// way upstream `migrate_provider_keys` does.
+fn openclaw_provider_env_for(provider: &str, block: &Value) -> Option<&'static str> {
+    if let Some(env_name) = provider_env_name(provider) {
+        return Some(env_name);
+    }
+    let api_type = json_text(block, &["api", "apiType", "type"]).unwrap_or_default();
+    if api_type.eq_ignore_ascii_case("anthropic-messages") {
+        return Some("ANTHROPIC_API_KEY");
+    }
+    let base_url = json_text(block, &["baseUrl", "base_url", "url"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if base_url.contains("openrouter") {
+        return Some("OPENROUTER_API_KEY");
+    }
+    if base_url.contains("openai.com") {
+        return Some("OPENAI_API_KEY");
+    }
+    if base_url.contains("anthropic") {
+        return Some("ANTHROPIC_API_KEY");
+    }
+    let lower = provider.trim().to_ascii_lowercase();
+    if lower.contains("openai") {
+        return Some("OPENAI_API_KEY");
+    }
+    None
+}
+
+/// OpenClaw provider API type -> Hermes `api_mode` (`migrate_full_providers`).
+fn openclaw_api_mode(api_type: &str) -> &'static str {
+    match api_type.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "anthropic-messages" => "anthropic_messages",
+        _ => "chat_completions",
+    }
+}
+
+/// Non-well-known `models.providers.*` entry with a base URL becomes a legacy
+/// `custom_providers` list item; well-known providers only contribute their API key.
+fn openclaw_custom_provider(provider: &str, block: &Value) -> Option<Value> {
+    let lower = provider.trim().to_ascii_lowercase();
+    if OPENCLAW_WELL_KNOWN_PROVIDERS.contains(&lower.as_str()) {
+        return None;
+    }
+    let base_url = json_text(block, &["baseUrl", "base_url", "url"])?;
+    let api_type = json_text(block, &["apiType", "api", "type"]).unwrap_or("openai");
+    Some(json!({
+        "name": provider,
+        "base_url": base_url,
+        "api_key": "",
+        "api_mode": openclaw_api_mode(api_type),
+    }))
+}
+
+/// Look up a channel field at `channels.<channel>.<field>` or
+/// `channels.<channel>.accounts.default.<field>`.
+fn openclaw_channel_field<'a>(
+    config: &'a Value,
+    channel: &str,
+    fields: &[&str],
+) -> Option<&'a Value> {
+    let block = config.get("channels")?.get(channel)?;
+    for field in fields {
+        for candidate in [
+            block.get(*field),
+            block
+                .get("accounts")
+                .and_then(|accounts| accounts.get("default"))
+                .and_then(|default| default.get(*field)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !candidate.is_null() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn openclaw_scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+/// List-valued channel fields (`allowFrom`, `channels`, `relays`) become a comma-joined value;
+/// scalars are accepted directly and object items use their id/value/user fields.
+fn openclaw_list_items(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(openclaw_list_items).collect(),
+        Value::Object(map) => ["id", "value", "user", "userId", "chatId", "name"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(openclaw_scalar_text))
+            .into_iter()
+            .collect(),
+        Value::String(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        other => openclaw_scalar_text(other).into_iter().collect(),
+    }
+}
+
+fn openclaw_channel_text(config: &Value, channel: &str, fields: &[&str]) -> Option<String> {
+    let items = openclaw_list_items(openclaw_channel_field(config, channel, fields)?);
+    (!items.is_empty()).then(|| items.join(","))
+}
+
+fn non_empty_json(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn archive_json(plan: &mut ImportPlan, name: &str, value: &Value) {
+    if !non_empty_json(value) {
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    plan.archive_entries
+        .insert(name.to_owned(), ArchivePayload::Text(format!("{text}\n")));
+}
+
 /// Env lookup map for OpenClaw template/SecretRef resolution: `~/.openclaw/.env` then the
 /// config's `env` / `env.vars` sub-objects (config values fill gaps).
 fn openclaw_env_map(config: &Value, source: &Path) -> BTreeMap<String, String> {
@@ -1004,6 +1168,26 @@ fn collect_exec_patterns(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn mapping_get_ci<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
+    map.as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+fn openclaw_tts_provider_block<'a>(config: &'a Value, provider: &str) -> Option<&'a Value> {
+    let candidates = [
+        config.pointer("/messages/tts/providers"),
+        config.pointer("/talk/providers"),
+        config.pointer("/messages/tts"),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|map| mapping_get_ci(map, provider))
+        .filter(|block| block.is_object())
+}
+
 fn openclaw_tts_updates(config: &Value, updates: &mut Vec<(String, Value)>) {
     let mut providers: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(map) = config
@@ -1143,6 +1327,18 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
         }
         collect_skills_from(plan, &workspace.join("skills"), None);
         collect_skills_from(plan, &workspace.join(".agents/skills"), None);
+        // Unmapped workspace docs are archived for manual review.
+        for name in ["IDENTITY.md", "TOOLS.md", "HEARTBEAT.md", "BOOTSTRAP.md"] {
+            let doc = workspace.join(name);
+            if doc.is_file() {
+                plan.archive_entries
+                    .insert(format!("workspace/{name}"), ArchivePayload::File(doc));
+            }
+        }
+        let tts_assets = workspace.join("tts");
+        if tts_assets.is_dir() {
+            plan.tts_assets = Some(tts_assets);
+        }
     }
     collect_skills_from(plan, &source.join("skills"), None);
     if let Some(home) = home_dir() {
@@ -1161,6 +1357,165 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
     }
     // TTS settings (canonical providers map, talk fallback, legacy flat keys).
     openclaw_tts_updates(&config, &mut plan.config_updates);
+    // Messaging allowlists, platform-specific fields and Discord behavior mappings. Tokens and
+    // other secrets stay behind --migrate-secrets below; allowlists are not credentials.
+    let mut messaging_env: BTreeMap<String, String> = BTreeMap::new();
+    for (channel, env_key) in [
+        ("telegram", "TELEGRAM_ALLOWED_USERS"),
+        ("discord", "DISCORD_ALLOWED_USERS"),
+        ("slack", "SLACK_ALLOWED_USERS"),
+        ("whatsapp", "WHATSAPP_ALLOWED_USERS"),
+        ("signal", "SIGNAL_ALLOWED_USERS"),
+        ("matrix", "MATRIX_ALLOWED_USERS"),
+        ("mattermost", "MATTERMOST_ALLOWED_USERS"),
+        ("msteams", "MSTEAMS_ALLOWED_USERS"),
+    ] {
+        let mut users = Vec::new();
+        if let Some(value) = openclaw_channel_field(&config, channel, &["allowFrom"]) {
+            for user in openclaw_list_items(value) {
+                if !users.contains(&user) {
+                    users.push(user);
+                }
+            }
+        }
+        if channel == "telegram"
+            && let Some(value) = read_json_optional(
+                &source.join("credentials/telegram-default-allowFrom.json"),
+                plan,
+            )
+            && let Some(allow_from) = value.get("allowFrom")
+        {
+            for user in openclaw_list_items(allow_from) {
+                if !users.contains(&user) {
+                    users.push(user);
+                }
+            }
+        }
+        if !users.is_empty() {
+            messaging_env.insert(env_key.to_owned(), users.join(","));
+        }
+    }
+    for (channel, fields, env_key) in [
+        ("signal", &["account"][..], "SIGNAL_ACCOUNT"),
+        ("signal", &["httpUrl"][..], "SIGNAL_HTTP_URL"),
+        ("matrix", &["homeserverUrl"][..], "MATRIX_HOMESERVER_URL"),
+        ("matrix", &["userId"][..], "MATRIX_USER_ID"),
+        ("mattermost", &["url"][..], "MATTERMOST_URL"),
+        ("mattermost", &["teamId"][..], "MATTERMOST_TEAM_ID"),
+        ("irc", &["server"][..], "IRC_SERVER"),
+        ("irc", &["nick"][..], "IRC_NICK"),
+        ("irc", &["channels"][..], "IRC_CHANNELS"),
+        (
+            "googlechat",
+            &["serviceAccountKeyPath"][..],
+            "GOOGLE_CHAT_SA_KEY_PATH",
+        ),
+        ("bluebubbles", &["server"][..], "BLUEBUBBLES_SERVER"),
+        ("nostr", &["relays"][..], "NOSTR_RELAYS"),
+        ("twitch", &["channels"][..], "TWITCH_CHANNELS"),
+    ] {
+        if let Some(value) = openclaw_channel_text(&config, channel, fields) {
+            messaging_env.insert(env_key.to_owned(), value);
+        }
+    }
+    if let Some(flag) = config
+        .pointer("/channels/discord/requireMention")
+        .and_then(Value::as_bool)
+    {
+        plan.config_updates
+            .push(("discord.require_mention".to_owned(), json!(flag)));
+    }
+    if let Some(flag) = config
+        .pointer("/channels/discord/autoThread")
+        .and_then(Value::as_bool)
+    {
+        plan.config_updates
+            .push(("discord.auto_thread".to_owned(), json!(flag)));
+    }
+    // Unmapped config slices archived under migration/openclaw/<timestamp>/archive/.
+    for (pointer, name) in [
+        ("/plugins", "plugins-config.json"),
+        ("/cron", "cron-config.json"),
+        ("/hooks", "hooks-config.json"),
+        ("/memory", "memory-backend-config.json"),
+        ("/ui", "ui-identity-config.json"),
+        ("/agents/list", "agents-list.json"),
+        ("/bindings", "bindings.json"),
+        ("/agents/defaults/models", "model-aliases.json"),
+    ] {
+        if let Some(value) = config.pointer(pointer) {
+            archive_json(plan, name, value);
+        }
+    }
+    if let Some(skills) = config.pointer("/skills")
+        && (skills.get("entries").is_some_and(non_empty_json) || non_empty_json(skills))
+    {
+        archive_json(plan, "skills-registry-config.json", skills);
+    }
+    let logging = config.pointer("/logging");
+    let diagnostics = config.pointer("/diagnostics");
+    if logging.is_some_and(non_empty_json) || diagnostics.is_some_and(non_empty_json) {
+        let mut combined = Map::new();
+        if let Some(logging) = logging.filter(|value| non_empty_json(value)) {
+            combined.insert("logging".to_owned(), logging.clone());
+        }
+        if let Some(diagnostics) = diagnostics.filter(|value| non_empty_json(value)) {
+            combined.insert("diagnostics".to_owned(), diagnostics.clone());
+        }
+        archive_json(
+            plan,
+            "logging-diagnostics-config.json",
+            &Value::Object(combined),
+        );
+    }
+    if let Some(session) = config.pointer("/session").and_then(Value::as_object) {
+        let advanced: Map<String, Value> = session
+            .iter()
+            .filter(|(key, value)| {
+                matches!(
+                    key.as_str(),
+                    "identityLinks" | "threadBindings" | "maintenance" | "scope" | "sendPolicy"
+                ) && non_empty_json(value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !advanced.is_empty() {
+            archive_json(plan, "session-config.json", &Value::Object(advanced));
+        }
+    }
+    if let Some(channels) = config.get("channels").and_then(Value::as_object) {
+        let mut complex = Map::new();
+        for (channel, block) in channels {
+            let Some(block) = block.as_object() else {
+                continue;
+            };
+            let extras: Map<String, Value> = block
+                .iter()
+                .filter(|(key, value)| {
+                    !matches!(
+                        key.as_str(),
+                        "botToken"
+                            | "appToken"
+                            | "token"
+                            | "accessToken"
+                            | "nsec"
+                            | "allowFrom"
+                            | "enabled"
+                            | "requireMention"
+                            | "autoThread"
+                    ) && !is_secret_name(key)
+                        && non_empty_json(value)
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            if !extras.is_empty() {
+                complex.insert(channel.clone(), Value::Object(extras));
+            }
+        }
+        if !complex.is_empty() {
+            archive_json(plan, "channels-deep-config.json", &Value::Object(complex));
+        }
+    }
     // Model mapping (`agents.defaults.model` string or `{primary}` object).
     let model_raw = config
         .pointer("/agents/defaults/model")
@@ -1310,73 +1665,59 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
         .and_then(Value::as_object)
     {
         for (provider, block) in providers {
-            let Some(key_name) = provider_env_name(provider) else {
-                continue;
-            };
-            let Some(raw) = block.get("apiKey") else {
-                continue;
-            };
-            if let Some(api_key) = resolve_openclaw_secret(
-                raw,
-                &env_map,
-                plan,
-                &format!("models.providers.{provider}.apiKey"),
-            ) {
+            if let Some(key_name) = openclaw_provider_env_for(provider, block)
+                && let Some(raw) = block.get("apiKey")
+                && let Some(api_key) = resolve_openclaw_secret(
+                    raw,
+                    &env_map,
+                    plan,
+                    &format!("models.providers.{provider}.apiKey"),
+                )
+            {
                 secret_candidates.insert(key_name.to_owned(), api_key);
+            }
+            if let Some(entry) = openclaw_custom_provider(provider, block) {
+                plan.custom_providers.push(entry);
             }
         }
     }
-    for pointer in [
-        "/channels/telegram/botToken",
-        "/channels/telegram/accounts/default/botToken",
+    for (key_name, channel, fields) in [
+        ("TELEGRAM_BOT_TOKEN", "telegram", &["botToken"][..]),
+        ("DISCORD_BOT_TOKEN", "discord", &["token"][..]),
+        ("SLACK_BOT_TOKEN", "slack", &["botToken"][..]),
+        ("SLACK_APP_TOKEN", "slack", &["appToken"][..]),
+        ("MATRIX_ACCESS_TOKEN", "matrix", &["accessToken"][..]),
+        ("MATTERMOST_BOT_TOKEN", "mattermost", &["botToken"][..]),
+        ("MSTEAMS_BOT_TOKEN", "msteams", &["botToken"][..]),
+        ("TWITCH_BOT_TOKEN", "twitch", &["token"][..]),
+        ("NOSTR_NSEC", "nostr", &["nsec"][..]),
+        ("BLUEBUBBLES_PASSWORD", "bluebubbles", &["password"][..]),
     ] {
-        if let Some(raw) = config.pointer(pointer)
-            && let Some(token) = resolve_openclaw_secret(raw, &env_map, plan, pointer)
-        {
-            secret_candidates.insert("TELEGRAM_BOT_TOKEN".to_owned(), token);
-        }
-    }
-    for (key_name, pointers) in [
-        (
-            "DISCORD_BOT_TOKEN",
-            vec![
-                "/channels/discord/token",
-                "/channels/discord/accounts/default/token",
-            ],
-        ),
-        (
-            "SLACK_BOT_TOKEN",
-            vec![
-                "/channels/slack/botToken",
-                "/channels/slack/accounts/default/botToken",
-            ],
-        ),
-        (
-            "SLACK_APP_TOKEN",
-            vec![
-                "/channels/slack/appToken",
-                "/channels/slack/accounts/default/appToken",
-            ],
-        ),
-        (
-            "MATRIX_ACCESS_TOKEN",
-            vec![
-                "/channels/matrix/accessToken",
-                "/channels/matrix/accounts/default/accessToken",
-            ],
-        ),
-        (
-            "MATTERMOST_BOT_TOKEN",
-            vec![
-                "/channels/mattermost/botToken",
-                "/channels/mattermost/accounts/default/botToken",
-            ],
-        ),
-    ] {
-        if let Some(raw) = pointers.iter().find_map(|pointer| config.pointer(pointer))
-            && let Some(token) = resolve_openclaw_secret(raw, &env_map, plan, key_name)
+        if let Some(raw) = openclaw_channel_field(&config, channel, fields)
+            && let Some(token) = resolve_openclaw_secret(
+                raw,
+                &env_map,
+                plan,
+                &format!("channels.{channel}.{}", fields[0]),
+            )
         {
             secret_candidates.insert(key_name.to_owned(), token);
+        }
+    }
+    for (provider, key_name) in [
+        ("elevenlabs", "ELEVENLABS_API_KEY"),
+        ("openai", "VOICE_TOOLS_OPENAI_KEY"),
+    ] {
+        if let Some(raw) = openclaw_tts_provider_block(&config, provider)
+            .and_then(|block| block.get("apiKey").or_else(|| block.get("api_key")))
+            && let Some(api_key) = resolve_openclaw_secret(
+                raw,
+                &env_map,
+                plan,
+                &format!("messages.tts.providers.{provider}.apiKey"),
+            )
+        {
+            secret_candidates.insert(key_name.to_owned(), api_key);
         }
     }
     for (key_name, pointer) in [
@@ -1398,8 +1739,9 @@ fn build_openclaw(plan: &mut ImportPlan, args: &AgentImportArgs) -> Result<()> {
             secret_candidates.entry(key_name).or_insert(credential);
         }
     }
+    plan.env_values = messaging_env;
     if args.migrate_secrets {
-        plan.env_values = secret_candidates;
+        plan.env_values.extend(secret_candidates);
     } else if !secret_candidates.is_empty() {
         plan.warnings.push(format!(
             "{} API key/token candidate(s) were not imported (pass --migrate-secrets to copy allowlisted ones)",
@@ -2081,6 +2423,21 @@ pub(crate) fn print_preview(plan: &ImportPlan) {
     if let Some((provider, model)) = &plan.model {
         println!("  \u{2713} model: {provider}/{model}");
     }
+    for provider in &plan.custom_providers {
+        let name = provider
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let base_url = provider
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let api_mode = provider
+            .get("api_mode")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        println!("  \u{2713} custom provider: {name} ({base_url}, {api_mode})");
+    }
     for (key, value) in &plan.config_updates {
         if !matches!(value, Value::String(text) if text.is_empty()) {
             println!("  \u{2713} config: {key} = {}", compact_value(value));
@@ -2091,6 +2448,15 @@ pub(crate) fn print_preview(plan: &ImportPlan) {
     }
     for skill in &plan.skills {
         println!("  \u{2713} skill: {}", skill.name);
+    }
+    if let Some(source) = &plan.tts_assets {
+        let count = tts_asset_files(source).len();
+        if count > 0 {
+            println!("  \u{2713} TTS assets: {count} file(s)");
+        }
+    }
+    for relative in plan.archive_entries.keys() {
+        println!("  \u{25c6} archive: {relative}");
     }
     for routine in &plan.routines {
         println!(
@@ -2242,11 +2608,192 @@ fn digest_skill_source(source: &SkillSource) -> Option<String> {
     }
 }
 
+/// Merge OpenClaw's custom provider catalog into `custom_providers:` (legacy list shape),
+/// replacing same-name entries only with `--overwrite`.
+fn merge_custom_providers(
+    updated: &str,
+    providers: &[Value],
+    overwrite: bool,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
+    if providers.is_empty() {
+        return Ok(updated.to_owned());
+    }
+    let parsed = hermes_config::document::parse_document(updated).unwrap_or(Value::Null);
+    let mut list: Vec<Value> = match parsed.get("custom_providers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            warnings.push(
+                "existing custom_providers is not a list; custom provider catalog not imported"
+                    .to_owned(),
+            );
+            return Ok(updated.to_owned());
+        }
+    };
+    let mut changed = false;
+    for incoming in providers {
+        let Some(name) = incoming.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let position = list.iter().position(|entry| {
+            entry
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+        });
+        match position {
+            Some(index) if overwrite => {
+                list[index] = incoming.clone();
+                changed = true;
+            }
+            Some(_) => warnings.push(format!(
+                "custom provider '{name}' already exists; kept (use --overwrite to replace)"
+            )),
+            None => {
+                list.push(incoming.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(updated.to_owned());
+    }
+    hermes_config::document::set_text(updated, "custom_providers", &Value::Array(list), false)
+}
+
+const TTS_ASSET_IGNORE_DIRS: [&str; 3] = [".venv", "generated", "__pycache__"];
+
+fn collect_asset_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if TTS_ASSET_IGNORE_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            collect_asset_files(root, &path, files);
+        } else if kind.is_file()
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            files.push((relative.to_path_buf(), path));
+        }
+    }
+}
+
+fn tts_asset_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut files = Vec::new();
+    collect_asset_files(root, root, &mut files);
+    files.sort();
+    files
+}
+
+/// Copy workspace TTS assets into `<root>/tts/`, skipping ignored build dirs and preserving
+/// conflicting files unless `--overwrite`.
+fn apply_tts_assets(
+    root: &Path,
+    source: &Path,
+    overwrite: bool,
+    warnings: &mut Vec<String>,
+) -> Result<usize> {
+    let mut copied = 0usize;
+    for (relative, path) in tts_asset_files(source) {
+        let destination = root.join("tts").join(&relative);
+        if let Ok(metadata) = fs::symlink_metadata(&destination) {
+            if metadata.file_type().is_symlink() && !overwrite {
+                warnings.push(format!(
+                    "TTS asset '{}' already exists; kept (use --overwrite to replace)",
+                    relative.to_string_lossy().replace('\\', "/")
+                ));
+                continue;
+            }
+            if metadata.is_file() && fs::read(&destination).ok() == fs::read(&path).ok() {
+                continue;
+            }
+            if !overwrite {
+                warnings.push(format!(
+                    "TTS asset '{}' already exists; kept (use --overwrite to replace)",
+                    relative.to_string_lossy().replace('\\', "/")
+                ));
+                continue;
+            }
+            if metadata.is_dir() {
+                hermes_config::profile_remove::remove_tree(&destination)?;
+            }
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&path, &destination)
+            .with_context(|| format!("copy TTS asset {}", path.display()))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn write_openclaw_archives(
+    root: &Path,
+    plan: &ImportPlan,
+    warnings: &mut Vec<String>,
+) -> Result<usize> {
+    if plan.archive_entries.is_empty() {
+        return Ok(0);
+    }
+    let stamp = plan
+        .archive_stamp
+        .clone()
+        .unwrap_or_else(|| chrono::Local::now().format("%Y%m%dT%H%M%S").to_string());
+    let base = root
+        .join("migration")
+        .join("openclaw")
+        .join(stamp)
+        .join("archive");
+    let mut written = 0usize;
+    for (relative, payload) in &plan.archive_entries {
+        let Some(relative_path) = safe_relative_path(relative) else {
+            warnings.push(format!("skipped unsafe archive path '{relative}'"));
+            continue;
+        };
+        let target = base.join(relative_path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match payload {
+            ArchivePayload::Text(text) => {
+                fs::write(&target, text)
+                    .with_context(|| format!("write archive {}", target.display()))?;
+            }
+            ArchivePayload::File(source) => {
+                if let Err(error) = fs::copy(source, &target) {
+                    warnings.push(format!(
+                        "could not archive '{}': {error}",
+                        display_home_path(source)
+                    ));
+                    continue;
+                }
+            }
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
 fn apply_plan_with_sync(
     root: &Path,
     plan: &ImportPlan,
     overwrite: bool,
-    sync_skill_digests: Option<&BTreeMap<String, String>>,
+    sync_skill_digests: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<()> {
     fs::create_dir_all(root)?;
     let mut warnings = Vec::new();
@@ -2277,8 +2824,12 @@ fn apply_plan_with_sync(
             .join(format!("{}-imports", plan.agent))
             .join(&skill.name);
         let refresh_imported = sync_skill_digests.is_some_and(|recorded| {
-            recorded.get(&skill.name).is_some_and(|old| {
-                digest_skill_tree(&destination).is_some_and(|current| current == *old)
+            recorded.get(&skill.name).is_some_and(|old| match old {
+                Some(old_digest) => {
+                    digest_skill_tree(&destination).is_some_and(|current| current == *old_digest)
+                }
+                // A pre-digest manifest trusted skills listed in `imported_skills`.
+                None => true,
             })
         });
         if destination.exists() && !overwrite && !refresh_imported {
@@ -2358,6 +2909,10 @@ fn apply_plan_with_sync(
             false,
         )?;
     }
+    if !plan.custom_providers.is_empty() {
+        updated =
+            merge_custom_providers(&updated, &plan.custom_providers, overwrite, &mut warnings)?;
+    }
     if !plan.mcp_servers.is_empty() {
         let parsed = hermes_config::document::parse_document(&updated).unwrap_or(Value::Null);
         let mut mcp = parsed
@@ -2422,29 +2977,42 @@ fn apply_plan_with_sync(
                 .and_then(Value::as_str)
                 == Some(source.as_str());
             if same_source && let Some(previous) = previous {
-                for name in previous
-                    .get("imported_skills")
+                let previous_skills = previous.get("imported_skills");
+                let previous_names: Vec<&str> = previous_skills
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                {
+                    .chain(
+                        previous_skills
+                            .and_then(Value::as_object)
+                            .into_iter()
+                            .flat_map(|map| map.keys())
+                            .map(String::as_str),
+                    )
+                    .collect();
+                for name in previous_names {
                     if !imported_skills.iter().any(|existing| existing == name) {
                         imported_skills.push(name.to_owned());
                     }
                 }
-                for (name, digest) in previous
+                let previous_digests = previous
                     .get("skill_digests")
                     .and_then(Value::as_object)
                     .into_iter()
                     .flat_map(|map| map.iter())
-                    .filter_map(|(name, value)| {
-                        value
-                            .as_str()
-                            .map(|digest| (name.clone(), digest.to_owned()))
-                    })
-                {
-                    imported_skill_digests.entry(name).or_insert(digest);
+                    .chain(
+                        previous_skills
+                            .and_then(Value::as_object)
+                            .into_iter()
+                            .flat_map(|map| map.iter()),
+                    );
+                for (name, value) in previous_digests {
+                    if let Some(digest) = value.as_str()
+                        && !imported_skill_digests.contains_key(name)
+                    {
+                        imported_skill_digests.insert(name.clone(), digest.to_owned());
+                    }
                 }
             }
             let skill_digests: Map<String, Value> = imported_skill_digests
@@ -2520,6 +3088,11 @@ fn apply_plan_with_sync(
             ));
         }
     }
+    let tts_copied = match &plan.tts_assets {
+        Some(source) => apply_tts_assets(root, source, overwrite, &mut warnings)?,
+        None => 0,
+    };
+    let archived = write_openclaw_archives(root, plan, &mut warnings)?;
     println!(
         "\u{2713} Imported {} setup into {} ({} memory, {} user, {} MCP server(s), {} skill(s))",
         plan.label,
@@ -2529,6 +3102,12 @@ fn apply_plan_with_sync(
         plan.mcp_servers.len(),
         imported_skills.len()
     );
+    if tts_copied > 0 {
+        println!("  \u{2713} Copied {tts_copied} TTS asset(s)");
+    }
+    if archived > 0 {
+        println!("  \u{25c6} Archived {archived} OpenClaw item(s) for manual review");
+    }
     for warning in warnings {
         println!("  \u{26a0} {warning}");
     }
@@ -2546,13 +3125,83 @@ pub(crate) fn apply_plan_sync(
     root: &Path,
     plan: &ImportPlan,
     overwrite: bool,
-    previous_skill_digests: &BTreeMap<String, String>,
+    previous_skill_digests: &BTreeMap<String, Option<String>>,
 ) -> Result<()> {
     apply_plan_with_sync(root, plan, overwrite, Some(previous_skill_digests))
 }
 
+fn multiple_sources_message(found: &[(&'static ImportSource, PathBuf)]) -> String {
+    format!(
+        "Found: {}. Choose one: hermes import-agent <agent>",
+        found
+            .iter()
+            .map(|(source, _)| format!("{} ({})", source.label, source.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn detected_source_rows(found: &[(&'static ImportSource, PathBuf)]) -> Vec<String> {
+    found
+        .iter()
+        .map(|(source, path)| {
+            format!(
+                "{} ({} \u{2014} {})",
+                source.label,
+                source.name,
+                display_home_path(path)
+            )
+        })
+        .collect()
+}
+
+/// Interactive picker used by bare `hermes import-agent` when several sources were detected.
+/// Takes the injectable console seam so tests exercise the prompt without a TTY.
+pub(crate) fn choose_detected_source(
+    found: &[(&'static ImportSource, PathBuf)],
+    console: &mut crate::prompt::Console<'_>,
+) -> Option<&'static ImportSource> {
+    if found.is_empty() {
+        return None;
+    }
+    let rows = detected_source_rows(found);
+    let index = console.choose("Which agent should Hermes import from?", &rows, 0)?;
+    found.get(index).map(|(source, _)| *source)
+}
+
+/// Interactive auto-detect flow with an injected source list and console (`Console::from_parts`
+/// in tests); non-interactive sessions report the candidates instead of prompting.
+pub(crate) fn run_import_agent_with_console(
+    root: &Path,
+    agent: Option<&str>,
+    args: AgentImportArgs,
+    found: &[(&'static ImportSource, PathBuf)],
+    console: &mut crate::prompt::Console<'_>,
+    interactive: bool,
+) -> Result<i32> {
+    if let Some(agent) = agent {
+        return run_named(root, agent, args);
+    }
+    if found.is_empty() {
+        println!(
+            "{}",
+            crate::migrate_agent_setup::detected_or_empty_message_for(&[])
+        );
+        return Ok(1);
+    }
+    if found.len() > 1 {
+        if interactive && let Some(source) = choose_detected_source(found, console) {
+            return run_named(root, source.name, args);
+        }
+        println!("{}", multiple_sources_message(found));
+        return Ok(1);
+    }
+    run_named(root, found[0].0.name, args)
+}
+
 /// `hermes import-agent [<agent>]`: the plugin command spelled directly. Without an explicit
-/// agent, one detected source is selected; zero or several sources report the candidates.
+/// agent, one detected source is selected; several sources prompt on a TTY (or report the
+/// candidates non-interactively); zero sources report the candidates.
 pub fn run_import_agent(root: &Path, agent: Option<&str>, args: AgentImportArgs) -> Result<i32> {
     if let Some(agent) = agent {
         return run_named(root, agent, args);
@@ -2565,15 +3214,12 @@ pub fn run_import_agent(root: &Path, agent: Option<&str>, args: AgentImportArgs)
         );
         return Ok(1);
     }
+    if found.len() > 1 && !is_noninteractive() {
+        let mut console = crate::prompt::Console::stdio();
+        return run_import_agent_with_console(root, None, args, &found, &mut console, true);
+    }
     if found.len() > 1 {
-        println!(
-            "Found: {}. Choose one: hermes import-agent <agent>",
-            found
-                .iter()
-                .map(|(source, _)| format!("{} ({})", source.label, source.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        println!("{}", multiple_sources_message(&found));
         return Ok(1);
     }
     run_named(root, found[0].0.name, args)
@@ -2593,6 +3239,19 @@ pub fn run_named(root: &Path, agent: &str, args: AgentImportArgs) -> Result<i32>
     if !confirm_apply(&args) {
         println!("Import cancelled.");
         return Ok(0);
+    }
+    if plan.agent == "openclaw" && !args.no_backup && root.is_dir() {
+        match crate::backup_cmd::create_pre_migration_backup(root)? {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                println!("Pre-migration backup: {}", path.display());
+                println!("Restore with: hermes import {name}");
+            }
+            None => println!("Pre-migration backup was not created (nothing to back up)."),
+        }
     }
     apply_plan(root, &plan, args.overwrite)?;
     Ok(0)
@@ -2656,6 +3315,70 @@ mod tests {
     }
 
     #[test]
+    fn multiple_detected_sources_prompt_uses_injectable_console() {
+        let found = vec![
+            (&IMPORT_SOURCES[1], PathBuf::from("/home/user/.claude")),
+            (&IMPORT_SOURCES[3], PathBuf::from("/home/user/.cursor")),
+        ];
+        let mut output = Vec::new();
+        {
+            let mut console = crate::prompt::Console::from_parts(
+                Box::new(std::io::Cursor::new(b"9\n2\n".as_slice())),
+                Box::new(&mut output),
+            );
+            let picked = choose_detected_source(&found, &mut console).unwrap();
+            assert_eq!(picked.name, "cursor");
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("Which agent should Hermes import from?"),
+            "{text}"
+        );
+        assert!(text.contains("1. Claude Code (claude-code"), "{text}");
+        assert!(text.contains("2. Cursor (cursor"), "{text}");
+        assert!(text.contains("Please enter 1-2"), "{text}");
+
+        let mut output = Vec::new();
+        {
+            let mut console = crate::prompt::Console::from_parts(
+                Box::new(std::io::Cursor::new(b"".as_slice())),
+                Box::new(&mut output),
+            );
+            assert!(choose_detected_source(&found, &mut console).is_none());
+        }
+    }
+
+    #[test]
+    fn custom_provider_entries_normalize_api_modes() {
+        assert_eq!(openclaw_api_mode("openai-responses"), "chat_completions");
+        assert_eq!(
+            openclaw_api_mode("anthropic-messages"),
+            "anthropic_messages"
+        );
+        let entry = openclaw_custom_provider(
+            "acme",
+            &json!({"baseUrl": "https://acme.test/v1", "apiType": "anthropic"}),
+        )
+        .unwrap();
+        assert_eq!(
+            entry,
+            json!({
+                "name": "acme",
+                "base_url": "https://acme.test/v1",
+                "api_key": "",
+                "api_mode": "anthropic_messages",
+            })
+        );
+        assert!(
+            openclaw_custom_provider(
+                "openrouter",
+                &json!({"baseUrl": "https://openrouter.ai/api/v1"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn openbot_injected_store_maps_agents_routines_and_chat_notice() {
         use crate::migrate_openbot_db::{OpenBotAgent, OpenBotDbState, OpenBotRoutine};
 
@@ -2696,6 +3419,7 @@ mod tests {
             migrate_secrets: false,
             activate_routines: true,
             bots: Vec::new(),
+            no_backup: true,
         };
         let mut plan = ImportPlan::new("openbot", "OpenBot", temp.path().to_path_buf());
         build_openbot_with_store(&mut plan, &args, &store).unwrap();

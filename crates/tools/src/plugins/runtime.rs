@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use async_trait::async_trait;
 use hermes_runtime::TurnHooks;
 
 use super::host::{PluginHost, attach_host_to_tools};
@@ -116,5 +117,21 @@ impl ProfileHookRuntime {
         if let Some(host) = &self.plugin_host {
             host.shutdown().await;
         }
+    }
+}
+
+/// The whole runtime behaves as one [`TurnHooks`] chain (plugin host then shell hooks), so
+/// hosts can attach it directly as an auxiliary-call observer or generic hook dispatcher.
+#[async_trait]
+impl TurnHooks for ProfileHookRuntime {
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        ProfileHookRuntime::invoke_hook(self, name, payload).await
+    }
+
+    async fn apply_middleware(&self, kind: &str, mut payload: Value) -> Value {
+        for layer in self.turn_hook_layers() {
+            payload = layer.apply_middleware(kind, payload).await;
+        }
+        payload
     }
 }

@@ -76,10 +76,24 @@ New module `crates/runtime/src/reliability/`:
 - Keeps existing tool preparation/approval/execution order; only validated `ModelReply::ToolCalls`
   batches reach `prepare_tools` / `execute_tools`.
 
+### Remaining-host policy entry points and reasoning storage redaction
+
+- CLI `run_one_turn` (chat/one-shot/interactive turns), CLI cron runs, gateway API-server
+  buffered/streamed/session chat/Responses/`/v1/runs`, and gateway background review now call
+  `run_turn_with_policy` / `run_turn_steered_with_policy` with `ReliabilityPolicy::legacy()`
+  plus the profile's storage-boundary reasoning redactor
+  (`hermes_tools::redact::reasoning_redactor_for_profile`, gated by `security.redact_secrets`).
+  The RPC profile backend attaches the same redactor to its configured policy. Ladder behavior
+  on those hosts is otherwise unchanged (legacy compatibility), so only opt-in RPC turns schedule
+  runtime empty retries. Unsigned reasoning mirrors are redacted before commit; signed/opaque
+  replay blobs stay byte-exact.
+
 ### CLI, RPC and config wiring
 
 - `crates/cli/src/context_cmd.rs` now computes categories/grid/table/summary through the shared
   runtime context module while keeping the CLI `/context [all]` detail rows and output shape.
+  Interactive `/context` also projects the live prompt-cache host window through the shared
+  `render_prompt_cache_line` renderer when a cache window is known.
 - `crates/rpc/src/server.rs` `session.stats` now reports `context_used`, `context_percent`,
   `context_estimated`, `context_breakdown` and `context_budget` derived from live/stored
   transcript and model/compression config; existing required fields remain present.
@@ -94,7 +108,9 @@ New module `crates/runtime/src/reliability/`:
 ## Tests
 
 - `crates/runtime/tests/reliability.rs` (fake `Model`, in-memory `Session`, record-only
-  `ToolDispatcher`, `ManualClock`; no wall-clock sleeps): repetition stop-path discard vs
+  `ToolDispatcher`, `ManualClock`; no wall-clock sleeps): injected reasoning redactor masks
+  unsigned mirrors and preserves signed/encrypted carrier bytes, verbatim without a redactor;
+  repetition stop-path discard vs
   asked-for repeat delivery, text continuation stitching and durable-row cleanliness, fourth
   truncation ceiling, thinking/repetition truncation abort, prompt-filled-window stop,
   truncated tool-call cap boosts and non-execution, retry-then-valid-call execution, empty
@@ -117,18 +133,21 @@ New module `crates/runtime/src/reliability/`:
   ladder are available to generic/scripted models and future adapters, with shared helpers so
   copy and arithmetic cannot drift. Moving every adapter to return `Truncated` instead of
   resolving recovery internally is deliberately not done in this slice.
-- Existing CLI `run_one_turn` / gateway API-server / background-review call sites continue to
-  use legacy `run_turn` behavior (provider thinking nudges and truncation recovery are
-  unchanged); only the RPC profile backend opts into runtime empty-retry configuration. Wiring
-  the remaining hosts to `run_turn_*_with_policy` is a follow-up. Background review now carries
-  detached in-memory compaction state/policy without changing its turn-loop reliability policy.
+- CLI/Gateway/background-review hosts now enter the shared policy entry points with
+  `ReliabilityPolicy::legacy()` defaults plus the profile reasoning redactor; only the RPC profile
+  backend opts into runtime empty-retry configuration. Moving those hosts to full upstream
+  ladders (enabled empty retries/truncation policies) remains a follow-up. Background review
+  carries detached in-memory compaction state/policy without changing its turn-loop reliability
+  policy.
 - The empty-retry fallback-provider chain and `(empty)` sentinel commit from upstream are not
   ported; the runtime still returns `TurnError::Empty` after the bounded ladder, matching the
   gateway's existing `empty_response_exhausted` mapping.
 - Deterministic-empty cost estimation uses the bundled pricing snapshot via the model's
   `billing_route`; unknown pricing fails open to the default budget.
-- Context breakdown has no provider-cache clock line or `/context all` skill-file IO changes;
-  RPC stats use local estimates because provider prompt anchors are not persisted per session.
+- CLI `/context` renders the provider-cache clock line from the live prompt-cache host window;
+  `/context all` skill-file IO still uses `SkillsTool::view` (not upstream's scanned skill-path
+  map). RPC stats use local estimates because provider prompt anchors are not persisted per
+  session; context-file lines are not printed by CLI `/context`.
 - `/context` and `/usage` CLI output shape is preserved; no new root-level files or
   `PORT_SPEC` edits.
 
@@ -145,9 +164,14 @@ Added:
 - `crates/runtime/tests/reliability.rs`
 - `docs/parity/AGENT_RELIABILITY_PARITY.md`
 
-Modified: `crates/contracts/src/lib.rs`, `crates/runtime/src/lib.rs`,
-`crates/runtime/src/compaction.rs`, `crates/providers/src/model/{repetition,truncation,responses}.rs`,
-`crates/config/src/model.rs`, `crates/cli/src/context_cmd.rs`,
+Modified: `crates/contracts/src/{lib,reasoning}.rs`, `crates/runtime/src/lib.rs`,
+`crates/runtime/src/reliability/mod.rs`, `crates/runtime/tests/reliability.rs`,
+`crates/runtime/src/compaction.rs`,
+`crates/providers/src/model/{repetition,truncation,responses}.rs`,
+`crates/config/src/model.rs`, `crates/tools/src/redact.rs`,
+`crates/cli/src/{context_cmd,interactive,main,cron_run}.rs`,
+`crates/gateway/src/background_review.rs`,
+`crates/gateway/src/api_server/{mod,responses,runs,sessions}.rs`,
 `crates/rpc/src/{server,backend}.rs`.
 
 Moved/deleted: none at repository level (the provider repetition implementation moved into the

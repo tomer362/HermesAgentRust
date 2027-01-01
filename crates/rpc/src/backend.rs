@@ -263,6 +263,14 @@ pub trait TurnRunner: Send + Sync {
         Vec::new()
     }
 
+    /// Observer for `pre_auxiliary_call` / `post_auxiliary_call` on auxiliary LLM calls, when
+    /// the profile's plugin/shell hook runtime is already loaded.
+    fn auxiliary_call_observer(
+        &self,
+    ) -> Option<Arc<dyn hermes_runtime::auxiliary_hooks::AuxiliaryCallObserver>> {
+        None
+    }
+
     /// Run one bounded manual context compression (`session.compress`).
     async fn compress(
         &self,
@@ -506,6 +514,16 @@ impl TurnRunner for ProfileBackend {
 
     async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
         self.hook_runtime().await.invoke_hook(name, payload).await
+    }
+
+    fn auxiliary_call_observer(
+        &self,
+    ) -> Option<Arc<dyn hermes_runtime::auxiliary_hooks::AuxiliaryCallObserver>> {
+        let runtime = self.hook_runtime.get()?;
+        let hooks: Arc<dyn hermes_runtime::TurnHooks> = runtime.clone();
+        Some(Arc::new(
+            hermes_runtime::auxiliary_hooks::TurnHooksAuxiliaryObserver::new(hooks),
+        ))
     }
 
     fn process_list(&self, session_id: &str) -> Option<Value> {
@@ -1492,7 +1510,10 @@ impl ProfileBackend {
                 ..hermes_runtime::reliability::EmptyResponsePolicy::upstream()
             },
             ..ReliabilityPolicy::default()
-        };
+        }
+        .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(
+            &self.profile_root,
+        ));
         if let Some(prompt) = request.prompts.as_ref() {
             mcp_context.set_clarify(Arc::new(ClientClarifyPrompt {
                 prompt: Arc::clone(prompt),

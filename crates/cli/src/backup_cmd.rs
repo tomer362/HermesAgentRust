@@ -514,6 +514,8 @@ pub(crate) const IMPORT_SKIP_NAMES: [&str; 7] = [
     "gateway.sock.path",
 ];
 const BACKUP_PREFIX: &str = "hermes-backup-";
+const PRE_MIGRATION_PREFIX: &str = "pre-migration-";
+const PRE_MIGRATION_DEFAULT_KEEP: usize = 5;
 
 pub(crate) fn should_exclude(relative: &Path) -> bool {
     let parts: Vec<String> = relative
@@ -769,7 +771,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn prune_default_zips(directory: &Path, keep: usize) -> Result<usize> {
+fn prune_prefixed_zips(directory: &Path, prefix: &str, keep: usize) -> Result<usize> {
     if keep == 0 {
         return Ok(0);
     }
@@ -781,8 +783,10 @@ fn prune_default_zips(directory: &Path, keep: usize) -> Result<usize> {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| {
-                        name.starts_with(BACKUP_PREFIX)
-                            && name.to_ascii_lowercase().ends_with(".zip")
+                        let lower = name.to_ascii_lowercase();
+                        name.starts_with(prefix)
+                            && lower.ends_with(".zip")
+                            && !lower.ends_with(".incomplete.zip")
                     })
         })
         .collect();
@@ -792,6 +796,46 @@ fn prune_default_zips(directory: &Path, keep: usize) -> Result<usize> {
         fs::remove_file(&path).with_context(|| format!("prune {}", path.display()))?;
     }
     Ok(excess)
+}
+
+fn prune_default_zips(directory: &Path, keep: usize) -> Result<usize> {
+    prune_prefixed_zips(directory, BACKUP_PREFIX, keep)
+}
+
+/// Create a full pre-migration backup under `<root>/backups/pre-migration-<timestamp>.zip` and
+/// prune older same-prefix archives beyond `keep`. Returns `None` when the profile has nothing
+/// to back up. The archive has the same manifest layout as `hermes backup`, so `hermes import`
+/// restores it.
+pub(crate) fn create_pre_migration_backup(root: &Path) -> Result<Option<PathBuf>> {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
+    create_pre_migration_backup_at(root, &timestamp, PRE_MIGRATION_DEFAULT_KEEP)
+}
+
+/// Deterministic-timestamp variant used by tests and injectable callers.
+pub(crate) fn create_pre_migration_backup_at(
+    root: &Path,
+    timestamp: &str,
+    keep: usize,
+) -> Result<Option<PathBuf>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let backup_dir = root.join("backups");
+    fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("create backup directory {}", backup_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
+    }
+    let _lock = BackupLock::acquire(root)?;
+    let out_path = backup_dir.join(format!("{PRE_MIGRATION_PREFIX}{timestamp}.zip"));
+    let Some(built) = build_full_archive(root, &out_path, &[])? else {
+        return Ok(None);
+    };
+    atomic_write(&out_path, &built.archive, Some(0o600))?;
+    prune_prefixed_zips(&backup_dir, PRE_MIGRATION_PREFIX, keep)?;
+    Ok(Some(out_path))
 }
 
 /// Built in-memory full backup archive (manifest + ZIP bytes).
@@ -1367,6 +1411,64 @@ mod tests {
                 .to_string()
                 .contains("another Hermes backup is already running"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn pre_migration_backup_is_prefixed_pruned_and_isolated_from_other_backups() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::write(root.join("config.yaml"), "model: {}\n").unwrap();
+        let backups = root.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        fs::write(backups.join("pre-update-2020-01-01-000000.zip"), b"update").unwrap();
+        fs::write(backups.join("handmade.zip"), b"keep").unwrap();
+
+        let first = create_pre_migration_backup_at(root, "2026-01-01-000000", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.file_name().unwrap().to_string_lossy(),
+            "pre-migration-2026-01-01-000000.zip"
+        );
+        let archive = fs::read(&first).unwrap();
+        assert_eq!(&archive[..2], b"PK");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&backups).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        let second = create_pre_migration_backup_at(root, "2026-01-02-000000", 1)
+            .unwrap()
+            .unwrap();
+        assert!(second.is_file());
+        assert!(!first.exists());
+        assert!(backups.join("pre-update-2020-01-01-000000.zip").is_file());
+        assert!(backups.join("handmade.zip").is_file());
+    }
+
+    #[test]
+    fn pre_migration_backup_returns_none_without_a_profile_or_state() {
+        let temporary = tempfile::tempdir().unwrap();
+        assert!(
+            create_pre_migration_backup_at(&temporary.path().join("missing"), "ts", 5)
+                .unwrap()
+                .is_none()
+        );
+        let empty = temporary.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(
+            create_pre_migration_backup_at(&empty, "ts", 5)
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -1462,7 +1462,26 @@ async fn run_turn_core(
             persist_guard(session, &guard, &mut saved_guard).await?;
         }
         match outcome {
-            ModelStep::Text(response, reasoning) => {
+            ModelStep::Text(mut response, reasoning) => {
+                if let Some(hooks) = hooks
+                    && !response.is_empty()
+                {
+                    let payload = serde_json::json!({
+                        "response_text": response,
+                        "session_id": session.id().as_str(),
+                        "model": serde_json::Value::Null,
+                        "platform": "native",
+                    });
+                    let results = hooks.invoke_hook("transform_llm_output", payload).await;
+                    if let Some(rewrite) = results.iter().find_map(|value| {
+                        value
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                    }) {
+                        response = rewrite;
+                    }
+                }
                 // Verify-on-stop: when the model stops right after editing code without fresh
                 // passing verification evidence, append the candidate answer plus a synthetic
                 // user nudge to the next request and continue the turn. Bounded by the host's
@@ -1482,7 +1501,7 @@ async fn run_turn_core(
                 }
                 let message = Message::Assistant {
                     content: response.clone(),
-                    reasoning,
+                    reasoning: policy.redact_reasoning(reasoning),
                 };
                 session
                     .append(std::slice::from_ref(&message))
@@ -1568,7 +1587,7 @@ async fn run_turn_core(
                 let intent = Message::AssistantToolCalls {
                     calls: calls.clone(),
                     content,
-                    reasoning,
+                    reasoning: policy.redact_reasoning(reasoning),
                 };
                 let calls = prepare_tools(calls, tools)?;
                 session

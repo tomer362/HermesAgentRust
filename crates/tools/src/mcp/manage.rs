@@ -177,6 +177,19 @@ pub fn parse_entry_config(
     entry: &Value,
     connect_timeout: Option<f64>,
 ) -> Result<ServerConfig, String> {
+    parse_entry_config_with_env(profile_root, name, entry, connect_timeout, &BTreeMap::new())
+}
+
+/// Parse one server entry into a resolved [`ServerConfig`] using the profile `.env`, with
+/// optional caller-supplied credential overrides (card install / ephemeral probe values) taking
+/// precedence over the profile environment.
+pub fn parse_entry_config_with_env(
+    profile_root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<ServerConfig, String> {
     let mut rendered_entry = entry.clone();
     if let Some(timeout) = connect_timeout {
         rendered_entry["connect_timeout"] = json!(timeout);
@@ -190,7 +203,13 @@ pub fn parse_entry_config(
     let mut parsed = parse_servers_with_profile(
         Some(profile_root),
         &source,
-        &|key| env.resolve(key, |var| std::env::var(var).ok()),
+        &|key| {
+            extra_env
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| env.resolve(key, |var| std::env::var(var).ok()))
+        },
         None,
     )?;
     let mut config = parsed
@@ -198,6 +217,57 @@ pub fn parse_entry_config(
         .ok_or_else(|| format!("MCP server '{name}' has an invalid config entry"))?;
     config.hermes_home = Some(profile_root.to_path_buf());
     Ok(config)
+}
+
+/// Validate and write one `mcp_servers.<name>` entry (overwriting an existing one). Used by
+/// catalog/card installs and OAuth config adoption after the security gate.
+pub fn save_server_entry(profile_root: &Path, raw_name: &str, entry: &Value) -> Result<(), String> {
+    let name = require_name(raw_name).map_err(|error| error.message)?;
+    if !entry.is_object() {
+        return Err(request_error(format!("Server '{name}': expected an object")).message);
+    }
+    let issues = crate::mcp::security::validate_mcp_server_entry(&name, entry);
+    if !issues.is_empty() {
+        return Err(format!(
+            "server '{name}' rejected: suspicious command/args configuration"
+        ));
+    }
+    write_entry(profile_root, &name, entry).map_err(|error| error.message)
+}
+
+/// Mark an existing HTTP server entry as `auth: oauth` after an interactive login succeeds.
+/// Returns whether the config was changed; refuses header-auth servers and leaves already-OAuth
+/// or malformed entries alone.
+pub fn adopt_oauth_auth(profile_root: &Path, raw_name: &str) -> Result<bool, String> {
+    let name = require_name(raw_name).map_err(|error| error.message)?;
+    let configured = configured_servers(profile_root);
+    let Some(entry) = configured.get(&name) else {
+        return Ok(false);
+    };
+    let Some(object) = entry.as_object() else {
+        return Err(format!("Server '{name}': expected an object"));
+    };
+    if object.get("auth").and_then(Value::as_str) == Some("oauth") {
+        return Ok(false);
+    }
+    if object
+        .get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|headers| !headers.is_empty())
+    {
+        return Err("this server uses header/API-key auth, not OAuth".to_owned());
+    }
+    if !object
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    let mut updated = object.clone();
+    updated.insert("auth".to_owned(), json!("oauth"));
+    save_server_entry(profile_root, &name, &Value::Object(updated))?;
+    Ok(true)
 }
 
 /// Resolve a catalog entry or built-in preset into an insert-only config block.

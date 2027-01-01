@@ -551,6 +551,9 @@ struct Repl {
     plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
     /// Plugin auxiliary-task registrations for read-time defaults/`inherit_from` resolution.
     plugin_tasks: Vec<hermes_config::auxiliary_task::PluginAuxiliaryTask>,
+    /// Turn-hook chain attached to the tool set (plugin + shell hooks); auxiliary LLM calls
+    /// observe `pre_auxiliary_call` / `post_auxiliary_call` through it.
+    aux_hooks: Option<Arc<dyn hermes_runtime::TurnHooks>>,
     /// External memory provider manager for session-boundary hooks and shutdown.
     memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
     /// Live background subagent registry for `/agents` and notice draining.
@@ -1309,12 +1312,18 @@ impl Repl {
     }
 
     fn auxiliary_task_client(&self, task: &str) -> AuxiliaryTaskClient {
-        AuxiliaryTaskClient::new(
+        let client = AuxiliaryTaskClient::new(
             self.root.clone(),
             Some(self.session.id().as_str().to_owned()),
             task,
         )
-        .with_plugin_tasks(self.plugin_tasks.clone())
+        .with_plugin_tasks(self.plugin_tasks.clone());
+        match &self.aux_hooks {
+            Some(hooks) => client.with_aux_hooks(Arc::new(
+                hermes_runtime::auxiliary_hooks::TurnHooksAuxiliaryObserver::new(Arc::clone(hooks)),
+            )),
+            None => client,
+        }
     }
 
     fn next_idle_wakeup(&self) -> Option<IdleWake> {
@@ -3911,6 +3920,18 @@ impl Repl {
             args.trim().to_lowercase().as_str(),
             "all" | "full" | "details"
         );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let prompt_cache = self.prompt_cache.as_ref().and_then(|host| {
+            let window = host.window(now)?;
+            hermes_providers::prompt_cache_lifecycle::clock::cache_window_payload(
+                Some(&window),
+                None,
+                false,
+                host.warming_disabled(),
+            )
+        });
         for line in crate::context_cmd::render(
             self.model.name(),
             &prompt,
@@ -3920,6 +3941,8 @@ impl Repl {
             limit,
             expanded,
             &self.root,
+            prompt_cache.as_ref(),
+            now,
         ) {
             say(self.json, &line);
         }
@@ -5836,6 +5859,7 @@ pub async fn run(setup: Setup) -> Result<()> {
     let session_yolo = Arc::new(AtomicBool::new(false));
     tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());
+    let aux_hooks = tools.turn_hook_handle();
     let checkpoints = tools.checkpoint_manager();
     if let Some(manager) = &checkpoints {
         manager.set_session_id(session.id().as_str());
@@ -5887,6 +5911,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         last_reply_at: None,
         plugin_host,
         plugin_tasks,
+        aux_hooks,
         memory_manager,
         subagents,
         pending_subagent_notices: VecDeque::new(),

@@ -135,6 +135,7 @@ fn plugins_show_reports_key_emits_and_settings() {
     assert!(text.contains("Emits: web_search"), "{text}");
     assert!(text.contains("Listens: before_turn"), "{text}");
     assert!(text.contains("Settings: 2"), "{text}");
+    assert!(text.contains("Runs in: Hermes process"), "{text}");
 
     let missing = cli(&state, &["show", "ghost"]);
     assert!(!missing.status.success());
@@ -143,6 +144,55 @@ fn plugins_show_reports_key_emits_and_settings() {
         "{}",
         stdout(&missing)
     );
+}
+
+#[test]
+fn plugins_show_reports_host_isolation_status_and_static_audit() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    seed_plugins(&profile);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  provider: test\n  default: some-model\nplugins:\n  isolation: host\n  enabled:\n    - demo-plugin\n    - host-ok\n    - host-bad\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(profile.join("plugins/host-ok")).unwrap();
+    std::fs::write(
+        profile.join("plugins/host-ok/plugin.yaml"),
+        "name: host-ok\nversion: 1.0.0\ndescription: Host ready\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("plugins/host-ok/__init__.py"),
+        "def register(ctx):\n    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(profile.join("plugins/host-bad")).unwrap();
+    std::fs::write(
+        profile.join("plugins/host-bad/plugin.yaml"),
+        "name: host-bad\nversion: 1.0.0\ndescription: In-process only\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("plugins/host-bad/__init__.py"),
+        "def register(ctx):\n    ctx.register_platform('demo', object())\n",
+    )
+    .unwrap();
+
+    let host_ready = stdout(&cli(&state, &["show", "host-ok"]));
+    assert!(
+        host_ready.contains(
+            "Runs in: plugin host \u{2014} runs in the plugin host (plugins.isolation: host)"
+        ),
+        "{host_ready}"
+    );
+    let refused = stdout(&cli(&state, &["show", "host-bad"]));
+    assert!(
+        refused.contains("Runs in: refused (plugins.isolation: host)"),
+        "{refused}"
+    );
+    assert!(refused.contains("ctx.register_platform()"), "{refused}");
 }
 
 #[test]

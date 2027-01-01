@@ -90,6 +90,33 @@ preserved.
   returns completed `reasoning` output items before messages. All are gated by
   `display.show_reasoning` / platform override read at turn preparation.
 
+### Storage-boundary redaction, stored-history TUI projection and gateway run events
+
+- `crates/contracts/src/reasoning.rs` adds `redact_reasoning_items`: copy-on-write redaction of
+  unsigned reasoning mirrors (`reasoning`/`reasoning_content`, unsigned `reasoning.text`/
+  `reasoning.summary`/`thinking` details and unsigned Responses summary-only items) while signed
+  or opaque entries (`signature`, `encrypted_content`, `data`) stay byte-exact.
+  `ReliabilityPolicy::reasoning_redactor` applies it before assistant rows and tool-intent rows
+  are appended to the session; CLI chat/one-shot/cron, gateway API-server/Responses/runs/session
+  chat and background review pass
+  `hermes_tools::redact::reasoning_redactor_for_profile` (gated by `security.redact_secrets` /
+  `HERMES_REDACT_SECRETS`, vault values always scrubbed), and the RPC profile backend attaches the
+  same redactor to its configured policy. Those hosts now enter the turn loop through
+  `run_turn_with_policy` / `run_turn_steered_with_policy` with legacy ladder defaults.
+- RPC `project_messages` forwards readable reasoning (`reasoning` field) on assistant rows,
+  including reasoning-only tool-call rows. The TUI parses stored `reasoning`, populates
+  `reasoning_by_entry` on create/resume/compress projections, and renders completed/stored blocks
+  clamped to 10 lines with upstream's
+  `... (N more lines — /reasoning full to show)` tail. `config.get reasoning` reports
+  `reasoning_full`; the TUI reads it on connect and handles `/reasoning full|all|clamp|collapse|
+  short` through `config.set reasoning` (RPC `slash.exec /reasoning show|hide|full|clamp` also
+  routes through `config.set`). Live streaming reasoning keeps all lines until completion.
+- Gateway `/v1/runs` emits a sequenced `reasoning.delta` event (`text` field) gated by the turn's
+  prepared `display.show_reasoning`; delta events no longer overwrite run `last_event`. The
+  embedded dashboard session chat stream (`/api/sessions/{id}/chat/stream`) emits the same
+  `reasoning.delta` SSE event, and `dashboard.js` renders it in a muted reasoning block above the
+  assistant message.
+
 ### Provider betas, signature recovery and Bedrock filtering
 
 - Anthropic Messages sends the upstream common betas
@@ -122,6 +149,17 @@ preserved.
 
 ## Tests
 
+- Extended `crates/runtime/tests/reliability.rs`: injected reasoning redactor masks unsigned
+  mirrors while preserving signed/encrypted blobs; no redactor leaves carriers verbatim.
+- Unit tests in `contracts::reasoning` (redaction copy-on-write/signed preservation/identity),
+  `tools::redact` (profile preference gate), `rpc::server::reasoning_projection_tests`
+  (`project_messages` reasoning forwarding/skipping opaque bytes).
+- Extended `crates/tui/tests/reasoning_display.rs`: stored-history reasoning projection + 10-line
+  clamp, persisted `reasoning_full` config, `/reasoning full|clamp` toggles.
+- Extended `crates/gateway/src/api_server/dashboard/chat_runtime_tests.rs`: dashboard chat SSE
+  and `/v1/runs` reasoning events (including display-off suppression) plus dashboard.js needle.
+- Extended `crates/rpc/tests/gateway.rs`: `config.get reasoning` `reasoning_full`, full/clamp
+  persistence and `slash.exec /reasoning clamp`.
 - New `crates/cli/tests/reasoning_display.rs`: streamed Chat Completions
   `reasoning_details` summary boundaries, durable replay mirror, CLI
   `show_reasoning` gating across plain/JSON, Responses streamed summary
@@ -168,15 +206,15 @@ preserved.
   commentary/`show_commentary` fallback routing and non-streaming Responses
   reasoning item replay into provider inputs are unchanged (provider inputs
   still skip reasoning items).
-- Storage-boundary redaction of unsigned reasoning mirrors
-  (`security.redact_secrets`) is not added in this slice; signed/opaque bytes
-  are preserved as before.
-- TUI shows live/completed reasoning deltas; stored-history reasoning is not
-  projected from RPC snapshots, and `reasoning_full` clamping is a config/RPC
-  toggle only (no 10-line recap clamp in the ratatui transcript).
-- Gateway `/v1/runs` and the embedded dashboard WebSocket ignore the reasoning
-  event channel; chat completions, Responses, RPC/TUI and CLI surfaces render
-  it.
+- Storage-boundary redaction is wired at the turn-loop commit boundary for
+  hosts using the shared runtime policy; signed/opaque carrier bytes stay
+  byte-exact. A row already persisted raw before this change is only redacted
+  on the next committed turn, and rejected-thinking mirror stripping still
+  happens in-memory (see above).
+- Gateway `/v1/runs` and the dashboard chat stream emit `reasoning.delta` only
+  when the turn's prepared `display.show_reasoning` is on; the `/api/ws` RPC
+  socket continues to emit its own `reasoning.delta` frames gated by the live
+  session flag.
 - Thinking-timeout guidance is appended to CLI turn errors; gateway API errors
   remain intentionally generic.
 
@@ -194,7 +232,8 @@ Added:
 - `crates/tui/tests/reasoning_display.rs`
 - `docs/parity/REASONING_DISPLAY_PARITY.md`
 
-Modified: `crates/contracts/src/lib.rs`, `crates/config/src/lib.rs`,
+Modified: `crates/contracts/src/lib.rs`, `crates/contracts/src/reasoning.rs`,
+`crates/config/src/lib.rs`,
 `crates/config/src/model.rs`, `crates/runtime/src/lib.rs`,
 `crates/runtime/src/subagent.rs`, `crates/providers/src/model.rs`,
 `crates/providers/src/model/anthropic.rs`,
@@ -202,12 +241,17 @@ Modified: `crates/contracts/src/lib.rs`, `crates/config/src/lib.rs`,
 `crates/providers/src/model/bedrock.rs`,
 `crates/providers/src/model/reasoning_replay.rs`,
 `crates/providers/src/model/responses.rs`,
-`crates/cli/src/{main,interactive}.rs`,
+`crates/runtime/src/{lib,reliability/mod}.rs`,
+`crates/runtime/tests/reliability.rs`,
+`crates/tools/src/redact.rs`,
+`crates/cli/src/{main,interactive,cron_run}.rs`,
 `crates/cli/tests/anthropic_thinking.rs`,
-`crates/tui/src/{app,protocol,ui}.rs`,
-`crates/rpc/src/server.rs`, `crates/rpc/tests/gateway.rs`,
+`crates/tui/src/{app,protocol,ui}.rs`, `crates/tui/tests/reasoning_display.rs`,
+`crates/rpc/src/{server,backend}.rs`, `crates/rpc/tests/gateway.rs`,
 `crates/gateway/src/api_server/{mod,responses,runs,sessions}.rs`,
-`crates/gateway/src/api_server/dashboard/mod.rs`,
+`crates/gateway/src/background_review.rs`,
+`crates/gateway/src/api_server/dashboard/{mod,chat_runtime_tests}.rs`,
+`crates/gateway/src/api_server/dashboard/assets/{dashboard.css,dashboard.js}`,
 `crates/acp/src/server.rs`.
 
 Moved/deleted: none.

@@ -18,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{TokenUsage, TurnEvent};
-use hermes_runtime::{CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{
+    CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn_with_policy,
+};
 use hermes_sqlite::{
     ForkSession, LockUpdate, NewSession, SessionListQuery, SessionPatch, SessionResourceError,
     create_session_api, delete_session_api, fork_session_api, get_session_api, list_sessions_api,
@@ -1877,13 +1879,15 @@ async fn chat_stream_inner(
             "message.started",
             json!({"message": {"id": message_id_for_task, "role": "assistant"}}),
         );
+        let show_reasoning = prepared.show_reasoning;
         let (outcome, usage) = {
             let calls = Arc::clone(&prepared.tools.calls);
             let results = Arc::clone(&prepared.tools.results);
             let (sender, mut receiver) = mpsc::channel(16);
             let task_cancel_inner = task_cancel.clone();
             let content = prepared.input_text(&user_message);
-            let run = run_turn(
+            let policy = super::gateway_reliability_policy(&prepared.profile_root);
+            let run = run_turn_with_policy(
                 &mut prepared.session,
                 &mut prepared.model,
                 &prepared.tools,
@@ -1896,6 +1900,7 @@ async fn chat_stream_inner(
                     compaction: Some(prepared.compaction.clone()),
                     max_input_tokens: None,
                 },
+                policy,
             );
             tokio::pin!(run);
             let mut usage = TokenUsage::default();
@@ -1908,6 +1913,14 @@ async fn chat_stream_inner(
                                 send("assistant.delta", json!({
                                     "message_id": message_id_for_task,
                                     "delta": delta,
+                                }));
+                            }
+                            Some(TurnEvent::Reasoning { delta })
+                                if show_reasoning && !delta.is_empty() =>
+                            {
+                                send("reasoning.delta", json!({
+                                    "message_id": message_id_for_task,
+                                    "text": delta,
                                 }));
                             }
                             Some(TurnEvent::Reasoning { .. }) => {}

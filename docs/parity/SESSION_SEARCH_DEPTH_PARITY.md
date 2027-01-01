@@ -54,6 +54,16 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
   the crop boundary before strict redaction (so fixed-length keys cut below their pattern length
   don't leak), and collapse newlines; short previews such as `wait...` are preserved.
 
+### Absolute `when` format and deferred index rebuild status
+
+- Session timestamps render through upstream's `_format_timestamp` shape
+  (`%B %d, %Y at %I:%M %p` in local time, `"unknown"` for missing/non-positive values) for
+  discovery/title/scroll/browse results and hidden-lineage activity.
+- `SessionReader::fts_rebuild_status` reads `state_meta`'s `fts_rebuild_high_water` /
+  `fts_rebuild_progress` rows read-only and reports `{total, indexed, percent}` (clamped at
+  100%, quiet when absent/zero/unreadable). Discovery responses attach upstream's
+  `index_rebuild: {percent, note}` progress note when a rebuild is pending.
+
 ## Tests
 
 - `crates/tools/src/session_search.rs`: title-match discovery hydration/redaction/quoted-title and
@@ -62,7 +72,10 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
   blocking retry; browse preview crop/key cleanup; profile argument / embedded link / invalid &
   missing profile / confined-tenant refusal; dispatcher-bound current session end-to-end.
 - `crates/sqlite/src/session_search.rs`: `resolve_by_title` continuation preference and canonical
-  `Bot Chat` exact resolution.
+  `Bot Chat` exact resolution; deferred FTS rebuild status from `state_meta` (missing table/zero
+  high-water quiet, percent clamp).
+- `crates/tools/src/session_search.rs`: absolute `when` format + unknown fallback; discovery
+  `index_rebuild` progress payload/note.
 
 ## Bounded gaps
 
@@ -72,15 +85,13 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
 - `resolve_by_title` scans loaded metadata rather than upstream's SQL LIKE ordering and does not
   implement archived-canonical-Bot-Chat release semantics (archived columns are not part of the
   reader's `SessionMeta`).
-- Skill-invocation preview summarization (`describe_skill_invocation`) and the FTS rebuild progress
-  note (`index_rebuild`) are not ported; the port's single-process SQLite snapshot has no background
-  rebuild status.
-- Upstream's absolute `when` format (`%B %d, %Y at %I:%M %p`) remains the existing port's ISO-like
-  minute format.
+- Skill-invocation preview summarization (`describe_skill_invocation`) is not ported. The FTS
+  rebuild status is read from the store's `state_meta` rows; this port has no background rebuild
+  worker of its own.
 
 ## Added / moved / deleted files
 
 Added: `docs/parity/SESSION_SEARCH_DEPTH_PARITY.md`. Moved: none. Deleted: none.
 
 Modified: `crates/tools/src/session_search.rs`, `crates/sqlite/src/session_search.rs`,
-`crates/tools/src/dispatcher.rs`.
+`crates/sqlite/src/lib.rs`, `crates/tools/src/dispatcher.rs`.

@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
 use hermes_runtime::{
-    AdapterError, CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn,
+    AdapterError, CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn_with_policy,
 };
 use hermes_sqlite::SqliteResponseStore;
 use serde_json::{Map, Value, json};
@@ -911,7 +911,8 @@ async fn run_prepared(
 ) -> (Result<CommittedTurn, TurnError>, TokenUsage, Vec<Message>) {
     let (sender, mut receiver) = mpsc::channel(16);
     let content = prepared.input_text(&content);
-    let turn = run_turn(
+    let policy = super::gateway_reliability_policy(&prepared.profile_root);
+    let turn = run_turn_with_policy(
         &mut prepared.session,
         &mut prepared.model,
         &prepared.tools,
@@ -924,6 +925,7 @@ async fn run_prepared(
             compaction: Some(prepared.compaction.clone()),
             max_input_tokens: None,
         },
+        policy,
     );
     let drain = async {
         let mut usage = TokenUsage::default();
@@ -1435,11 +1437,12 @@ fn stream_responses(
     let (sender, receiver) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let policy = super::gateway_reliability_policy(&prepared.profile_root);
     let content = context.user_message.clone();
     let task = tokio::spawn(async move {
         let _slot = slot;
         let content = prepared.input_text(&content);
-        let committed = run_turn(
+        let committed = run_turn_with_policy(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -1452,6 +1455,7 @@ fn stream_responses(
                 compaction: Some(prepared.compaction.clone()),
                 max_input_tokens: None,
             },
+            policy,
         )
         .await;
         let messages = prepared.session.inner.load().await.unwrap_or_default();

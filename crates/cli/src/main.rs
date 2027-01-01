@@ -163,7 +163,7 @@ use hermes_gateway::api_server as gateway;
 use hermes_gateway::{background_review, session_prompt};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
-use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn_with_policy};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
@@ -203,6 +203,9 @@ enum MigrateAction {
         /// Also import OpenClaw's allowlisted API keys and bot tokens.
         #[arg(long)]
         migrate_secrets: bool,
+        /// Skip the pre-migration backup archive under backups/pre-migration-*.zip.
+        #[arg(long)]
+        no_backup: bool,
     },
     /// Import your Claude Code setup into Hermes.
     #[command(name = "claude-code")]
@@ -542,6 +545,9 @@ enum Action {
         /// Re-import registered sources whose files changed since the last import.
         #[arg(long)]
         sync: bool,
+        /// Skip the pre-migration backup archive for OpenClaw imports.
+        #[arg(long)]
+        no_backup: bool,
         /// Internal setup-step marker accepted for plugin command parity.
         #[arg(long, hide = true)]
         from_setup: bool,
@@ -3430,15 +3436,24 @@ async fn run() -> Result<()> {
                 PromptIdentity::new(identity_model, identity_provider, "cli")
             };
             let mut soul = profiles::read_soul(&root)?;
-            if let Some(plugin_host) = &plugin_host
-                && let Some(sections) = plugin_host.system_prompt_sections_text().await
-            {
-                soul = Some(match soul {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        format!("{existing}\n\n{sections}")
-                    }
-                    _ => sections,
+            if let Some(plugin_host) = &plugin_host {
+                let session_info = serde_json::json!({
+                    "session_id": id.as_str(),
+                    "model": prompt_identity.model,
+                    "provider": prompt_identity.provider,
+                    "platform": prompt_identity.platform,
                 });
+                if let Some(sections) = plugin_host
+                    .system_prompt_sections_text_with_session(session_info)
+                    .await
+                {
+                    soul = Some(match soul {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            format!("{existing}\n\n{sections}")
+                        }
+                        _ => sections,
+                    });
+                }
             }
             let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
@@ -5574,6 +5589,7 @@ async fn run() -> Result<()> {
                     overwrite,
                     yes,
                     migrate_secrets,
+                    no_backup,
                 }) => migrate_agent::run_named(
                     &root,
                     "openclaw",
@@ -5585,6 +5601,7 @@ async fn run() -> Result<()> {
                         migrate_secrets,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup,
                     },
                 )?,
                 Some(MigrateAction::ClaudeCode {
@@ -5603,6 +5620,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Codex {
@@ -5621,6 +5639,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Cursor {
@@ -5639,6 +5658,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::GrokBot {
@@ -5659,6 +5679,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines,
                         bots,
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Openbot {
@@ -5679,6 +5700,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines,
                         bots,
+                        no_backup: false,
                     },
                 )?,
                 None => migrate_agent::run_bare(&root)?,
@@ -5697,6 +5719,7 @@ async fn run() -> Result<()> {
             activate_routines,
             bots,
             sync,
+            no_backup,
             from_setup: _,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -5714,6 +5737,7 @@ async fn run() -> Result<()> {
                         migrate_secrets,
                         activate_routines,
                         bots,
+                        no_backup,
                     },
                 )?
             };
@@ -6462,7 +6486,9 @@ async fn run_one_turn(
         }
     });
     let (sender, receiver) = mpsc::channel(32);
-    let run = run_turn(
+    let policy = hermes_runtime::reliability::ReliabilityPolicy::legacy()
+        .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(root));
+    let run = run_turn_with_policy(
         session,
         model,
         tools,
@@ -6475,6 +6501,7 @@ async fn run_one_turn(
             compaction,
             max_input_tokens: None,
         },
+        policy,
     );
     let output = tokio::task::spawn_blocking(move || render(receiver, json, show_reasoning));
     let (result, output) = tokio::join!(run, output);

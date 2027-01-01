@@ -55,6 +55,24 @@ const SECRET_FILE_BASENAMES: &[&str] = &[
     ".git-credentials",
 ];
 
+/// Storage-boundary redactor for persisted assistant reasoning mirrors, gated by the
+/// profile's `security.redact_secrets` / `HERMES_REDACT_SECRETS` preference. Uses the same
+/// upstream `redact_sensitive_text` defaults (force off, vault values always scrubbed).
+pub fn reasoning_redactor_for_profile(
+    root: &Path,
+) -> hermes_runtime::reliability::ReasoningRedactor {
+    let policy = hermes_config::redaction::RedactionPolicy::for_profile_cached(root);
+    std::sync::Arc::new(move |text: &str| {
+        redact_sensitive_text_full(
+            text,
+            RedactOptions {
+                redact_enabled: policy.redact_secrets,
+                ..RedactOptions::default()
+            },
+        )
+    })
+}
+
 /// Upstream `_is_secret_file_arg`: env files, shell rc files, credential-store
 /// basenames, `.aws/credentials|config`, and `config.yaml` under a Hermes home.
 pub fn is_secret_file_path(path: &str) -> bool {
@@ -642,5 +660,22 @@ mod tests {
         ] {
             assert_eq!(http_header(line), redacted);
         }
+    }
+
+    #[test]
+    fn reasoning_redactor_gates_on_profile_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = format!("ghp_{}", "A".repeat(36));
+        let redactor = super::reasoning_redactor_for_profile(dir.path());
+        let text = format!("token {secret} here");
+        let redacted = redactor(&text);
+        assert!(!redacted.contains(&secret), "{redacted}");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "security:\n  redact_secrets: false\n",
+        )
+        .unwrap();
+        let off = super::reasoning_redactor_for_profile(dir.path());
+        assert_eq!(off(&text), text);
     }
 }
