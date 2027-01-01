@@ -41,7 +41,9 @@ use crate::mcp::content::{bound_error_text, sanitize_error, tool_error_json};
 use crate::registry::{self, EffectClass};
 use hermes_runtime::TurnHooks;
 
+use super::config_facade;
 use super::in_process::{self, InProcessRuntimeStatus};
+use super::llm::{self, PluginLlmBackend};
 use super::manifest::{
     PluginDiscoveryOptions, PluginManifest, capability_legacy_path, current_platform,
     discover_plugins_with_options, enabled_selection, is_enabled, load_order,
@@ -98,6 +100,8 @@ pub struct PluginRuntimeOptions {
     pub discovery: PluginDiscoveryOptions,
     /// Optional host-side native tool dispatcher for `ctx.dispatch_tool`.
     pub host_tool_dispatcher: Option<Arc<dyn HostToolDispatch>>,
+    /// Optional host-side backend for the trust-gated `ctx.llm` facade.
+    pub llm_backend: Option<Arc<dyn PluginLlmBackend>>,
 }
 
 impl PluginRuntimeOptions {
@@ -147,6 +151,7 @@ impl PluginRuntimeOptions {
             restart_window: DEFAULT_RESTART_WINDOW,
             discovery: PluginDiscoveryOptions::from_env(),
             host_tool_dispatcher: None,
+            llm_backend: None,
         }
     }
 }
@@ -436,7 +441,7 @@ struct HostState {
 pub struct HostInner {
     profile: PathBuf,
     isolation: IsolationMode,
-    config: Value,
+    config: StdMutex<Value>,
     options: PluginRuntimeOptions,
     worker: WorkerClient,
     state: AsyncMutex<HostState>,
@@ -509,6 +514,20 @@ impl HostRequestHandler for HostRequestAdapter {
                     .await
                     .unwrap_or(default))
             }
+            "set_config" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let value = params.get("value").cloned().unwrap_or(Value::Null);
+                host.set_plugin_config(plugin_key, key, value).await?;
+                Ok(Value::Null)
+            }
+            "llm_complete" => host.handle_llm_request(params).await,
             "register_redaction_patterns" => {
                 let plugin_key = params
                     .get("plugin")
@@ -702,7 +721,7 @@ impl PluginHost {
         let inner = HostInner {
             profile: profile.to_path_buf(),
             isolation: options.isolation,
-            config,
+            config: StdMutex::new(config),
             options,
             worker: WorkerClient::new(worker_config),
             state: AsyncMutex::new(HostState::default()),
@@ -784,11 +803,20 @@ impl PluginHost {
         }
     }
 
-    fn config_entry(&self, manifest: &PluginManifest) -> Option<&Value> {
-        let entries = self.config.get("plugins")?.get("entries")?.as_object()?;
+    fn config_snapshot(&self) -> Value {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn config_entry(&self, manifest: &PluginManifest) -> Option<Value> {
+        let config = self.config_snapshot();
+        let entries = config.get("plugins")?.get("entries")?.as_object()?;
         entries
             .get(&manifest.key)
             .or_else(|| entries.get(&manifest.name))
+            .cloned()
     }
 
     fn entry_allowed_tools(&self, manifest: &PluginManifest) -> Option<BTreeSet<String>> {
@@ -842,8 +870,11 @@ impl PluginHost {
     }
 
     fn entry_trust_untrusted(&self, manifest: &PluginManifest) -> bool {
-        self.config_entry(manifest)
-            .and_then(|entry| entry.get("trust"))
+        let Some(entry) = self.config_entry(manifest) else {
+            return false;
+        };
+        entry
+            .get("trust")
             .and_then(Value::as_str)
             .is_some_and(|trust| trust.trim().eq_ignore_ascii_case("untrusted"))
     }
@@ -2718,7 +2749,8 @@ impl PluginHost {
     }
 
     fn entry_dispatch_tools(&self, manifest: &PluginManifest) -> Option<BTreeSet<String>> {
-        let entry = self.config.get("plugins")?.get("entries")?.as_object()?;
+        let config = self.config_snapshot();
+        let entry = config.get("plugins")?.get("entries")?.as_object()?;
         let entry = entry
             .get(&manifest.key)
             .or_else(|| entry.get(&manifest.name))?;
@@ -2745,19 +2777,8 @@ impl PluginHost {
         }
     }
 
-    async fn plugin_config_lookup(&self, plugin_key: &str, key: &str) -> Option<Value> {
-        let mut segments = Vec::new();
-        for segment in key.split('.') {
-            let segment = segment.trim();
-            if segment.is_empty()
-                || !segment
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-            {
-                return None;
-            }
-            segments.push(segment);
-        }
+    pub async fn plugin_config_lookup(&self, plugin_key: &str, key: &str) -> Option<Value> {
+        let segments = config_facade::validate_plugin_config_key(key).ok()?;
         let manifest_name = {
             let state = self.state.lock().await;
             state
@@ -2765,7 +2786,8 @@ impl PluginHost {
                 .get(plugin_key)
                 .map(|plugin| plugin.manifest.name.clone())
         };
-        let entries = self.config.get("plugins")?.get("entries")?.as_object()?;
+        let config = self.config_snapshot();
+        let entries = config.get("plugins")?.get("entries")?.as_object()?;
         let entry = entries
             .get(plugin_key)
             .or_else(|| manifest_name.as_deref().and_then(|name| entries.get(name)))?;
@@ -2774,10 +2796,82 @@ impl PluginHost {
             .filter(|value| value.is_object())
             .or_else(|| entry.get("config").filter(|value| value.is_object()))?;
         let mut current = root;
-        for segment in segments {
+        for segment in &segments {
             current = current.get(segment)?;
         }
         Some(current.clone())
+    }
+
+    /// Atomically write one plugin-relative setting (`ctx.set_config`) and refresh this host's
+    /// in-memory config snapshot. Validation/containment follows upstream
+    /// `_plugin_relative_segments`; managed keys and malformed config fail closed.
+    pub async fn set_plugin_config(
+        &self,
+        plugin_key: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), WorkerError> {
+        let full_path =
+            config_facade::set_plugin_setting(&self.profile, plugin_key, key, value.clone())?;
+        {
+            let mut config = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            doc::set_path(&mut config, &full_path, value).map_err(|error| {
+                WorkerError::Config(format!("update in-memory plugin config: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn handle_llm_request(&self, params: Value) -> Result<Value, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Err(WorkerError::Config(
+                "plugins.isolation is not 'host'; plugin LLM facade is disabled".to_owned(),
+            ));
+        }
+        let plugin_key = params
+            .get("plugin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| WorkerError::Remote {
+                type_name: "ValueError".to_owned(),
+                message: "plugin LLM request requires a plugin id".to_owned(),
+            })?;
+        let (manifest_name, owned_tasks) = {
+            let state = self.state.lock().await;
+            let Some(plugin) = state.plugins.get(plugin_key) else {
+                return Err(WorkerError::Config(format!(
+                    "plugin '{plugin_key}' is not loaded; ctx.llm is unavailable"
+                )));
+            };
+            if plugin.load_failed {
+                return Err(WorkerError::Config(format!(
+                    "plugin '{plugin_key}' failed to load; ctx.llm is unavailable"
+                )));
+            }
+            (
+                Some(plugin.manifest.name.clone()),
+                plugin
+                    .auxiliary_tasks
+                    .iter()
+                    .map(|task| task.key.clone())
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        let config =
+            config_facade::read_profile_config_mapping(&self.profile).unwrap_or_else(|_| json!({}));
+        let call = llm::build_llm_call(
+            &params,
+            plugin_key,
+            manifest_name.as_deref(),
+            &config,
+            &owned_tasks,
+        )?;
+        let schema_name = params.get("schema_name").and_then(Value::as_str);
+        llm::execute_llm_call(call, self.options.llm_backend.as_ref(), schema_name).await
     }
 
     /// Capability probe backing `ctx.has_capability()`: bundled plugins are trusted for
@@ -2804,8 +2898,8 @@ impl PluginHost {
         if bundled && capability == "tools.override" {
             return true;
         }
-        let Some(entries) = self
-            .config
+        let config = self.config_snapshot();
+        let Some(entries) = config
             .get("plugins")
             .and_then(|plugins| plugins.get("entries"))
             .and_then(Value::as_object)
