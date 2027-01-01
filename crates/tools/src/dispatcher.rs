@@ -630,6 +630,9 @@ pub struct Tools {
     project_cwd: Option<PathBuf>,
     /// Secret-prompt callback attached to the skills tools (interactive surfaces only).
     skill_secret_capture: Option<crate::skills_readiness::SecretCapture>,
+    /// Paths of successful file-tool writes in the current turn (upstream
+    /// `_turn_file_mutation_paths`), consumed by the verify-on-stop guard.
+    turn_mutated_paths: Mutex<Vec<String>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -704,6 +707,7 @@ impl Tools {
             checkpoint_manager: None,
             project_cwd: None,
             skill_secret_capture: None,
+            turn_mutated_paths: Mutex::new(Vec::new()),
         };
         tools.refresh_media_seams();
         tools
@@ -1119,6 +1123,10 @@ impl Tools {
         if let Some(manager) = &self.checkpoint_manager {
             manager.begin_turn();
         }
+        self.turn_mutated_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn checkpoint_before_tool(&self, call: &ToolCall) {
@@ -1199,6 +1207,94 @@ impl Tools {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Record the paths of a successful `write_file`/`patch` call and mark the workspace's
+    /// verification evidence stale (upstream `_record_file_mutation_result` +
+    /// `_mark_verification_stale`). Runs even without a checkpoint manager.
+    fn record_tool_mutations(&self, call: &ToolCall, output: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(output) else {
+            return;
+        };
+        if value.get("error").is_some() {
+            return;
+        }
+        let (mut paths, profile, workspace_root) = match self.selected(&call.name) {
+            Some(Tool::WriteFile {
+                workspace, profile, ..
+            }) => {
+                let mut paths = Vec::new();
+                if let Some(path) = value.get("resolved_path").and_then(Value::as_str) {
+                    paths.push(path.to_owned());
+                }
+                if let Some(items) = value.get("files_modified").and_then(Value::as_array) {
+                    paths.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                (paths, profile.clone(), workspace.root_path().to_path_buf())
+            }
+            Some(Tool::Patch {
+                workspace, profile, ..
+            }) => {
+                if value.get("success").and_then(Value::as_bool) == Some(false) {
+                    return;
+                }
+                let mut paths = Vec::new();
+                for key in ["files_modified", "files_created"] {
+                    if let Some(items) = value.get(key).and_then(Value::as_array) {
+                        paths.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+                if let Some(path) = value.get("resolved_path").and_then(Value::as_str) {
+                    paths.push(path.to_owned());
+                }
+                (paths, profile.clone(), workspace.root_path().to_path_buf())
+            }
+            _ => return,
+        };
+        paths.retain(|path| !path.is_empty());
+        if paths.is_empty() {
+            return;
+        }
+        {
+            let mut recorded = self
+                .turn_mutated_paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in &paths {
+                if !recorded.contains(path) {
+                    recorded.push(path.clone());
+                }
+            }
+        }
+        // cwd: the first edited path's recognized project parent, else the workspace root,
+        // else the first parent (upstream `_mark_verification_stale`).
+        let cwd = paths
+            .iter()
+            .filter_map(|path| Path::new(path).parent())
+            .find(|parent| hermes_sqlite::verification_evidence::project_facts(parent).is_some())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                (hermes_sqlite::verification_evidence::project_facts(&workspace_root).is_some())
+                    .then_some(workspace_root)
+            })
+            .or_else(|| {
+                paths
+                    .first()
+                    .and_then(|path| Path::new(path).parent())
+                    .map(Path::to_path_buf)
+            });
+        if let Some(cwd) = cwd {
+            let session_id = self
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            let _ = hermes_sqlite::verification_evidence::mark_workspace_edited(
+                &profile,
+                &session_id,
+                &cwd,
+                &paths,
+            );
         }
     }
 
@@ -1382,6 +1478,18 @@ impl Tools {
         };
         registry.refresh_detached();
         registry.heartbeat_tick()
+    }
+
+    /// Bounded one-shot exit linger for pending notify-on-complete background processes.
+    /// Reads `terminal.oneshot_completion_wait_seconds` from the profile-bound registry.
+    pub async fn wait_for_pending_completions(&self) -> Value {
+        if let Some(registry) = self.process_registry_root() {
+            return registry.wait_for_pending_completions(None, None).await;
+        }
+        if let Some(registry) = self.active_process_registry() {
+            return registry.wait_for_pending_completions(None, None).await;
+        }
+        json!({"waited": [], "completed": [], "timed_out": []})
     }
 
     /// Give `clarify` the interactive surface's prompt. Without one it reports the
@@ -2247,6 +2355,29 @@ impl ToolDispatcher for Tools {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel;
     }
 
+    fn verification_stop_nudge(&self, session_id: &str, attempts: usize) -> Option<String> {
+        let paths = self
+            .turn_mutated_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if paths.is_empty() {
+            return None;
+        }
+        let session_id = if session_id.is_empty() {
+            self.session_id.as_deref().unwrap_or("default")
+        } else {
+            session_id
+        };
+        hermes_sqlite::verification_stop::build_verify_on_stop_nudge(
+            &self.profile,
+            Some(session_id),
+            &paths,
+            attempts,
+            hermes_sqlite::verification_stop::MAX_VERIFY_ON_STOP_NUDGES,
+        )
+    }
+
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         let mut owned_call: Option<ToolCall> = None;
         if let Some(catalog) = self.active_catalog() {
@@ -2802,6 +2933,7 @@ impl Tools {
         };
         match result {
             Ok(output) => {
+                self.record_tool_mutations(call, &output);
                 self.record_checkpoint_writes(call, &output);
                 Ok(flag_unknown_args(
                     output,
