@@ -44,6 +44,7 @@ mod subagent_status;
 mod tool_pin;
 mod usage_analytics;
 pub mod verification_evidence;
+pub mod verification_stop;
 mod webhook_ledger;
 mod worker_executions;
 mod workspace_roots;
@@ -232,8 +233,12 @@ pub use usage_analytics::{
 };
 pub use verification_evidence::{
     ProjectFacts, VerificationEvidence, VerificationStatus, classify_verification_command,
-    ledger_enabled, mark_workspace_edited, project_facts, project_facts_json,
-    record_terminal_result, record_verify_run, verification_status,
+    last_unattributed_run, ledger_enabled, mark_workspace_edited, project_facts,
+    project_facts_json, record_terminal_result, record_verify_run, verification_status,
+    verify_on_stop_enabled,
+};
+pub use verification_stop::{
+    MAX_VERIFY_ON_STOP_NUDGES, build_verify_on_stop_nudge, workspace_has_runnable_recipe,
 };
 pub use webhook_ledger::{
     CoalescePendingRow, MAX_COALESCE_ROWS as MAX_WEBHOOK_COALESCE_ROWS,

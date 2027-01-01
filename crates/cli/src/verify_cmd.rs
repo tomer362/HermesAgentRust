@@ -3,7 +3,7 @@
 //! Ports upstream `hermes_cli/verify_cmd.py` and the static recipe/runner boundary in
 //! `agent/verify/{environment,recipes,runner}.py`: recipe detection order, `.hermes/environment.json`
 //! manifest loading/saving, bootstrap -> build -> test -> start readiness -> teardown, JSON and
-//! human reports. Project-facts merging and the verification-evidence ledger remain gaps.
+//! human reports, project-facts merging and verification-evidence ledger recording.
 
 use std::fs;
 use std::io::{Read, Write};

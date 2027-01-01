@@ -1069,6 +1069,10 @@ impl ToolDispatcher for ProfileTools {
         self.inner.set_cancel(cancel);
     }
 
+    fn verification_stop_nudge(&self, session_id: &str, attempts: usize) -> Option<String> {
+        self.inner.verification_stop_nudge(session_id, attempts)
+    }
+
     fn turn_hooks(&self) -> Option<&dyn hermes_runtime::TurnHooks> {
         self.inner.turn_hooks()
     }

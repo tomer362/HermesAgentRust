@@ -122,10 +122,13 @@ impl Registry {
     /// (`logs/process-results`), recovering live host processes and retained results from a
     /// previous host/gateway/CLI instance.
     pub fn for_profile(profile: &Path) -> Self {
+        let config = super::effective_terminal_config(profile).unwrap_or_default();
         let inner = hermes_exec::Registry::with_redactor(redact)
             .with_checkpoint(profile.join("processes.json"))
             .with_results_dir(profile.join("logs").join("process-results"))
-            .with_output_dir(profile.join("logs").join("process-output"));
+            .with_output_dir(profile.join("logs").join("process-output"))
+            .with_kill_grace_seconds(config.daemon_term_grace_seconds)
+            .with_oneshot_completion_wait_seconds(config.oneshot_completion_wait_seconds);
         let registry = Self::from_inner(
             inner,
             Some(profile.to_path_buf()),
@@ -145,10 +148,13 @@ impl Registry {
 
     /// A registry backed by `profile`'s directories but without recovering old PIDs.
     pub fn with_profile(profile: &Path) -> Self {
+        let config = super::effective_terminal_config(profile).unwrap_or_default();
         let inner = hermes_exec::Registry::with_redactor(redact)
             .with_checkpoint(profile.join("processes.json"))
             .with_results_dir(profile.join("logs").join("process-results"))
-            .with_output_dir(profile.join("logs").join("process-output"));
+            .with_output_dir(profile.join("logs").join("process-output"))
+            .with_kill_grace_seconds(config.daemon_term_grace_seconds)
+            .with_oneshot_completion_wait_seconds(config.oneshot_completion_wait_seconds);
         Self::from_inner(
             inner,
             Some(profile.to_path_buf()),
