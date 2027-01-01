@@ -21,6 +21,7 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -69,9 +70,9 @@ UNSUPPORTED_CTX_METHODS = {
     "post_card": "the card is admitted on the gateway's event loop into a session it owns",
     "apost_card": "the card is admitted on the gateway's event loop into a session it owns",
 }
-SKIPPED_CTX_METHODS = {
-    "register_cli_command": "`hermes <command>` subcommands are wired into the local CLI parser",
-}
+SKIPPED_CTX_METHODS = {}
+BLUEPRINT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+SESSION_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 CONFIG_KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 RESERVED_CONFIG_ROOTS = frozenset({"model", "plugins", "security", "settings"})
@@ -252,6 +253,11 @@ class PluginState:
         self.auxiliary_task_order: List[str] = []
         self.sections: Dict[str, Dict[str, Any]] = {}
         self.section_order: List[str] = []
+        self.cli_commands: Dict[str, Dict[str, Any]] = {}
+        self.cli_command_order: List[str] = []
+        self.automation_blueprints: Dict[str, Dict[str, Any]] = {}
+        self.blueprint_order: List[str] = []
+        self.session_env: List[Dict[str, Any]] = []
         self.unload: List[Callable[[], Any]] = []
 
 
@@ -605,6 +611,8 @@ class RemotePluginContext:
         effect: Optional[str] = None,
         requires_approval: bool = False,
         read_only: Optional[bool] = None,
+        max_result_size_chars: Any = None,
+        deadline_floor: Any = None,
         **kwargs: Any,
     ) -> Registration:
         del check_fn, requires_env, is_async, emoji, kwargs
@@ -641,6 +649,22 @@ class RemotePluginContext:
             raise self._refuse(f"tool {name!r} with unknown effect {effect!r}")
         if read_only is True:
             effect_value = "read_only"
+        result_cap = None
+        if not isinstance(max_result_size_chars, bool) and isinstance(max_result_size_chars, (int, float)):
+            try:
+                cap = int(max_result_size_chars)
+            except (OverflowError, ValueError):
+                cap = 0
+            if 0 < cap <= 2_000_000:
+                result_cap = cap
+        deadline_seconds = None
+        if not callable(deadline_floor) and not isinstance(deadline_floor, bool) and isinstance(deadline_floor, (int, float)):
+            try:
+                candidate = float(deadline_floor)
+            except (OverflowError, ValueError):
+                candidate = 0.0
+            if math.isfinite(candidate) and 0 < candidate <= 86_400:
+                deadline_seconds = candidate
         metadata = {
             "name": name,
             "toolset": clean_toolset,
@@ -651,9 +675,11 @@ class RemotePluginContext:
             "read_only": bool(effect_value in {"read_only", "readonly", "read-only"}),
             "override": bool(override),
             "default_platforms": platforms,
+            "max_result_size_chars": result_cap,
+            "deadline_floor_seconds": deadline_seconds,
         }
         previous = self._state.tools.get(name)
-        self._state.tools[name] = {"meta": metadata, "handler": handler}
+        self._state.tools[name] = {"meta": metadata, "handler": handler, "deadline_floor": deadline_floor}
         if previous is None:
             self._state.tool_order.append(name)
 
@@ -1029,29 +1055,159 @@ class RemotePluginContext:
             raise ValueError("system prompt section position must be one of: after_memory")
         if isinstance(max_chars, bool) or not isinstance(max_chars, int) or not 0 < max_chars <= 4000:
             raise ValueError("system prompt section max_chars must be between 1 and 4000")
-        if callable(content):
-            content = _await_if_needed(content({}))
-        if not isinstance(content, str):
+        dynamic = callable(content)
+        if not dynamic and not isinstance(content, str):
             raise TypeError("system prompt section content must be a string (or callable returning one)")
         if id in self._state.sections:
             raise ValueError(f"system prompt section {id!r} is already registered")
         meta = {
             "id": id,
-            "content": content,
+            "content": "" if dynamic else content,
             "position": position,
             "max_chars": int(max_chars),
+            "dynamic": dynamic,
         }
-        self._state.sections[id] = meta
+        self._state.sections[id] = {"meta": meta, "content": content}
         self._state.section_order.append(id)
 
         def dispose() -> None:
             current = self._state.sections.get(id)
-            if current is not None and current["content"] == meta["content"]:
+            if current is not None and current["meta"]["content"] == meta["content"]:
                 self._state.sections.pop(id, None)
                 if id in self._state.section_order:
                     self._state.section_order.remove(id)
 
         return Registration("system_prompt_section", id, dispose)
+
+    def register_cli_command(
+        self,
+        name: str,
+        help: str = "",
+        setup_fn: Optional[Callable[..., Any]] = None,
+        handler_fn: Optional[Callable[..., Any]] = None,
+        description: str = "",
+    ) -> Registration:
+        """Register a `hermes <name>` subcommand. The host validates/projects the metadata and
+        can execute `handler_fn(raw_args)` through the worker protocol; argparse ``setup_fn``
+        is accepted for source compatibility but cannot build the host's clap parser."""
+        if not isinstance(name, str):
+            raise self._refuse("a CLI command with a non-string name")
+        clean = name.strip().lower()
+        if not COMMAND_NAME_RE.match(clean):
+            raise self._refuse(f"CLI command with invalid name {name!r}")
+        if setup_fn is not None and not callable(setup_fn):
+            raise self._refuse(f"CLI command {clean!r} with a non-callable setup_fn")
+        if handler_fn is not None and not callable(handler_fn):
+            raise self._refuse(f"CLI command {clean!r} with a non-callable handler_fn")
+        if setup_fn is None and handler_fn is None:
+            raise self._refuse(f"CLI command {clean!r} without a setup_fn or handler_fn")
+        meta = {
+            "name": clean,
+            "help": str(help or ""),
+            "description": str(description or ""),
+            "has_handler": callable(handler_fn),
+        }
+        self._state.cli_commands[clean] = {"meta": meta, "handler": handler_fn}
+        if clean not in self._state.cli_command_order:
+            self._state.cli_command_order.append(clean)
+
+        def dispose() -> None:
+            current = self._state.cli_commands.get(clean)
+            if current is not None and current["handler"] is handler_fn:
+                self._state.cli_commands.pop(clean, None)
+                if clean in self._state.cli_command_order:
+                    self._state.cli_command_order.remove(clean)
+
+        return Registration("cli_command", clean, dispose)
+
+    def register_automation_blueprint(
+        self,
+        key: str,
+        *,
+        title: str,
+        description: str,
+        schedule_template: str,
+        prompt_template: str,
+        category: str = "general",
+        slots: Any = (),
+        deliver_default: str = "origin",
+        skills: Any = (),
+        tags: Any = (),
+    ) -> Optional[Registration]:
+        if not isinstance(key, str) or not BLUEPRINT_KEY_RE.match(key):
+            sys.stderr.write(
+                f"plugin worker: automation blueprint key {key!r} rejected\n"
+            )
+            return None
+        if isinstance(slots, (str, bytes, dict)) or not isinstance(slots, (list, tuple)):
+            if slots is not None:
+                sys.stderr.write("plugin worker: automation blueprint slots must be a list\n")
+                return None
+            slot_values = []
+        else:
+            slot_values = list(slots)
+        meta = {
+            "key": key,
+            "title": _json_safe(title),
+            "description": _json_safe(description),
+            "category": _json_safe(category),
+            "schedule_template": _json_safe(schedule_template),
+            "prompt_template": _json_safe(prompt_template),
+            "slots": _json_safe(slot_values),
+            "deliver_default": _json_safe(deliver_default),
+            "skills": _json_safe(list(skills)) if isinstance(skills, (list, tuple)) else _json_safe(skills),
+            "tags": _json_safe(list(tags)) if isinstance(tags, (list, tuple)) else _json_safe(tags),
+        }
+        if key in self._state.automation_blueprints:
+            sys.stderr.write(
+                f"plugin worker: automation blueprint {key!r} is already registered\n"
+            )
+            return None
+        self._state.automation_blueprints[key] = meta
+        self._state.blueprint_order.append(key)
+
+        def dispose() -> None:
+            current = self._state.automation_blueprints.get(key)
+            if current is not None and current["title"] == meta["title"]:
+                self._state.automation_blueprints.pop(key, None)
+                if key in self._state.blueprint_order:
+                    self._state.blueprint_order.remove(key)
+
+        return Registration("automation_blueprint", key, dispose)
+
+    def register_session_env(
+        self,
+        names: Any,
+        resolver: Callable[[str], Any],
+    ) -> Registration:
+        if isinstance(names, str):
+            raw_names = [names]
+        elif isinstance(names, (list, tuple, set, frozenset)):
+            raw_names = list(names)
+        else:
+            raise self._refuse("session env names must be a list of environment variable names")
+        if not raw_names or any(
+            not isinstance(name, str)
+            or not SESSION_ENV_NAME_RE.match(name)
+            or name.upper().startswith("HERMES_")
+            for name in raw_names
+        ):
+            raise ValueError("session env names must be valid environment variable names outside HERMES_*")
+        if not callable(resolver):
+            raise TypeError("session env resolver must be callable")
+        clean = [str(name) for name in raw_names]
+        meta = {
+            "names": clean,
+            "id": len(self._state.session_env),
+        }
+        self._state.session_env.append({"meta": meta, "resolver": resolver})
+        entry = self._state.session_env[-1]
+
+        def dispose() -> None:
+            if entry in self._state.session_env:
+                self._state.session_env.remove(entry)
+
+        return Registration("session_env", ",".join(clean), dispose)
 
     def dispatch_tool(self, tool_name: str, args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1367,6 +1523,14 @@ class HostRuntime:
                 result = self.op_middleware(params, request_id)
             elif method == "provider_call":
                 result = self.op_provider_call(params, request_id)
+            elif method == "tool_deadline":
+                result = self.op_tool_deadline(params)
+            elif method == "cli_command":
+                result = self.op_cli_command(params, request_id)
+            elif method == "session_env":
+                result = self.op_session_env(params)
+            elif method == "render_section":
+                result = self.op_render_section(params)
             elif method == "emit_event":
                 result = self.op_emit_event(params)
             elif method == "load":
@@ -1540,7 +1704,16 @@ class HostRuntime:
                 for name in state.auxiliary_task_order
                 if name in state.auxiliary_tasks
             ],
-            "sections": [state.sections[name] for name in state.section_order if name in state.sections],
+            "sections": [state.sections[name]["meta"] for name in state.section_order if name in state.sections],
+            "cli_commands": [state.cli_commands[name]["meta"] for name in state.cli_command_order if name in state.cli_commands],
+            "automation_blueprints": [
+                state.automation_blueprints[name]
+                for name in state.blueprint_order
+                if name in state.automation_blueprints
+            ],
+            "session_env": [
+                entry["meta"] for entry in list(state.session_env)
+            ],
         }
 
     def op_invoke(self, params: Dict[str, Any], request_id: Any) -> Any:
@@ -1563,6 +1736,34 @@ class HostRuntime:
         except BaseException as exc:  # noqa: BLE001
             raise PluginHostError(f"Tool execution failed: {type(exc).__name__}: {_bound(str(exc))}") from exc
         return _normalize_handler_result(result)
+
+    def op_tool_deadline(self, params: Dict[str, Any]) -> Any:
+        plugin_key = str(params.get("plugin") or "")
+        tool_name = str(params.get("tool") or "")
+        arguments = params.get("args")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entry = None if state is None else state.tools.get(tool_name)
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        if entry is None:
+            raise PluginHostError(f"plugin tool {tool_name!r} is not registered")
+        declare = entry.get("deadline_floor")
+        if declare is None:
+            return {"seconds": None}
+        try:
+            value = _await_if_needed(declare(arguments)) if callable(declare) else declare
+            if isinstance(value, bool) or value is None:
+                return {"seconds": None}
+            seconds = float(value)
+        except BaseException as exc:  # noqa: BLE001 - a bad declaration degrades to no floor
+            sys.stderr.write(f"plugin worker: deadline_floor failed: {_bound(exc)}\n")
+            return {"seconds": None}
+        if not math.isfinite(seconds) or seconds <= 0 or seconds > 86_400:
+            return {"seconds": None}
+        return {"seconds": seconds}
 
     def op_hook(self, params: Dict[str, Any], request_id: Any) -> Any:
         if self.was_cancelled(request_id):
@@ -1618,6 +1819,91 @@ class HostRuntime:
         if isinstance(value, str):
             return value
         return _json_safe(value)
+
+    def op_cli_command(self, params: Dict[str, Any], request_id: Any) -> Any:
+        if self.was_cancelled(request_id):
+            raise PluginHostError("cancelled")
+        plugin_key = str(params.get("plugin") or "")
+        command_name = str(params.get("command") or "")
+        raw_args = params.get("raw_args")
+        if raw_args is None:
+            raw_args = ""
+        raw_args = str(raw_args)
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entry = None if state is None else state.cli_commands.get(command_name)
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        if entry is None:
+            raise PluginHostError(f"plugin CLI command {command_name!r} is not registered")
+        handler = entry.get("handler")
+        if not callable(handler):
+            raise PluginHostError(
+                f"plugin CLI command {command_name!r} has no portable handler_fn; register setup_fn and handler_fn to execute it through the host"
+            )
+        try:
+            try:
+                value = handler(raw_args)
+            except TypeError:
+                value = handler(args=raw_args)
+            value = _await_if_needed(value)
+        except BaseException as exc:  # noqa: BLE001
+            raise PluginHostError(f"CLI command execution failed: {type(exc).__name__}: {_bound(str(exc))}") from exc
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        return _json_safe(value)
+
+    def op_render_section(self, params: Dict[str, Any]) -> Any:
+        plugin_key = str(params.get("plugin") or "")
+        section_id = str(params.get("section") or "")
+        session_info = params.get("session_info")
+        if not isinstance(session_info, dict):
+            session_info = {}
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entry = None if state is None else state.sections.get(section_id)
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        if entry is None:
+            raise PluginHostError(f"plugin section {section_id!r} is not registered")
+        content = entry.get("content")
+        if callable(content):
+            try:
+                content = _await_if_needed(content(dict(session_info)))
+            except BaseException as exc:  # noqa: BLE001
+                raise PluginHostError(
+                    f"system prompt section failed: {type(exc).__name__}: {_bound(str(exc))}"
+                ) from exc
+        if not isinstance(content, str):
+            raise PluginHostError("system prompt section callable must return a string")
+        return {"content": content}
+
+    def op_session_env(self, params: Dict[str, Any]) -> Any:
+        plugin_key = str(params.get("plugin") or "")
+        session_id = str(params.get("session_id") or "")
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entries = [] if state is None else list(state.session_env)
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        values: Dict[str, Any] = {}
+        for entry in entries:
+            names = set(entry["meta"]["names"])
+            try:
+                resolved = _await_if_needed(entry["resolver"](session_id))
+            except BaseException as exc:  # noqa: BLE001 - resolver failures isolate to nothing
+                sys.stderr.write(f"plugin worker: session env resolver failed: {_bound(exc)}\n")
+                continue
+            if not isinstance(resolved, dict):
+                continue
+            for key, value in resolved.items():
+                if not isinstance(key, str) or key not in names:
+                    continue
+                if value is None or isinstance(value, str):
+                    values[key] = value
+        return {"values": values}
 
     def op_middleware(self, params: Dict[str, Any], request_id: Any) -> Any:
         if self.was_cancelled(request_id):

@@ -1756,6 +1756,11 @@ impl Tools {
         self
     }
 
+    /// Shared handle to the attached lifecycle-hook chain (auxiliary-call observers, hosts).
+    pub fn turn_hook_handle(&self) -> Option<Arc<dyn TurnHooks>> {
+        self.turn_hooks.clone()
+    }
+
     /// Let the terminal guard honor the interactive session's `/yolo` flag.
     pub fn use_session_yolo(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
         for tool in &mut self.tools {
@@ -2974,6 +2979,10 @@ impl Tools {
         match result {
             Ok(mut output) => {
                 self.record_tool_mutations(call, &output);
+                if call.name == "terminal" {
+                    output =
+                        transform_terminal_output(self.turn_hooks.as_deref(), call, output).await;
+                }
                 self.record_checkpoint_writes(call, &output);
                 if self.selected_toolsets().contains(&Toolset::ONBOARDING)
                     && crate::setup_beat::applies_to(&call.name)
@@ -2997,6 +3006,54 @@ impl Tools {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Upstream `_apply_output_transform_hook`: `transform_terminal_output` sees the raw command
+/// output (with exit code/command/tool call identity) and the first string result replaces it.
+/// Fail-open: a host failure leaves the original output unchanged.
+async fn transform_terminal_output(
+    hooks: Option<&dyn TurnHooks>,
+    call: &ToolCall,
+    output: String,
+) -> String {
+    let Some(hooks) = hooks else {
+        return output;
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&output) else {
+        return output;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return output;
+    };
+    let Some(raw_output) = object.get("output").and_then(Value::as_str) else {
+        return output;
+    };
+    let command = call
+        .arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let returncode = object
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    let payload = json!({
+        "command": command,
+        "output": raw_output,
+        "returncode": returncode,
+        "task_id": "",
+        "env_type": "local",
+        "tool_call_id": call.id,
+        "platform": "native",
+    });
+    let results = hooks
+        .invoke_hook("transform_terminal_output", payload)
+        .await;
+    if let Some(rewrite) = results.iter().find_map(Value::as_str) {
+        object.insert("output".to_owned(), Value::String(rewrite.to_owned()));
+        return value.to_string();
+    }
+    output
 }
 
 fn echo_text(call: &ToolCall) -> Result<&str, AdapterError> {

@@ -239,6 +239,58 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   directories in both the CLI and host runtime. Deterministic catalog/git/archive/download seams
   are documented in `docs/parity/PLUGINS_CLI_PARITY.md`.
 
+### Host/hook/tool-contract depth slice 4
+
+- **Shell-hook live sync and persisted consent** (`shell_hooks.rs`): `ShellHookHooks` now
+  persists `--accept-hooks` / env / `hooks_auto_accept` consent into the profile
+  `shell-hooks-allowlist.json` under a cross-process lock (`record_approval`, atomic rename,
+  `approved_at` + `script_mtime_at_approval`), and long-lived layers re-sync config and allowlist
+  on the upstream 30-second cadence (`DEFAULT_RESYNC_SECONDS`, `resync_if_due`,
+  `from_config_with_interval`). Added/approved/revoked/removed hooks take effect without a
+  restart; malformed `hooks:` entries and unreadable/corrupt allowlists add but never disarm
+  existing guards; successful allowlist writes may be revoked by clearing the record; in-memory
+  unsaved consent ends when a hook leaves the config.
+- **Hook transforms and auxiliary observers**: `PluginHost::transform_llm_output` (first
+  non-empty string wins), `transform_terminal_output` (first string wins) and
+  `pre_verify_continue_message` implement the upstream directive shapes. The native `run_turn`
+  loop applies `transform_llm_output` before persisting/returning the assistant reply, and the
+  dispatcher applies `transform_terminal_output` to terminal tool results. A
+  `TurnHooksAuxiliaryObserver` bridge delivers `pre_auxiliary_call`/`post_auxiliary_call` off-path
+  from the sync auxiliary-call observer to the async hook chain; CLI interactive and RPC
+  `auxiliary_task_client` attach it when a turn-hook chain is available. `ProfileHookRuntime`
+  implements `TurnHooks` as one chain.
+- **PluginContext registrations**: `register_cli_command` is a real worker registration with
+  host validation/collision checks (`cli_command_registrations`, `execute_cli_command`
+  invoking `handler_fn(raw_args)`; `setup_fn` metadata is preserved but argparse setup cannot be
+  projected into the host's clap parser), `register_automation_blueprint` validates and
+  namespaces blueprints `<plugin>:<key>` (`plugins::blueprints`,
+  `automation_blueprint_registrations`), `register_session_env` validates names (`HERMES_*`
+  reserved, cross-plugin collision checks) and resolves values per `session_id` through the
+  worker (`session_env_registrations`, `session_env_names`, `resolve_session_env`, fail-open and
+  filtered to declared names), and callable `register_system_prompt_section` callbacks are kept
+  in the worker and evaluated at prompt render time with session info
+  (`system_prompt_sections_with_session`, `system_prompt_sections_text_with_session`; empty/
+  reserved/oversize results are skipped with diagnostics; CLI chat supplies session/model
+  info). The static isolation audit no longer treats `register_cli_command` as a skipped method.
+- **Portable package adaptation** (`plugins::portable`): portable `plugin.json` packages load
+  without spawning the Python worker: the v1 manifest schema/name/field shapes are validated,
+  in-root `skills/<name>/SKILL.md` skills (frontmatter constraints, 1 MiB cap, containment,
+  namespace slug) register through the same host skill registry, and `mcp.json` stdio/
+  streamable-http servers translate to native config maps with `${PLUGIN_ROOT}`/
+  `${PLUGIN_DATA}` containment, reserved-env/command/URL/header validation, extension
+  `trust: untrusted` and `timeout` fields, and cross-plugin name collision rejection
+  (`mcp_server_registrations`). Malformed individual skills/servers are skipped with diagnostics.
+- **Runtime manifest gate and tool contract**: `requires_hermes` is version-gated at host load
+  (`HERMES_VERSION` override or crate version; invalid or unsatisfied specs skip the plugin with
+  a diagnostic) using shared manifest version helpers. `register_tool` metadata now carries
+  `max_result_size_chars` (clamped to the 2M host cap and applied to model-facing results) and
+  static/callable `deadline_floor` (`PluginTool::deadline_floor`,
+  `PluginHost::deadline_floor_for_tool`; callable declarations evaluate against call arguments
+  and malformed/raising declarations degrade to no floor). Direct `PluginTool::call_for_model`
+  applies closed-schema unknown-argument refusal before dispatch. `hermes plugins show` prints
+  the static isolation `Runs in:` status (`plugin host` / `refused (plugins.isolation: host)` /
+  `Hermes process` plus the audit summary).
+
 ## Port-specific policy extensions
 
 - `plugins.entries.<key>.allowed_tools` (list): when present, only listed plugin tools register;
@@ -285,10 +337,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `tool_execution`/`llm_execution` middleware plus `llm_request` middleware application to
   provider request bodies remain host APIs without a native provider call site (`tool_request`
   middleware is applied by the native turn loop).
-- **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
-  (callables are evaluated at load with an empty mapping), session env resolvers, locales,
-  dashboard APIs, CLI commands (`register_cli_command` is a warned no-op in the host), portable
-  package skills/MCP adaptation and `register_automation_blueprint` remain unported. Ported
+- **Other PluginContext registration surfaces**: locales, dashboard APIs, `register_locale_dir`
+  and top-level `hermes <plugin-command>` clap parser projection (CLI commands are host-registered
+  and executable via `execute_cli_command`), plus child-spawn wiring of resolved session env into
+  terminal/execute_code subprocesses (the host resolution seam is implemented), remain unported.
+  Portable skills/MCP, callable session prompt sections, CLI commands, automation blueprints and
+  session env registrations are ported in the slice above. Ported
   registration surfaces include redaction patterns, `register_auxiliary_task`,
   `register_system_prompt_section`, middleware, commands, skills, data providers, object provider
   descriptors, `ctx.state`/events, `ctx.get_config`/`ctx.set_config`, `ctx.llm` and
@@ -305,13 +359,18 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   (`on_session_open`, `pre_command`, `on_session_finalize`, `on_session_delete`,
   `agent_loop_stopped`) and ACP lifecycle hooks (`on_session_open` on
   new/load/resume/fork, `pre_command` for local slash commands, `on_session_finalize` on
-  disconnect) are wired; remaining hooks such as API-request, streaming,
-  gateway platform-event, approval, kanban, cron, auxiliary-call, `pre_verify` transforms and
-  `transform_terminal_output`/`transform_llm_output` are not wired (host dispatch can be called
-  directly). Gateway API server turns load the runtime per turn while the messaging runner
-  shares one lazily; shell hooks have no 30-second live config/allowlist sync and
-  `--accept-hooks` auto-consent is process-local (not persisted to the allowlist). Desktop is
-  covered through the RPC `ProfileBackend` seam; there is no standalone desktop shell host.
+  disconnect) are wired. `transform_llm_output` and `transform_terminal_output` are wired to the
+  native turn loop/dispatcher, `pre_verify` has the host continue-message helper, and
+  `pre_auxiliary_call`/`post_auxiliary_call` reach the hook chain through the auxiliary observer
+  bridge in CLI interactive and RPC clients. Remaining hooks such as API-request, streaming,
+  gateway platform-event, approval, kanban and cron events are not wired to native call sites
+  (host dispatch can be called directly), and the native `run_turn` loop has no verify-on-stop
+  loop calling `pre_verify`. Gateway API server turns load the runtime per turn while the
+  messaging runner shares one lazily; shell hooks now re-sync config/allowlist on a 30-second
+  cadence and `--accept-hooks` consent is persisted to the allowlist (the gateway itself has no
+  periodic housekeeping loop calling `invoke`, so sync happens lazily on the next hook
+  invocation). Desktop is covered through the RPC `ProfileBackend` seam; there is no standalone
+  desktop shell host.
 - **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
   subset (declaration admission, plan/install/update/remove/list/admit/verify over
   `<profile>/pm/venv`, profile-local state + `lock.json` requirement hashes, offline/confirmation/
@@ -326,13 +385,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `HERMES_PLUGIN_CATALOG_URL`; the core-override/private-import audits are bounded static
   analyzers rather than a Python AST. Project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) are
   now listed and override user plugins by key.
-- **Manifest gates not enforced at runtime**: `requires_hermes` syntax is validated but not
-  version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
-  never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not
-  routed to dedicated loaders; portable `plugin.json` packages are discovered/listed but their
-  skills/MCP adaptation is not executed by this runtime. `platforms` is now enforced by the
-  host at load time (port policy; upstream's manifest parser only recognizes the field and gates
-  catalogs on it).
+- **Manifest gates bounded**: `requires_hermes` is now version-gated at host load using the
+  shared version helpers (`HERMES_VERSION` override) and `platforms` remains enforced; runtime
+  `python_dependencies` admission/install is still surfaced through PM/CLI rather than automatic
+  at load, and `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not routed
+  to dedicated loaders. Portable `plugin.json` skills/MCP adaptation now loads without the Python
+  worker; `locales` packs and desktop extension declarations beyond trust/timeout remain bounded.
 - **OS isolation/sandboxing**: the worker receives a filtered env and can run under a configured
   launcher prefix; worker/shell-hook/PM cleanup now terminates Unix process groups (SIGTERM then
   SIGKILL) and Windows hard kills use `taskkill /T /F`, but this crate still does not create a
@@ -342,8 +400,9 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   tool calls, worker start/handshake and PM commands remain bounded by their own deadlines.
   Invalid/negative timeout values silently fall back to defaults in this bounded port.
 - **CLI presentation**: existing `hermes plugins` list/show/enable/disable/config/capabilities/
-  validate/idle-tasks behavior is preserved; host status reporting and `Runs in:` lines are not
-  added to `plugins show`.
-- **Tool result normalization**: model-facing results are bounded to 2M chars and errors are
-  sanitized; upstream's argument validation/unknown-arg flags and per-tool `deadline_floor` /
-  `max_result_size_chars` metadata are not bridged.
+  validate/idle-tasks behavior is preserved; `plugins show` now prints the static isolation
+  `Runs in:` line. Full host status reporting beyond the static audit remains bounded.
+- **Tool result normalization**: model-facing results are bounded to the default 2M chars (or
+  the tool's `max_result_size_chars`), errors are sanitized, closed-schema unknown arguments are
+  refused before dispatch, and static/callable `deadline_floor` metadata is bridged; built-in
+  tool argument warning/coercion stays in the existing `arg_validation`/dispatcher layer.
