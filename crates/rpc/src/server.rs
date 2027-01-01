@@ -8946,10 +8946,7 @@ impl RpcServer {
                     let mut state = lock(&session.state);
                     let admission_id = state.current_admission_id.take();
                     let admission_generation = state.current_generation.take();
-                    state.running = false;
                     state.turn_started_at = None;
-                    state.cancel = None;
-                    state.steer = None;
                     state.last_active = now;
                     state.inflight_user = None;
                     state.inflight_assistant.clear();
@@ -9007,6 +9004,12 @@ impl RpcServer {
                 }
                 self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
+                {
+                    let mut state = lock(&session.state);
+                    state.running = false;
+                    state.cancel = None;
+                    state.steer = None;
+                }
                 TurnEnd::Completed(response)
             }
             Err(failure) => {
@@ -9026,10 +9029,7 @@ impl RpcServer {
                     let mut state = lock(&session.state);
                     let admission_id = state.current_admission_id.take();
                     let admission_generation = state.current_generation.take();
-                    state.running = false;
                     state.turn_started_at = None;
-                    state.cancel = None;
-                    state.steer = None;
                     state.last_active = now;
                     state.inflight_user = None;
                     state.inflight_assistant.clear();
@@ -9086,6 +9086,12 @@ impl RpcServer {
                 }
                 self.attach_context_fields(&sid, &mut payload).await;
                 self.emit(&sid, "message.complete", Some(payload));
+                {
+                    let mut state = lock(&session.state);
+                    state.running = false;
+                    state.cancel = None;
+                    state.steer = None;
+                }
                 if cancelled {
                     TurnEnd::Cancelled
                 } else {
