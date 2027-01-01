@@ -823,6 +823,7 @@ async fn openai_facade_streams_tool_call_deltas_and_reaps_concurrent_sessions() 
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn client_errors_cover_spawn_probe_auth_exit_timeout_and_cleanup() {
     let _probe_cache_guard = PROBE_CACHE_TEST_LOCK
         .lock()
