@@ -131,6 +131,9 @@ pub struct LazyTools {
 fn utility_allowed(config: &ServerConfig, kind: UtilityKind) -> bool {
     match kind {
         UtilityKind::ListResources | UtilityKind::ReadResource => config.resources_enabled,
+        UtilityKind::SubscribeResource | UtilityKind::UnsubscribeResource => {
+            config.resources_enabled && config.resource_subscriptions
+        }
         UtilityKind::ListPrompts | UtilityKind::GetPrompt => config.prompts_enabled,
         UtilityKind::ListEventTypes
         | UtilityKind::SubscribeEvent

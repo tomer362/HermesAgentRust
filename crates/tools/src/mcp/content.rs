@@ -7,6 +7,7 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::blob_cache::{BlobKind, McpBlobCache};
 use super::schema::strip_unicode_tags;
 
 /// Hard ceiling for one MCP text payload (chars), far above the spillover threshold so only
@@ -59,9 +60,11 @@ fn decode_bounded_base64(data: &str, what: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// Validate one MCP `image`/`audio` content block: type, `image/*`/`audio/*` MIME, bounded base64
-/// and decoded byte cap. Errors are human-readable and contain no payload bytes.
-pub fn validate_media_block(block: &Value, expected_kind: &str) -> Result<ValidatedMedia, String> {
+/// Validate one MCP `image`/`audio` content block and return its metadata plus decoded bytes.
+pub fn decode_media_block(
+    block: &Value,
+    expected_kind: &str,
+) -> Result<(ValidatedMedia, Vec<u8>), String> {
     let object = block
         .as_object()
         .ok_or_else(|| format!("{expected_kind} content block must be an object"))?;
@@ -92,13 +95,20 @@ pub fn validate_media_block(block: &Value, expected_kind: &str) -> Result<Valida
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{expected_kind} block is missing string data"))?;
-    let decoded = decode_bounded_base64(data, &format!("{expected_kind} block"))?;
-    Ok(ValidatedMedia {
+    let raw = decode_bounded_base64(data, &format!("{expected_kind} block"))?;
+    let media = ValidatedMedia {
         kind: expected_kind.to_owned(),
         mime_type,
         base64_chars: data.trim().len(),
-        decoded_bytes: decoded.len(),
-    })
+        decoded_bytes: raw.len(),
+    };
+    Ok((media, raw))
+}
+
+/// Validate one MCP `image`/`audio` content block: type, `image/*`/`audio/*` MIME, bounded base64
+/// and decoded byte cap. Errors are human-readable and contain no payload bytes.
+pub fn validate_media_block(block: &Value, expected_kind: &str) -> Result<ValidatedMedia, String> {
+    decode_media_block(block, expected_kind).map(|(media, _)| media)
 }
 
 /// Validate and decode an embedded-resource base64 blob with the same pre-decode/decoded caps.
@@ -145,6 +155,15 @@ impl CallToolResult {
 
     /// Render to the JSON string handed to the model (upstream `_render_call_tool_result`).
     pub fn render_for_model(&self, server_name: &str) -> String {
+        self.render_for_model_with_cache(server_name, None)
+    }
+
+    /// Render with an optional binary-blob cache for MCP image/audio/resource blocks.
+    pub fn render_for_model_with_cache(
+        &self,
+        server_name: &str,
+        blob_cache: Option<&dyn McpBlobCache>,
+    ) -> String {
         if self.is_error {
             let raw = error_result_text(&self.content);
             let message = if raw.is_empty() {
@@ -154,7 +173,8 @@ impl CallToolResult {
             };
             return tool_error_json(&sanitize_error(&truncate_mcp_text_result(&message)));
         }
-        let (mut text_result, usable_parts) = render_content_blocks(&self.content, server_name);
+        let (mut text_result, usable_parts) =
+            render_content_blocks(&self.content, server_name, blob_cache);
         let mut structured = capped_structured_content(self.structured_content.as_ref());
         let meta = strip_reserved_meta_keys(self.meta.as_ref());
         if structured.is_some() && usable_parts > 0 {
@@ -284,7 +304,53 @@ fn error_result_text(content: &[Value]) -> String {
     out
 }
 
-fn render_resource_block(block: &Value, server_name: &str) -> String {
+pub(crate) fn render_resource_blob(
+    blob: &str,
+    uri: &str,
+    mime: &str,
+    blob_cache: Option<&dyn McpBlobCache>,
+) -> String {
+    let kind = if mime.is_empty() {
+        "unknown type"
+    } else {
+        mime
+    };
+    match validate_resource_blob(blob) {
+        Ok(raw) => match blob_cache {
+            Some(cache) => match cache.store(BlobKind::Document, uri, mime, &raw) {
+                Ok(path) => format!(
+                    "[MCP resource saved to {path} ({kind}, {} bytes) — read it with read_file or terminal tools]",
+                    raw.len()
+                ),
+                Err(error) => {
+                    let detail: String = sanitize_error(&error).chars().take(160).collect();
+                    format!(
+                        "[MCP embedded resource could not be cached: {kind} (uri={uri}; {detail})]"
+                    )
+                }
+            },
+            None => format!(
+                "[MCP embedded resource received ({} bytes, {}, uri={}) but document caching is unavailable in this build]",
+                raw.len(),
+                kind,
+                uri
+            ),
+        },
+        Err(error) if error.contains("too large") => {
+            format!(
+                "[MCP embedded resource rejected: {}]",
+                sanitize_error(&error)
+            )
+        }
+        Err(_) => format!("[MCP embedded resource could not be decoded: {kind} (uri={uri})]"),
+    }
+}
+
+fn render_resource_block(
+    block: &Value,
+    server_name: &str,
+    blob_cache: Option<&dyn McpBlobCache>,
+) -> String {
     let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
     let has_resource = block.get("resource").is_some();
     let has_uri = block.get("uri").and_then(Value::as_str).is_some();
@@ -331,23 +397,7 @@ fn render_resource_block(block: &Value, server_name: &str) -> String {
         .and_then(Value::as_str)
         .map(strip_unicode_tags)
         .unwrap_or_default();
-    let kind = if mime.is_empty() {
-        "unknown type"
-    } else {
-        &mime
-    };
-    match validate_resource_blob(blob) {
-        Ok(raw) => format!(
-            "[MCP embedded resource received ({} bytes, {}, uri={}) but document caching is unavailable in this build]",
-            raw.len(),
-            kind,
-            uri
-        ),
-        Err(error) if error.contains("too large") => {
-            format!("[MCP embedded resource rejected: {error}]")
-        }
-        Err(_) => format!("[MCP embedded resource could not be decoded: {kind} (uri={uri})]"),
-    }
+    render_resource_blob(blob, &uri, &mime, blob_cache)
 }
 
 fn render_dropped_block_notice(block: &Value, block_type: &str) -> String {
@@ -377,7 +427,11 @@ fn render_dropped_block_notice(block: &Value, block_type: &str) -> String {
     )
 }
 
-fn render_content_blocks(content: &[Value], server_name: &str) -> (String, usize) {
+fn render_content_blocks(
+    content: &[Value],
+    server_name: &str,
+    blob_cache: Option<&dyn McpBlobCache>,
+) -> (String, usize) {
     let mut parts: Vec<String> = Vec::new();
     let mut usable_parts = 0usize;
     for block in content {
@@ -392,11 +446,36 @@ fn render_content_blocks(content: &[Value], server_name: &str) -> (String, usize
         }
         let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(block_type, "image" | "audio") {
-            match validate_media_block(block, block_type) {
-                Ok(media) => parts.push(format!(
-                    "[MCP {} received ({}, {} base64 chars, {} decoded bytes) but media caching is unavailable in this build]",
-                    media.kind, media.mime_type, media.base64_chars, media.decoded_bytes
-                )),
+            match decode_media_block(block, block_type) {
+                Ok((media, raw)) => match blob_cache {
+                    Some(cache) => {
+                        let kind = if media.kind == "image" {
+                            BlobKind::Image
+                        } else {
+                            BlobKind::Audio
+                        };
+                        let hint = format!(
+                            "mcp-{}{}",
+                            media.kind,
+                            kind.fallback_extension(&media.mime_type)
+                        );
+                        match cache.store(kind, &hint, &media.mime_type, &raw) {
+                            Ok(path) => parts.push(format!("MEDIA:{path}")),
+                            Err(error) => {
+                                let detail: String =
+                                    sanitize_error(&error).chars().take(160).collect();
+                                parts.push(format!(
+                                    "[MCP {} block could not be cached: {} ({detail})]",
+                                    media.kind, media.mime_type
+                                ));
+                            }
+                        }
+                    }
+                    None => parts.push(format!(
+                        "[MCP {} received ({}, {} base64 chars, {} decoded bytes) but media caching is unavailable in this build]",
+                        media.kind, media.mime_type, media.base64_chars, media.decoded_bytes
+                    )),
+                },
                 Err(error) => parts.push(format!(
                     "[MCP {block_type} block rejected: {}]",
                     sanitize_error(&error)
@@ -405,7 +484,7 @@ fn render_content_blocks(content: &[Value], server_name: &str) -> (String, usize
             usable_parts += 1;
             continue;
         }
-        let rendered = render_resource_block(block, server_name);
+        let rendered = render_resource_block(block, server_name, blob_cache);
         if !rendered.is_empty() {
             parts.push(rendered);
             usable_parts += 1;

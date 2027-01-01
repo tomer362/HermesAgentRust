@@ -337,7 +337,10 @@ impl McpTool {
                     }
                 };
                 match outcome {
-                    Ok(result) => result.render_for_model(&self.adapted.server_name),
+                    Ok(result) => result.render_for_model_with_cache(
+                        &self.adapted.server_name,
+                        client.blob_cache(),
+                    ),
                     Err(McpError::Cancelled(_)) => {
                         tool_error_json("MCP call interrupted: user cancelled the turn")
                     }
@@ -401,6 +404,10 @@ pub fn connection_tools(
     if config.resources_enabled && initialize.advertises_resources() {
         add_utility(UtilityKind::ListResources);
         add_utility(UtilityKind::ReadResource);
+        if config.resource_subscriptions && initialize.advertises_resource_subscribe() {
+            add_utility(UtilityKind::SubscribeResource);
+            add_utility(UtilityKind::UnsubscribeResource);
+        }
     }
     if config.prompts_enabled && initialize.advertises_prompts() {
         add_utility(UtilityKind::ListPrompts);
