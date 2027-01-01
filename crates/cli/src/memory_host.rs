@@ -10,7 +10,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hermes_runtime::TurnHooks;
-use hermes_tools::memory_provider::{MemoryManager, MemoryProviderRegistry};
+use hermes_tools::memory_provider::{
+    MemoryManager, MemoryProviderRegistry, PRE_COMPRESS_CHECKPOINT_API_VERSION,
+    sanitize_memory_context, with_manager,
+};
 use hermes_tools::memory_turn::{CompositeTurnHooks, MemoryTurnHooks};
 
 /// Attach the default registry's provider lifecycle hook (on_profile_created / on_profile_renamed).
@@ -123,9 +126,58 @@ pub fn attach_with_registry(
     (tools, manager, hooks)
 }
 
+/// Gather provider pre-compress context for manual `/compress` (`/compress` preparation).
+/// Mirrors the automatic turn-loop gate: with `compression.checkpoint_required` armed a
+/// missing provider checkpoints fail closed with the shared remediation message; otherwise
+/// provider context is best-effort and sanitized for the summary request.
+pub fn manual_compress_memory_context(
+    manager: Option<&Arc<Mutex<MemoryManager>>>,
+    transcript: &[hermes_contracts::Message],
+    require_checkpoint: bool,
+) -> Result<String, String> {
+    let Some(manager) = manager else {
+        return if require_checkpoint {
+            Err(hermes_runtime::compaction::checkpoint_unavailable(
+                "no active provider implements checkpoint API v2",
+                true,
+            ))
+        } else {
+            Ok(String::new())
+        };
+    };
+    let raw = hermes_runtime::compaction::raw_messages(transcript);
+    let evidence = hermes_runtime::compaction::direct_messages(transcript);
+    with_manager(manager, |manager| {
+        if require_checkpoint
+            && !manager.supports_pre_compress_checkpoint(PRE_COMPRESS_CHECKPOINT_API_VERSION)
+        {
+            return Err(hermes_runtime::compaction::checkpoint_unavailable(
+                "no active provider implements checkpoint API v2",
+                true,
+            ));
+        }
+        match manager.on_pre_compress(
+            &raw,
+            Some(&evidence),
+            require_checkpoint,
+            PRE_COMPRESS_CHECKPOINT_API_VERSION,
+        ) {
+            Ok(context) => Ok(sanitize_memory_context(&context)),
+            Err(reason) if require_checkpoint => {
+                Err(hermes_runtime::compaction::checkpoint_unavailable(
+                    &format!("provider checkpoint API v2 failed: {reason}"),
+                    false,
+                ))
+            }
+            Err(_) => Ok(String::new()),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_contracts::Message;
     use hermes_tools::memory_provider::{
         MemoryProvider, MemoryProviderInit, ProviderToolContext, RecallStatus, TurnStartContext,
     };
@@ -253,6 +305,126 @@ mod tests {
             seen.iter()
                 .any(|event| event == "sync:sess-1:remember tea:noted"),
             "{seen:?}"
+        );
+    }
+
+    struct CheckpointFake {
+        api_version: u32,
+        fail: bool,
+        inputs: Arc<Mutex<Vec<Vec<Value>>>>,
+    }
+
+    impl MemoryProvider for CheckpointFake {
+        fn name(&self) -> &str {
+            "checkpoint_fake"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn pre_compress_checkpoint_api_version(&self) -> u32 {
+            self.api_version
+        }
+        fn on_pre_compress(&mut self, _messages: &[Value]) -> String {
+            if self.fail {
+                String::new()
+            } else {
+                "provider fact".to_owned()
+            }
+        }
+        fn on_pre_compress_checked(
+            &mut self,
+            messages: &[Value],
+            require_checkpoint: bool,
+        ) -> Result<String, String> {
+            self.inputs.lock().unwrap().push(messages.to_vec());
+            if self.fail && require_checkpoint {
+                Err("store down".to_owned())
+            } else if self.fail {
+                Ok(String::new())
+            } else {
+                Ok("provider fact".to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn manual_compress_memory_context_gate_and_provider_inputs() {
+        let transcript = vec![
+            Message::User {
+                content: "raw user".to_owned(),
+            },
+            Message::Assistant {
+                content: "raw assistant".to_owned(),
+                reasoning: Vec::new(),
+            },
+        ];
+        let incapable = manual_compress_memory_context(None, &transcript, true).unwrap_err();
+        assert!(
+            incapable.starts_with("BLOCKED_MISSING_PREREQUISITE:")
+                && incapable.contains("compression.checkpoint_required"),
+            "{incapable}"
+        );
+        assert_eq!(
+            manual_compress_memory_context(None, &transcript, false).unwrap(),
+            ""
+        );
+
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = MemoryManager::new();
+        manager
+            .add_provider(Box::new(CheckpointFake {
+                api_version: 2,
+                fail: false,
+                inputs: Arc::clone(&inputs),
+            }))
+            .unwrap();
+        let manager = Arc::new(Mutex::new(manager));
+        let context = manual_compress_memory_context(Some(&manager), &transcript, false).unwrap();
+        assert_eq!(context, "provider fact");
+        // v2 providers receive the direct user/assistant evidence rows.
+        assert_eq!(
+            &*inputs.lock().unwrap(),
+            &[vec![
+                json!({"role": "user", "content": "raw user"}),
+                json!({"role": "assistant", "content": "raw assistant"}),
+            ]]
+        );
+
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let mut failing = MemoryManager::new();
+        failing
+            .add_provider(Box::new(CheckpointFake {
+                api_version: 2,
+                fail: true,
+                inputs: Arc::clone(&inputs),
+            }))
+            .unwrap();
+        let failing = Arc::new(Mutex::new(failing));
+        assert_eq!(
+            manual_compress_memory_context(Some(&failing), &transcript, false).unwrap(),
+            ""
+        );
+        let blocked =
+            manual_compress_memory_context(Some(&failing), &transcript, true).unwrap_err();
+        assert!(
+            blocked.starts_with("BLOCKED_MISSING_PREREQUISITE:")
+                && blocked.contains("provider checkpoint API v2 failed"),
+            "{blocked}"
+        );
+
+        let mut legacy = MemoryManager::new();
+        legacy
+            .add_provider(Box::new(CheckpointFake {
+                api_version: 1,
+                fail: false,
+                inputs: Arc::new(Mutex::new(Vec::new())),
+            }))
+            .unwrap();
+        let legacy = Arc::new(Mutex::new(legacy));
+        let blocked = manual_compress_memory_context(Some(&legacy), &transcript, true).unwrap_err();
+        assert!(
+            blocked.starts_with("BLOCKED_MISSING_PREREQUISITE:"),
+            "{blocked}"
         );
     }
 }

@@ -386,6 +386,22 @@ pub enum ManualPlan {
     Ready(Box<ManualPrepared>),
 }
 
+/// Apply provider pre-compress context to an already-prepared manual request (no-op for empty
+/// context). Used after preview/no-change checks so previews never trigger provider hooks.
+pub fn apply_manual_memory_context(
+    prepared: &mut ManualPrepared,
+    policy: &CompactionPolicy,
+    memory_context: &str,
+) -> Result<(), String> {
+    if memory_context.trim().is_empty() {
+        return Ok(());
+    }
+    prepared.request =
+        c::build_summary_request_with_memory_context(&prepared.window, policy, memory_context)
+            .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
 /// Shared preview/apply preparation: `--preview` performs no compression and leaves history
 /// untouched; apply splits `here [N]`, plans the window and builds the summary request.
 pub fn prepare_manual(
@@ -394,6 +410,19 @@ pub fn prepare_manual(
     policy: &CompactionPolicy,
     before_tokens: u64,
     session_id: &str,
+) -> Result<ManualPlan, String> {
+    prepare_manual_with_memory_context(transcript, request, policy, before_tokens, session_id, "")
+}
+
+/// [`prepare_manual`] with pre-compress memory-provider context embedded in the ready summary
+/// request. Preview and no-change plans do not build a request.
+pub fn prepare_manual_with_memory_context(
+    transcript: &[Message],
+    request: &CompressRequest,
+    policy: &CompactionPolicy,
+    before_tokens: u64,
+    session_id: &str,
+    memory_context: &str,
 ) -> Result<ManualPlan, String> {
     if request.preview {
         return Ok(ManualPlan::Preview(preview_report(
@@ -423,7 +452,8 @@ pub fn prepare_manual(
         window.focus = Some(focus.clone());
     }
     let summary_request =
-        c::build_summary_request(&window, policy).map_err(|error| format!("{error:?}"))?;
+        c::build_summary_request_with_memory_context(&window, policy, memory_context)
+            .map_err(|error| format!("{error:?}"))?;
     Ok(ManualPlan::Ready(Box::new(ManualPrepared {
         original: transcript.to_vec(),
         head,
@@ -1015,5 +1045,61 @@ mod tests {
         );
         assert!(noop.noop);
         assert!(noop.token_line.contains("(unchanged)"));
+    }
+
+    #[test]
+    fn provider_memory_context_embeds_in_ready_request_and_preview_skips_it() {
+        let history = history();
+        let policy = policy();
+        let context = "checkpoint fact from provider";
+        let preview = prepare_manual_with_memory_context(
+            &history,
+            &parse_compress_args("--preview"),
+            &policy,
+            5_000,
+            "sess-1",
+            context,
+        )
+        .unwrap();
+        assert!(matches!(preview, ManualPlan::Preview(_)));
+
+        let mut prepared = match prepare_manual_with_memory_context(
+            &history,
+            &parse_compress_args(""),
+            &policy,
+            5_000,
+            "sess-1",
+            context,
+        )
+        .unwrap()
+        {
+            ManualPlan::Ready(prepared) => prepared,
+            other => panic!("expected ready, got {other:?}"),
+        };
+        let request_text = serde_json::to_string(&prepared.request).unwrap();
+        assert!(
+            request_text.contains("MEMORY PROVIDER CONTEXT"),
+            "{request_text}"
+        );
+        assert!(
+            request_text.contains("checkpoint fact from provider"),
+            "{request_text}"
+        );
+        assert_eq!(
+            prepared.request.last().unwrap()["role"],
+            serde_json::json!("user")
+        );
+
+        // Empty context leaves the request unchanged; applying new context rebuilds it.
+        let before = prepared.request.clone();
+        apply_manual_memory_context(&mut prepared, &policy, "").unwrap();
+        assert_eq!(prepared.request, before);
+        apply_manual_memory_context(&mut prepared, &policy, "second provider fact").unwrap();
+        let updated = serde_json::to_string(&prepared.request).unwrap();
+        assert!(updated.contains("second provider fact"), "{updated}");
+        assert!(
+            !updated.contains("checkpoint fact from provider"),
+            "{updated}"
+        );
     }
 }
