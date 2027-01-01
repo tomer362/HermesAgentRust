@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -340,7 +340,14 @@ fn unanswered_prompt_times_out_and_blocks_the_write() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"write it\n").unwrap();
     stdin.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(3000));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "approval timeout prompt did not exit after 30s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
