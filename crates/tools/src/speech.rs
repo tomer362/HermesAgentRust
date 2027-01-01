@@ -26,6 +26,7 @@ use crate::media_providers::{
 };
 use crate::speech_audio::{self, FfmpegSttAudioProcessor, SttAudioProcessor};
 use crate::speech_command;
+use crate::speech_delivery;
 use crate::speech_local;
 use crate::speech_tags::{self, AuxiliarySpeechTagRewriter, SpeechTagRewriter};
 
@@ -162,6 +163,8 @@ pub struct TextToSpeech {
     command_runner: Arc<dyn CommandRunner>,
     tag_rewriter: Arc<dyn SpeechTagRewriter>,
     sleeper: Arc<dyn media::MediaSleeper>,
+    delivery_processor: Option<Arc<dyn speech_delivery::AudioPostProcessor>>,
+    delivery_platform: Option<String>,
 }
 
 impl TextToSpeech {
@@ -173,6 +176,8 @@ impl TextToSpeech {
             command_runner: Arc::new(ProcessCommandRunner),
             tag_rewriter: Arc::new(AuxiliarySpeechTagRewriter::new(profile, None)),
             sleeper: Arc::new(media::TokioSleeper),
+            delivery_processor: None,
+            delivery_platform: None,
         }
     }
 
@@ -184,6 +189,8 @@ impl TextToSpeech {
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: Arc::clone(&self.tag_rewriter),
             sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
         }
     }
 
@@ -195,6 +202,8 @@ impl TextToSpeech {
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: Arc::clone(&self.tag_rewriter),
             sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
         }
     }
 
@@ -206,6 +215,8 @@ impl TextToSpeech {
             command_runner: runner,
             tag_rewriter: Arc::clone(&self.tag_rewriter),
             sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
         }
     }
 
@@ -217,6 +228,8 @@ impl TextToSpeech {
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: rewriter,
             sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
         }
     }
 
@@ -229,6 +242,40 @@ impl TextToSpeech {
             command_runner: Arc::clone(&self.command_runner),
             tag_rewriter: Arc::clone(&self.tag_rewriter),
             sleeper,
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
+        }
+    }
+
+    /// Inject the audio post-processing seam (ffmpeg concat/Opus conversion).
+    pub fn with_delivery_processor(
+        &self,
+        processor: Arc<dyn speech_delivery::AudioPostProcessor>,
+    ) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: Some(processor),
+            delivery_platform: self.delivery_platform.clone(),
+        }
+    }
+
+    /// Pin the destination platform for voice-bubble Opus conversion/delivery profiles
+    /// (defaults to `HERMES_SESSION_PLATFORM` from the profile environment).
+    pub fn with_delivery_platform(&self, platform: Option<String>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            tag_rewriter: Arc::clone(&self.tag_rewriter),
+            sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: platform,
         }
     }
 
@@ -245,6 +292,8 @@ impl TextToSpeech {
             command_runner,
             tag_rewriter: Arc::clone(&self.tag_rewriter),
             sleeper: Arc::clone(&self.sleeper),
+            delivery_processor: self.delivery_processor.clone(),
+            delivery_platform: self.delivery_platform.clone(),
         }
     }
 
@@ -437,16 +486,27 @@ impl TextToSpeech {
         } else {
             None
         };
-        let voice_compatible = command_config
-            .as_ref()
-            .is_some_and(|entry| entry.voice_compatible)
-            || plugin_provider
-                .as_ref()
-                .is_some_and(|entry| entry.voice_compatible());
+        let platform = self
+            .delivery_platform
+            .clone()
+            .or_else(|| media::profile_env(&self.profile, "HERMES_SESSION_PLATFORM"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let want_opus = speech_delivery::wants_opus_voice(&platform);
+        let delivery_profile =
+            speech_delivery::resolve_audio_delivery_profile(Some(&platform), &config);
         let default_extension = command_config
             .as_ref()
             .map(|entry| speech_command::command_tts_output_format(entry, None))
-            .unwrap_or_else(|| "mp3".to_owned());
+            .unwrap_or_else(|| {
+                if want_opus && speech_delivery::NATIVE_OPUS_PROVIDERS.contains(&provider.as_str())
+                {
+                    "ogg".to_owned()
+                } else {
+                    "mp3".to_owned()
+                }
+            });
         let base_path =
             match resolve_output_path(&self.profile, output_path.as_deref(), &default_extension) {
                 Ok(path) => path,
@@ -467,8 +527,27 @@ impl TextToSpeech {
             .and_then(|ext| ext.to_str())
             .unwrap_or("mp3")
             .to_owned();
-        let mut generated = Vec::new();
-        let mut paths = Vec::new();
+        let processor: Arc<dyn speech_delivery::AudioPostProcessor> =
+            self.delivery_processor.clone().unwrap_or_else(|| {
+                Arc::new(speech_delivery::FfmpegAudioPostProcessor::new(
+                    &self.profile,
+                    Arc::clone(&self.command_runner),
+                ))
+            });
+        let voice_kind = if let Some(entry) = command_config.as_ref() {
+            speech_delivery::VoiceDeliveryKind::Command {
+                voice_compatible: entry.voice_compatible,
+            }
+        } else if let Some(plugin) = plugin_provider.as_ref() {
+            speech_delivery::VoiceDeliveryKind::Plugin {
+                voice_compatible: plugin.voice_compatible(),
+            }
+        } else {
+            speech_delivery::VoiceDeliveryKind::Builtin
+        };
+        let mut generated: Vec<PathBuf> = Vec::new();
+        let mut encoded_paths: Vec<PathBuf> = Vec::new();
+        let mut chunk_voice_flags: Vec<bool> = Vec::new();
         for (index, chunk) in chunks.iter().enumerate() {
             let target = if chunks.len() > 1 {
                 base_path.with_file_name(format!(
@@ -500,8 +579,25 @@ impl TextToSpeech {
                 .await;
             match result {
                 Ok(()) => {
-                    paths.push(target.display().to_string());
-                    generated.push(target);
+                    generated.push(target.clone());
+                    let repaired =
+                        speech_delivery::repair_ogg_container(&target, processor.as_ref()).await;
+                    if repaired != target {
+                        generated.push(repaired.clone());
+                    }
+                    let (final_chunk, chunk_voice) = speech_delivery::finalize_voice_delivery(
+                        repaired,
+                        provider.as_str(),
+                        voice_kind,
+                        want_opus,
+                        processor.as_ref(),
+                    )
+                    .await;
+                    if final_chunk != target {
+                        generated.push(final_chunk.clone());
+                    }
+                    encoded_paths.push(final_chunk);
+                    chunk_voice_flags.push(chunk_voice);
                 }
                 Err(error) => {
                     for path in &generated {
@@ -514,7 +610,45 @@ impl TextToSpeech {
                 }
             }
         }
-        let mut media_tag = paths
+        let voice_compatible =
+            !chunk_voice_flags.is_empty() && chunk_voice_flags.iter().all(|flag| *flag);
+        let first_extension = encoded_paths
+            .first()
+            .and_then(|path| path.extension())
+            .and_then(|value| value.to_str())
+            .unwrap_or(&extension);
+        let delivery_base = base_path.with_extension(first_extension);
+        let (final_paths, combined_chunks) = match speech_delivery::build_audio_delivery_files(
+            &encoded_paths,
+            &delivery_base,
+            &delivery_profile,
+            voice_compatible,
+            processor.as_ref(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                for path in &generated {
+                    let _ = std::fs::remove_file(path);
+                }
+                return error_json(&format!("TTS delivery error ({provider}): {error}"));
+            }
+        };
+        let final_strings: Vec<String> = final_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        for path in &generated {
+            let is_final = final_paths.iter().any(|final_path| {
+                std::path::absolute(final_path).ok() == std::path::absolute(path).ok()
+                    && std::path::absolute(path).is_ok()
+            });
+            if !is_final {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let mut media_tag = final_strings
             .iter()
             .map(|path| format!("MEDIA:{path}"))
             .collect::<Vec<_>>()
@@ -524,18 +658,18 @@ impl TextToSpeech {
         }
         let mut payload = json!({
             "success": true,
-            "file_path": paths.first().cloned().unwrap_or_default(),
-            "file_paths": paths,
+            "file_path": final_strings.first().cloned().unwrap_or_default(),
+            "file_paths": final_strings,
             "media_tag": media_tag,
             "provider": provider,
             "voice_compatible": voice_compatible,
             "chunk_count": chunks.len(),
-            "delivery_file_count": paths.len(),
-            "combined_chunks": false,
+            "delivery_file_count": final_strings.len(),
+            "combined_chunks": combined_chunks,
             "delivery_profile": {
-                "platform": "default",
-                "max_file_bytes": 10 * 1024 * 1024,
-                "target_file_bytes": 8_912_896
+                "platform": delivery_profile.platform,
+                "max_file_bytes": delivery_profile.max_file_bytes,
+                "target_file_bytes": delivery_profile.target_file_bytes()
             }
         });
         media::redact_value(&mut payload);

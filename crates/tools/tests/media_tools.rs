@@ -26,10 +26,12 @@ use hermes_tools::media_providers::{
 use hermes_tools::registry::{self, Toolset};
 use hermes_tools::speech::{TextToSpeech, TranscribeAudio};
 use hermes_tools::speech_audio::SttAudioProcessor;
+use hermes_tools::speech_delivery::AudioPostProcessor;
 use hermes_tools::speech_tags::SpeechTagRewriter;
 use hermes_tools::video_generate::VideoGenerate;
 use hermes_tools::video_xai::{XaiVideoAction, XaiVideoTool};
 use hermes_tools::vision_analyze::VisionAnalyze;
+use hermes_tools::vision_history::MemoryVisionHistory;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -3532,4 +3534,552 @@ async fn managed_audio_gateway_retries_429_with_injected_sleeper() {
     assert_eq!(value["transcript"], "gateway transcript");
     assert_eq!(calls.lock().unwrap().len(), 4);
     assert_eq!(*sleeps.lock().unwrap(), vec![2.0, 1.0]);
+}
+
+struct RecordingDeliveryProcessor {
+    calls: Arc<Mutex<Vec<String>>>,
+    convert_ok: bool,
+    concat_ok: bool,
+}
+
+impl RecordingDeliveryProcessor {
+    fn new(convert_ok: bool, concat_ok: bool) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            convert_ok,
+            concat_ok,
+        }
+    }
+}
+
+#[async_trait]
+impl AudioPostProcessor for RecordingDeliveryProcessor {
+    async fn concat(
+        &self,
+        inputs: &[std::path::PathBuf],
+        output: &std::path::Path,
+        voice_compatible: bool,
+    ) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("concat:{}:{voice_compatible}", inputs.len()));
+        if !self.concat_ok {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        for path in inputs {
+            bytes.extend_from_slice(&std::fs::read(path).unwrap());
+        }
+        std::fs::write(output, bytes).unwrap();
+        true
+    }
+
+    async fn convert_to_opus(&self, input: &std::path::Path, output: &std::path::Path) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("convert:{}", input.display()));
+        if !self.convert_ok {
+            return false;
+        }
+        let bytes = std::fs::read(input).unwrap();
+        std::fs::write(output, [b"OggS".as_slice(), &bytes].concat()).unwrap();
+        true
+    }
+}
+
+#[tokio::test]
+async fn tts_container_repair_and_platform_opus_conversion_use_injected_processor() {
+    let (base, calls) = serve(|call| match call.path.as_str() {
+        "/tts" => {
+            assert_eq!(body_json(call)["text"], "hello xai");
+            (200, "ID3xai-mp3".to_owned(), "audio/mpeg")
+        }
+        "/audio/speech" => (200, "ID3openai-mp3".to_owned(), "audio/mpeg"),
+        other => (404, format!("not found: {other}"), "text/plain"),
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "tts:\n  provider: xai\n  xai:\n    base_url: {base}\n  delivery_profiles:\n    telegram:\n      max_file_bytes: 50000\n    discord:\n      max_file_bytes: 9000\n      safety_ratio: 0.5\n"
+    ));
+    fixture.env("XAI_API_KEY", "xai-key");
+    fixture.env("OPENAI_API_KEY", "openai-key");
+    let processor = Arc::new(RecordingDeliveryProcessor::new(true, true));
+    let calls_log = Arc::clone(&processor.calls);
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_delivery_processor(processor)
+        .with_delivery_platform(Some("telegram".to_owned()));
+    let output = fixture.profile.join("voice.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello xai", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(
+        value["file_path"],
+        fixture.profile.join("voice.ogg").display().to_string()
+    );
+    assert_eq!(value["voice_compatible"], true);
+    assert!(
+        value["media_tag"]
+            .as_str()
+            .unwrap()
+            .starts_with("[[audio_as_voice]]\nMEDIA:"),
+        "{value}"
+    );
+    assert_eq!(value["delivery_profile"]["platform"], "telegram");
+    assert_eq!(value["delivery_profile"]["max_file_bytes"], 50000);
+    assert_eq!(value["delivery_profile"]["target_file_bytes"], 42500);
+    let converted = fixture.profile.join("voice.ogg");
+    assert_eq!(std::fs::read(&converted).unwrap(), b"OggSID3xai-mp3");
+    assert!(!output.exists());
+    assert!(
+        calls_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("convert:") && call.contains("voice.mp3")),
+        "{:?}",
+        calls_log.lock().unwrap()
+    );
+
+    // An OpenAI response ignoring response_format="opus" into a .ogg path is repaired in place.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "tts:\n  provider: openai\n  openai:\n    base_url: {base}\n  delivery_profiles:\n    discord:\n      max_file_bytes: 9000\n      safety_ratio: 0.5\n"
+        ),
+    )
+    .unwrap();
+    let processor = Arc::new(RecordingDeliveryProcessor::new(true, true));
+    let calls_log = Arc::clone(&processor.calls);
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_delivery_processor(processor)
+        .with_delivery_platform(Some("discord".to_owned()));
+    let output = fixture.profile.join("repaired.ogg");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello openai", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["file_path"], output.display().to_string());
+    assert_eq!(value["voice_compatible"], false);
+    assert_eq!(std::fs::read(&output).unwrap(), b"OggSID3openai-mp3");
+    assert_eq!(calls_log.lock().unwrap().len(), 1);
+    assert_eq!(value["delivery_profile"]["platform"], "discord");
+    assert_eq!(value["delivery_profile"]["max_file_bytes"], 9000);
+    assert_eq!(value["delivery_profile"]["target_file_bytes"], 4500);
+
+    // When repair conversion fails, the .ogg path is renamed to the sniffed honest container.
+    let failing = Arc::new(RecordingDeliveryProcessor::new(false, true));
+    let tts = TextToSpeech::new(&fixture.profile).with_delivery_processor(failing);
+    let output = fixture.profile.join("mislabelled.ogg");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello openai", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    let honest = fixture.profile.join("mislabelled.mp3");
+    assert_eq!(value["file_path"], honest.display().to_string());
+    assert_eq!(std::fs::read(&honest).unwrap(), b"ID3openai-mp3");
+    assert!(!output.exists());
+    let recorded = calls.lock().unwrap();
+    let speech_calls: Vec<&Call> = recorded
+        .iter()
+        .filter(|call| call.path == "/audio/speech")
+        .collect();
+    assert_eq!(speech_calls.len(), 2);
+    assert_eq!(body_json(speech_calls[0])["response_format"], "opus");
+    assert_eq!(body_json(speech_calls[1])["response_format"], "opus");
+}
+
+#[tokio::test]
+async fn tts_default_ffmpeg_processor_builds_opus_command_with_fake_runner() {
+    let (base, _calls) = serve(|_| (200, "ID3xai-mp3".to_owned(), "audio/mpeg")).await;
+    let fixture = Fixture::new(&format!(
+        "tts:\n  provider: xai\n  xai:\n    base_url: {base}\n"
+    ));
+    fixture.env("XAI_API_KEY", "xai-key");
+    let runner = FakeRunner::new(|command| {
+        if command.starts_with("ffmpeg") {
+            assert!(command.contains("libopus"), "{command}");
+            let output = command
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_matches('\'');
+            std::fs::write(output, b"OggSffmpeg-opus").unwrap();
+        }
+        Ok(CommandOutput::default())
+    });
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_command_runner(Arc::new(runner.clone()))
+        .with_delivery_platform(Some("telegram".to_owned()));
+    let output = fixture.profile.join("ffmpeg-voice.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello ffmpeg", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    let converted = fixture.profile.join("ffmpeg-voice.ogg");
+    assert_eq!(value["file_path"], converted.display().to_string());
+    assert_eq!(std::fs::read(&converted).unwrap(), b"OggSffmpeg-opus");
+    assert_eq!(value["voice_compatible"], true);
+    assert_eq!(runner.commands().len(), 1);
+    assert!(
+        runner.commands()[0].starts_with("ffmpeg"),
+        "{:?}",
+        runner.commands()
+    );
+}
+
+#[tokio::test]
+async fn tts_chunk_combining_delivery_packing_and_oversize_refusal() {
+    let runner = FakeRunner::new(|command| {
+        let input = arg_value(command, "--in=").unwrap();
+        let output = arg_value(command, "--out=").unwrap();
+        std::fs::write(output, std::fs::read(input).unwrap()).unwrap();
+        Ok(CommandOutput::default())
+    });
+    let fixture = Fixture::new(
+        "tts:\n  provider: py-chunk\n  delivery_profiles:\n    discord:\n      max_file_bytes: 500\n      safety_ratio: 0.8\n  providers:\n    py-chunk:\n      type: command\n      command: \"fake-tts --in={input_path} --out={output_path}\"\n      output_format: mp3\n      max_text_length: 5\n",
+    );
+    let processor = Arc::new(RecordingDeliveryProcessor::new(true, true));
+    let calls_log = Arc::clone(&processor.calls);
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_command_runner(Arc::new(runner))
+        .with_delivery_processor(processor)
+        .with_delivery_platform(Some("discord".to_owned()));
+    let output = fixture.profile.join("combined.mp3");
+    let value = parse(
+        &tts.invoke(
+            &json!({"text": "alpha beta gamma", "output_path": output.display().to_string()}),
+        )
+        .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["chunk_count"], 3);
+    assert_eq!(value["combined_chunks"], true);
+    assert_eq!(value["delivery_file_count"], 1);
+    assert_eq!(value["file_path"], output.display().to_string());
+    assert_eq!(std::fs::read(&output).unwrap(), b"alphabetagamma");
+    assert_eq!(value["delivery_profile"]["platform"], "discord");
+    assert_eq!(value["delivery_profile"]["max_file_bytes"], 500);
+    assert_eq!(value["delivery_profile"]["target_file_bytes"], 400);
+    assert_eq!(*calls_log.lock().unwrap(), vec!["concat:3:false"]);
+    let leftover_chunks: Vec<_> = std::fs::read_dir(&fixture.profile)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("combined.chunk")
+        })
+        .collect();
+    assert!(leftover_chunks.is_empty(), "{leftover_chunks:?}");
+
+    // A final-encoded chunk above the platform hard limit fails closed with no deliverable left.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        "tts:\n  provider: py-chunk\n  delivery_profiles:\n    discord:\n      max_file_bytes: 2\n  providers:\n    py-chunk:\n      type: command\n      command: \"fake-tts --in={input_path} --out={output_path}\"\n      output_format: mp3\n      max_text_length: 5\n",
+    )
+    .unwrap();
+    let processor = Arc::new(RecordingDeliveryProcessor::new(true, true));
+    let tts = TextToSpeech::new(&fixture.profile)
+        .with_command_runner(Arc::new(FakeRunner::new(|command| {
+            let input = arg_value(command, "--in=").unwrap();
+            let output = arg_value(command, "--out=").unwrap();
+            std::fs::write(output, std::fs::read(input).unwrap()).unwrap();
+            Ok(CommandOutput::default())
+        })))
+        .with_delivery_processor(processor)
+        .with_delivery_platform(Some("discord".to_owned()));
+    let output = fixture.profile.join("tiny.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "alpha beta", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], false, "{value}");
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("TTS delivery error (py-chunk)"), "{error}");
+    assert!(error.contains("exceeds discord delivery limit"), "{error}");
+    assert!(!output.exists());
+}
+
+#[tokio::test]
+async fn vision_native_attach_fast_path_embed_budget_dedupe_and_repeat_cap() {
+    let fixture = Fixture::new(
+        "agent:\n  image_input_mode: native\nvision:\n  max_calls_per_image: 2\n  embed_target_bytes: 65536\n",
+    );
+    let image = fixture.write_file("dense.png", &noise_png(128, 128));
+    let budget = Arc::new(MemoryVisionHistory::new());
+    let vision = VisionAnalyze::new(&fixture.profile)
+        .with_history_budget(budget.clone())
+        .with_session_id(Some("native-session".to_owned()));
+    let image_text = image.display().to_string();
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image_text, "question": "what is this?"}))
+            .await,
+    );
+    assert_eq!(value["_multimodal"], true, "{value}");
+    assert_eq!(value["meta"]["native_vision"], true);
+    assert_eq!(value["meta"]["size_bytes"], noise_png(128, 128).len());
+    let content = value["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("Question: what is this?"), "{text}");
+    assert!(text.contains("downscaled from 128x128"), "{text}");
+    let url = content[1]["image_url"]["url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,"));
+    assert!(url.len() <= 65536, "embed url too large: {}", url.len());
+    let decoded_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        url.split_once(',').unwrap().1,
+    )
+    .unwrap();
+    let decoded = image_codec::decode_png(&decoded_bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (64, 64));
+
+    // Second embed of the same image is allowed under the cap of 2.
+    let second = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image_text, "question": "again"}))
+            .await,
+    );
+    assert_eq!(second["_multimodal"], true, "{second}");
+    // Region crops share the same counter: the third load is refused with the upstream message.
+    let refused = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": image_text,
+                "question": "zoom",
+                "region": [0, 0, 32, 32]
+            }))
+            .await,
+    );
+    assert_eq!(refused["success"], false, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("already been loaded"), "{error}");
+    assert!(error.contains("2 time(s)"), "{error}");
+    assert!(error.contains("max_calls_per_image = 2"), "{error}");
+
+    // A different image in the same session is unaffected.
+    let other = fixture.write_file("other.png", &test_png(4, 4, [1, 2, 3, 255]));
+    let allowed = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": other.display().to_string(), "question": "q"}))
+            .await,
+    );
+    assert_eq!(allowed["_multimodal"], true, "{allowed}");
+}
+
+#[tokio::test]
+async fn vision_native_turn_duplicate_and_failed_embed_release() {
+    let fixture = Fixture::new("vision:\n  max_calls_per_image: 1\n");
+    let image = fixture.write_file("pixel.png", &test_png(8, 8, [10, 20, 30, 255]));
+    let image_text = image.display().to_string();
+    let budget = Arc::new(MemoryVisionHistory::new());
+    let vision = VisionAnalyze::new(&fixture.profile)
+        .with_native_attach(true)
+        .with_history_budget(budget.clone())
+        .with_session_id(Some("turn-session".to_owned()))
+        .with_native_turn_images(vec![image_text.clone()]);
+    let duplicate = parse(
+        &vision
+            .invoke_vision(&json!({"image_url": image_text, "question": "q"}))
+            .await,
+    );
+    assert_eq!(duplicate["success"], true, "{duplicate}");
+    assert_eq!(duplicate["already_in_context"], true);
+    assert!(duplicate.get("_multimodal").is_none(), "{duplicate}");
+    // A region returns new detail, so it still embeds and consumes the cap slot.
+    let cropped = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": image_text,
+                "question": "zoom",
+                "region": [0, 0, 4, 4]
+            }))
+            .await,
+    );
+    assert_eq!(cropped["_multimodal"], true, "{cropped}");
+    assert!(
+        cropped["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("offset (0, 0)"),
+        "{cropped}"
+    );
+
+    // Failed embeds release their reserved slot: an undecodable JPEG crop fails, then the same
+    // path can still embed for real under cap=1.
+    let jpeg = fixture.write_file("photo.jpg", b"\xff\xd8\xff\xe0fake-jpeg");
+    let vision = VisionAnalyze::new(&fixture.profile)
+        .with_native_attach(true)
+        .with_history_budget(budget)
+        .with_session_id(Some("release-session".to_owned()));
+    let failed = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": jpeg.display().to_string(),
+                "question": "q",
+                "region": [0, 0, 2, 2]
+            }))
+            .await,
+    );
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("region cropping requires"),
+        "{failed}"
+    );
+    let succeeded = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": jpeg.display().to_string(),
+                "question": "q"
+            }))
+            .await,
+    );
+    assert_eq!(succeeded["_multimodal"], true, "{succeeded}");
+}
+
+#[tokio::test]
+async fn xai_video_storage_options_response_extras_and_edit_payload() {
+    let (base, _calls) =
+        serve_dynamic(
+            |call, _base| match (call.method.as_str(), call.path.as_str()) {
+                ("POST", "/videos/generations") => {
+                    let body = body_json(call);
+                    if body["prompt"] == "no storage" {
+                        assert!(body.get("storage_options").is_none(), "{body}");
+                        return (
+                            200,
+                            json!({"request_id": "req-nostore"}).to_string(),
+                            "application/json",
+                        );
+                    }
+                    assert_eq!(body["storage_options"]["public_url"], true);
+                    assert_eq!(body["storage_options"]["expires_after"], 120);
+                    let filename = body["storage_options"]["filename"].as_str().unwrap();
+                    assert!(filename.starts_with("hermes-xai-video-"), "{filename}");
+                    assert!(filename.ends_with(".mp4"), "{filename}");
+                    (
+                        200,
+                        json!({"request_id": "req-store"}).to_string(),
+                        "application/json",
+                    )
+                }
+                ("GET", "/videos/req-store") => (
+                    200,
+                    json!({
+                        "status": "done",
+                        "model": "grok-imagine-video",
+                        "video": {
+                            "url": "https://cdn.test/temp.mp4",
+                            "duration": 8,
+                            "file_output": {
+                                "public_url": "https://files.test/stored.mp4",
+                                "filename": "stored.mp4",
+                                "expires_at": "2027-01-01T00:00:00Z",
+                                "public_url_expires_at": "2027-01-02T00:00:00Z"
+                            }
+                        },
+                        "usage": {"cost": 0.5}
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+                ("GET", "/videos/req-nostore") => (
+                    200,
+                    json!({
+                        "status": "done",
+                        "video": {"url": "https://cdn.test/temporary.mp4", "duration": 8}
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+                ("POST", "/videos/edits") => {
+                    let body = body_json(call);
+                    assert_eq!(body["prompt"], "make it brighter");
+                    assert_eq!(body["storage_options"]["public_url"], true);
+                    let filename = body["storage_options"]["filename"].as_str().unwrap();
+                    assert!(filename.starts_with("hermes-xai-video-"), "{filename}");
+                    (
+                        200,
+                        json!({"request_id": "edit-store"}).to_string(),
+                        "application/json",
+                    )
+                }
+                ("GET", "/videos/edit-store") => (
+                    200,
+                    json!({
+                        "status": "done",
+                        "video": {
+                            "url": "https://cdn.test/edit-temp.mp4",
+                            "duration": 8,
+                            "file_output": {"public_url": "https://files.test/edit.mp4"}
+                        }
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+                ("GET", "/files/none") => (200, "unused".to_owned(), "text/plain"),
+                (_, other) => (404, format!("not found: {other}"), "text/plain"),
+            },
+        )
+        .await;
+    let fixture = Fixture::new(&format!(
+        "video_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n    storage:\n      enabled: true\n      public_url: true\n      expires_after: 120\n"
+    ));
+    fixture.env("XAI_API_KEY", "xai-video-key");
+    let tool = VideoGenerate::new(&fixture.profile);
+    let value = parse(&tool.invoke(&json!({"prompt": "stored video"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["video"], "https://files.test/stored.mp4");
+    assert_eq!(value["public_url"], "https://files.test/stored.mp4");
+    assert_eq!(value["temporary_url"], "https://cdn.test/temp.mp4");
+    assert_eq!(value["storage_enabled"], true);
+    assert_eq!(value["filename"], "stored.mp4");
+    assert_eq!(value["expires_at"], "2027-01-01T00:00:00Z");
+    assert_eq!(value["public_url_expires_at"], "2027-01-02T00:00:00Z");
+    assert_eq!(value["usage"]["cost"], 0.5);
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "video_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n    storage:\n      enabled: false\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "no storage"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["video"], "https://cdn.test/temporary.mp4");
+    assert_eq!(value["storage_enabled"], false);
+    assert!(value.get("public_url").is_none(), "{value}");
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "video_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n    storage:\n      enabled: true\n      expires_after: 120\n"
+        ),
+    )
+    .unwrap();
+    let edit = XaiVideoTool::new(&fixture.profile, XaiVideoAction::Edit);
+    let value = parse(
+        &edit
+            .invoke(
+                &json!({"prompt": "make it brighter", "video_url": "https://cdn.test/source.mp4"}),
+            )
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["video"], "https://files.test/edit.mp4");
+    assert_eq!(value["public_url"], "https://files.test/edit.mp4");
+    assert_eq!(value["storage_enabled"], true);
 }

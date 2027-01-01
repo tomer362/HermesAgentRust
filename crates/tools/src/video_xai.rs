@@ -203,6 +203,14 @@ impl XaiVideoTool {
         if self.action == XaiVideoAction::Extend {
             payload["duration"] = json!(duration);
         }
+        if let Some(options) = crate::image_external::xai_storage_options(
+            &self.profile,
+            "video_gen",
+            "hermes-xai-video",
+            "mp4",
+        ) {
+            payload["storage_options"] = options;
+        }
         let client = match http_client(60, Duration::from_secs(120)) {
             Ok(client) => client,
             Err((error, _)) => return fail(error, "api_error", model),
@@ -368,7 +376,7 @@ impl XaiVideoTool {
             "provider": "xai",
             "request_id": request_id,
             "operation": self.action.operation(),
-            "storage_enabled": stored_public.is_some()
+            "storage_enabled": config.xai.storage.enabled
         });
         if let Some(stored) = stored_public {
             value["public_url"] = json!(stored);
@@ -377,7 +385,13 @@ impl XaiVideoTool {
             }
         }
         if let Some(file_output) = video.get("file_output") {
-            for key in ["filename", "expires_at", "public_url_expires_at"] {
+            for key in [
+                "filename",
+                "expires_at",
+                "public_url_expires_at",
+                "public_url_error",
+                "storage_error",
+            ] {
                 if let Some(field) = file_output.get(key)
                     && !field.is_null()
                 {

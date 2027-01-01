@@ -114,6 +114,35 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   fallbacks (xAI `[pause]` pass, Gemini persona/transcript prompt composition with the upstream
   preamble and `{transcript}` substitution); rewrite failures/empty replies never fail
   synthesis.
+- **TTS delivery pipeline** (`speech_delivery.rs`, `crates/config/src/media.rs`): pure-Rust
+  audio container sniffing (`ogg`/`wav`/`mp3`/`aac`/`flac`/`m4a`/`mp4`/`webm`), `.ogg` container
+  repair (transcode in place through an injectable `AudioPostProcessor` seam, else rename to the
+  sniffed honest extension), `tts.delivery_profiles.<platform>` upload-limit overrides
+  (discord/telegram/default + `max_file_bytes`/`safety_ratio`), platform Opus conversion
+  (`HERMES_SESSION_PLATFORM` or `TextToSpeech::with_delivery_platform`, voice-bubble platforms
+  `telegram`/`matrix`/`whatsapp`/`signal`), long-form chunk combining and delivery packing
+  (conservative target groups, split-on-over-limit retry, `partNN` naming, fail-closed oversized
+  chunks, cleanup of temporary/non-final artifacts), and the production `ffmpeg` post-processor
+  over the injected `CommandRunner` seam (`TextToSpeech::with_delivery_processor`). Result
+  envelopes now report the resolved `delivery_profile`, `combined_chunks` and final `file_paths`.
+- **Vision history budgets + native multimodal attach** (`vision_history.rs`,
+  `vision_analyze.rs`, `crates/config/src/media.rs`): `vision.max_calls_per_image` parsing
+  (delegated-subagent default cap 3, main agent unlimited unless configured, 0 = unlimited),
+  `vision.embed_target_bytes` clamped to 64 KiB..4 MiB, stable image identity (resolved local
+  paths, fragment-stripped URLs, hashed data URLs; region crops share the same key), a bounded
+  per-session tracker seam (`VisionHistoryBudget` / `MemoryVisionHistory` /
+  `GlobalVisionHistory`, `VisionAnalyze::with_history_budget`) with atomic reservation and
+  release on failed embeds, active-turn native duplicate refusal (`already_in_context`),
+  and the `_multimodal` native tool-result fast path (`with_native_attach`,
+  `with_native_turn_images`, `with_delegated_child`; `agent.image_input_mode`
+  `native`/`text`/`auto` routing with the explicit-aux-vision override and catalog model
+  capability check) that downscales oversized embeds to the history budget and embeds the image
+  directly in the tool result.
+- **xAI video storage options** (`video_generate.rs`, `video_xai.rs`, `image_external.rs`):
+  both unified xAI generation and edit/extend submit the shared
+  `video_gen.xai.storage` `storage_options` payload (filename/prefix, `public_url`,
+  `expires_after`) and the unified response reports `public_url`/`temporary_url`,
+  `storage_enabled`, file-output retention fields and token usage.
 - **`image_generate`**: FAL.ai catalog subset (FLUX 2 Klein/Pro, Z-Image Turbo, Nano Banana
   Pro/2, GPT Image 1.5/2/2.5/2.6 tiers) with size-style families, supports/edit whitelists,
   queue submit + status/response polling, per-call opt-in Clarity upscale; local/data sources are
@@ -189,10 +218,13 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `source_image_role: "style"` in the dynamic schema, and provider error types such as
   `no_model_available`/`missing_dependency` are preserved.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
-  `crates/tools/tests/media_tools.rs` (30 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
+  `crates/tools/tests/media_tools.rs` (36 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
   image wires and local result caching, Krea URL caching, transcription command normalize/.silk/
   container-retry/oversize segmentation seams, managed audio gateway 429 retry with an injected
-  sleeper, plus native vision shapes, crop/scale notes,
+  sleeper, TTS container repair/Opus conversion/chunk combining/delivery packing with injected
+  processors and a fake runner for the default ffmpeg command, xAI video storage options and
+  response extras, native vision attach embed-budget downscale/repeat refusal/duplicate-turn
+  refusal/failed-embed release, plus native vision shapes, crop/scale notes,
   video metadata/frames, registry/plugin discovery/fake dispatch, managed FAL retry/billing/4xx
   and strict selection, managed Krea submit/poll/FAL fallback, local TTS/STT runtime commands
   and xAI tag rewrite fallback, xAI video edit/extend shapes/validation, dynamic provider
@@ -200,8 +232,9 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   inline budget downscale, FAL/xAI output download, injected-sleeper vision download retry and
   cross-kind rejection, vision temperature on all wire shapes and OpenRouter live-catalog
   clamping/cache/cost), plus module tests in `image_codec.rs`, `media.rs`, `vision_analyze.rs`,
-  `video_generate.rs`,
-  `media_providers.rs`, `speech_command.rs`, `speech_local.rs`, `speech_tags.rs`, `video_xai.rs`,
+  `vision_history.rs`, `video_generate.rs`,
+  `media_providers.rs`, `speech_command.rs`, `speech_delivery.rs`, `speech_local.rs`,
+  `speech_tags.rs`, `video_xai.rs`,
   `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
   and `post_setup.rs`.
 
@@ -229,20 +262,24 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   array shape.
 - **Vision/video analysis**: `auxiliary.vision.max_tokens` is forwarded on all three wire shapes,
   but the auxiliary client's `fallback_chain`, transient retry/backoff ladder and OAuth refresh
-  rungs are not wired into this tool's native wire implementation. Native multimodal
-  tool-result attach fast path, history embed budgets/repeat-image caps, duplicate-image refusal
-  and computer-use screenshot shrinking are not ported. Region crop/downscale works for PNG/BMP only. Anthropic is sent the Messages wire
-  shape with image/video blocks (the real Anthropic API does not accept video frames; providers
-  supporting Anthropic-compatible video may); Gemini native base normalization is limited to a
-  version-segment check (no Vertex Express `/publishers/google` completion). Video frame
-  extraction requires an `ffmpeg` binary or an injected runner, uses approximate evenly-spaced
-  timestamps from parsed container duration, and is not wired to provider-specific frame modes.
+  rungs are not wired into this tool's native wire implementation. History embed budgets,
+  repeat-image caps and active-turn duplicate refusal are ported for the native multimodal
+  attach path; embed-budget downscaling still depends on the built-in PNG/BMP codec (other
+  formats pass through unchanged when the codec cannot decode them), and computer-use screenshot
+  shrinking is not wired. Region crop/downscale works for PNG/BMP only. Anthropic is sent the
+  Messages wire shape with image/video blocks (the real Anthropic API does not accept video
+  frames; providers supporting Anthropic-compatible video may); Gemini native base normalization
+  is limited to a version-segment check (no Vertex Express `/publishers/google` completion).
+  Video frame extraction requires an `ffmpeg` binary or an injected runner, uses approximate
+  evenly-spaced timestamps from parsed container duration, and is not wired to provider-specific
+  frame modes.
 - **TTS**: Edge uses the command seam (`tts.edge.command` / `edge-tts` CLI) rather than a
   pure-Rust Edge WebSocket client; local NeuTTS/KittenTTS/Piper Python runtimes are not bundled
   (they run through the configured runtime command seam, with no automatic package installs or
-  model caches); xAI/Gemini tag rewrites have seams + deterministic fallbacks but delivery
-  packing/platform Opus conversion, OGG container repair and chunk combining remain gaps
-  (chunked output stays as separate `chunkNNN` files).
+  model caches); xAI/Gemini tag rewrites have seams + deterministic fallbacks; delivery/Opus
+  conversion defaults to an `ffmpeg` command (no bundled encoder), and command/plugin voice
+  opt-in conversions skip conversion on non-Opus platforms to preserve the legacy single-file
+  delivery contract.
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
   provides the local runtime seam), cloud silence trimming, streaming transcription, gateway
   voice-note integration, silence-aware segment cut placement (segments split at duration targets
@@ -250,10 +287,11 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   wired) and CAF-to-WAV conversion remain unported; DeepInfra STT model catalogs are not
   queried live (model must be pinned or supplied).
 - **Video generation**: FAL families and OpenRouter live catalog/capability clamping remain a
-  curated subset; xAI reference-image model validation and storage-options flows are simplified
-  (the shared `video_gen.xai.storage` config is parsed, but the video payload does not yet send
-  `storage_options`); edit/extend use `grok-imagine-video` and do not wire xAI OAuth credential
-  pooling; DeepInfra video provider is absent; local output download is best-effort and keeps
-  the URL on failure; OpenRouter video downloads do not reuse pooled credential rotation.
+  curated subset; xAI reference-image model validation remains simplified (storage options and
+  public/temporary URL response extras are wired through the shared `video_gen.xai.storage`
+  config); edit/extend use `grok-imagine-video` and do not wire xAI OAuth credential pooling;
+  DeepInfra video provider is absent; local output download is best-effort and keeps the URL on
+  failure (no download retry/cache refresh); OpenRouter video downloads do not reuse pooled
+  credential rotation.
 - **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
   unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.

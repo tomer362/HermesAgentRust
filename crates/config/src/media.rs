@@ -609,6 +609,12 @@ pub struct TtsLocalConfig {
     pub max_text_length: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TtsDeliveryProfileConfig {
+    pub max_file_bytes: Option<u64>,
+    pub safety_ratio: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TtsConfig {
     pub provider: String,
@@ -626,6 +632,8 @@ pub struct TtsConfig {
     pub kittentts: TtsLocalConfig,
     pub piper: TtsLocalConfig,
     pub providers: BTreeMap<String, CommandProviderConfig>,
+    /// `tts.delivery_profiles.<platform>.{max_file_bytes,safety_ratio}` overrides.
+    pub delivery_profiles: BTreeMap<String, TtsDeliveryProfileConfig>,
     pub provider_max_text_length: Option<usize>,
 }
 
@@ -675,6 +683,7 @@ impl Default for TtsConfig {
                 ..TtsLocalConfig::default()
             },
             providers: BTreeMap::new(),
+            delivery_profiles: BTreeMap::new(),
             provider_max_text_length: None,
         }
     }
@@ -770,8 +779,44 @@ impl TtsConfig {
                 "kittentts",
                 "piper",
                 "providers",
+                "delivery_profiles",
             ],
         );
+        let mut delivery_profiles = BTreeMap::new();
+        if let Some(profiles_node) = mapping(section, "delivery_profiles") {
+            for (platform, node) in mapping_entries(profiles_node) {
+                let key = platform.trim().to_ascii_lowercase();
+                if key.is_empty() || !node.is_mapping() {
+                    continue;
+                }
+                let max_file_bytes =
+                    field(node, "max_file_bytes")
+                        .and_then(scalar)
+                        .and_then(|value| match value {
+                            Scalar::Integer(number) if number > 0 => Some(number as u64),
+                            Scalar::String(text) => {
+                                text.trim().parse::<u64>().ok().filter(|value| *value > 0)
+                            }
+                            _ => None,
+                        });
+                let safety_ratio = field(node, "safety_ratio")
+                    .and_then(scalar)
+                    .and_then(|value| match value {
+                        Scalar::FloatingPoint(number) => Some(f64::from(number)),
+                        Scalar::Integer(number) => Some(number as f64),
+                        Scalar::String(text) => text.trim().parse::<f64>().ok(),
+                        _ => None,
+                    })
+                    .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0);
+                delivery_profiles.insert(
+                    key,
+                    TtsDeliveryProfileConfig {
+                        max_file_bytes,
+                        safety_ratio,
+                    },
+                );
+            }
+        }
         Self {
             provider: string_or(field(section, "provider"), &default.provider),
             speed: f64_or(field(section, "speed"), default.speed),
@@ -900,6 +945,7 @@ impl TtsConfig {
             kittentts: local_section(kittentts, &default.kittentts),
             piper: local_section(piper, &default.piper),
             providers,
+            delivery_profiles,
             provider_max_text_length: None,
         }
     }
@@ -1243,6 +1289,18 @@ pub struct MediaConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisionSection {
     pub embed_target_bytes: Option<usize>,
+    /// `vision.max_calls_per_image`: explicit per-image embed cap (0 = unlimited);
+    /// `None` falls back to the delegated-subagent cap (3) or unlimited on the main agent.
+    pub max_calls_per_image: Option<i64>,
+}
+
+/// `agent.image_input_mode` plus the explicit main `model.provider`/`model` name used by
+/// `vision_analyze`'s native multimodal attach route selector (`agent/image_routing.py`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInputPolicy {
+    pub mode: String,
+    pub main_provider: Option<String>,
+    pub main_model: Option<String>,
 }
 
 impl MediaConfig {
@@ -1289,6 +1347,16 @@ impl MediaConfig {
                     Scalar::Integer(number) if number > 0 => Some(number as usize),
                     _ => None,
                 }),
+            max_calls_per_image: vision_section_node
+                .and_then(|node| field(node, "max_calls_per_image"))
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::Integer(number) => Some(number.max(0)),
+                    Scalar::String(text) => {
+                        text.trim().parse::<i64>().ok().map(|number| number.max(0))
+                    }
+                    _ => None,
+                }),
         };
         Ok(Self {
             image_gen,
@@ -1299,6 +1367,47 @@ impl MediaConfig {
             vision_section,
         })
     }
+}
+
+/// `agent.image_input_mode` + main `model.provider`/`model` name for native vision routing.
+pub fn image_input_policy(document: &str) -> io::Result<ImageInputPolicy> {
+    let root = document_for(document)?;
+    let agent = root
+        .as_ref()
+        .and_then(|node| field(node, "agent"))
+        .filter(|node| node.is_mapping());
+    let mode = string_or(
+        agent.and_then(|node| field(node, "image_input_mode")),
+        "auto",
+    )
+    .trim()
+    .to_ascii_lowercase();
+    let model_node = root
+        .as_ref()
+        .and_then(|node| field(node, "model"))
+        .filter(|node| node.is_mapping());
+    let main_provider = optional_string(model_node.and_then(|node| field(node, "provider")));
+    let main_model = model_node
+        .and_then(|node| {
+            field(node, "model")
+                .or_else(|| field(node, "default"))
+                .or_else(|| field(node, "name"))
+        })
+        .and_then(|node| match scalar(node) {
+            Some(Scalar::String(text)) => Some(text.trim().to_owned()),
+            Some(Scalar::Integer(number)) => Some(number.to_string()),
+            _ => None,
+        })
+        .filter(|value| !value.is_empty());
+    Ok(ImageInputPolicy {
+        mode: if mode.is_empty() {
+            "auto".to_owned()
+        } else {
+            mode
+        },
+        main_provider,
+        main_model,
+    })
 }
 
 /// `security.allow_private_urls` (mirrors `WebConfig`'s private-URL policy key).
@@ -1559,5 +1668,45 @@ video_gen:
         let defaults = MediaConfig::parse("").unwrap();
         assert!(defaults.image_gen.xai.storage.enabled);
         assert_eq!(defaults.image_gen.xai.storage.expires_after, None);
+    }
+
+    #[test]
+    fn parses_tts_delivery_profiles_vision_caps_and_image_input_policy() {
+        let document = r#"
+agent:
+  image_input_mode: Native
+model:
+  provider: openai
+  model: gpt-6-astra
+tts:
+  delivery_profiles:
+    telegram:
+      max_file_bytes: 12345
+      safety_ratio: 0.5
+    discord:
+      max_file_bytes: nope
+      safety_ratio: 2
+vision:
+  max_calls_per_image: 3
+  embed_target_bytes: 4096
+"#;
+        let config = MediaConfig::parse(document).unwrap();
+        let telegram = config.tts.delivery_profiles.get("telegram").unwrap();
+        assert_eq!(telegram.max_file_bytes, Some(12345));
+        assert_eq!(telegram.safety_ratio, Some(0.5));
+        let discord = config.tts.delivery_profiles.get("discord").unwrap();
+        assert_eq!(discord.max_file_bytes, None);
+        assert_eq!(discord.safety_ratio, None);
+        assert_eq!(config.vision_section.max_calls_per_image, Some(3));
+        assert!(!config.tts.providers.contains_key("delivery_profiles"));
+        let policy = image_input_policy(document).unwrap();
+        assert_eq!(policy.mode, "native");
+        assert_eq!(policy.main_provider.as_deref(), Some("openai"));
+        assert_eq!(policy.main_model.as_deref(), Some("gpt-6-astra"));
+        let defaults = MediaConfig::parse("").unwrap();
+        assert_eq!(defaults.vision_section.max_calls_per_image, None);
+        assert_eq!(image_input_policy("").unwrap().mode, "auto");
+        let negative = MediaConfig::parse("vision:\n  max_calls_per_image: -4\n").unwrap();
+        assert_eq!(negative.vision_section.max_calls_per_image, Some(0));
     }
 }
