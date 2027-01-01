@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDateTime};
 use hermes_config::document as doc;
 use regex::Regex;
 
@@ -215,12 +215,30 @@ pub(crate) fn append(
     session: &str,
     message: &str,
 ) -> Result<()> {
+    append_at(
+        root,
+        level,
+        component,
+        session,
+        message,
+        chrono::Local::now(),
+    )
+}
+
+/// [`append`] with an injected clock so fake `--now` scheduler runs stamp deterministic records.
+pub(crate) fn append_at(
+    root: &Path,
+    level: &str,
+    component: &str,
+    session: &str,
+    message: &str,
+    now: DateTime<Local>,
+) -> Result<()> {
     let dir = root.join("logs");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     // hermes_logging.py:107 `_LOG_FORMAT`: "%(asctime)s %(levelname)s%(session_tag)s %(name)s:
     // %(message)s", asctime carrying milliseconds after a comma, the tag " [<session>]" only
     // when a session is bound. `component` is the logger name.
-    let now = chrono::Local::now();
     let timestamp = format!(
         "{},{:03}",
         now.format("%Y-%m-%d %H:%M:%S"),
@@ -688,7 +706,52 @@ fn age_label(modified: std::time::SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use tempfile::TempDir;
+
+    #[test]
+    fn fake_clock_timestamps_flow_to_agent_and_errors_logs() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let now = Local
+            .with_ymd_and_hms(2030, 1, 1, 10, 0, 0)
+            .single()
+            .unwrap();
+        append_at(root, "INFO", "cron.scheduler", "", "quiet", now).unwrap();
+        append_at(root, "ERROR", "cron.scheduler", "", "loud", now).unwrap();
+        let agent = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        let errors = fs::read_to_string(root.join("logs/errors.log")).unwrap();
+        assert!(agent.starts_with("2030-01-01 10:00:00,000 INFO cron.scheduler: quiet\n"));
+        assert!(agent.contains("2030-01-01 10:00:00,000 ERROR cron.scheduler: loud\n"));
+        assert_eq!(
+            errors,
+            "2030-01-01 10:00:00,000 ERROR cron.scheduler: loud\n"
+        );
+    }
+
+    #[test]
+    fn errors_log_rotates_at_fixed_two_mib_with_two_backups() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let now = Local
+            .with_ymd_and_hms(2030, 1, 1, 10, 0, 0)
+            .single()
+            .unwrap();
+        let body = "w".repeat(1_100_000);
+        for _ in 0..3 {
+            append_at(root, "WARNING", "cron.scheduler", "", &body, now).unwrap();
+        }
+        assert!(root.join("logs/errors.log").is_file());
+        assert!(root.join("logs/errors.log.1").is_file());
+        assert!(root.join("logs/errors.log.2").is_file());
+        assert!(!root.join("logs/errors.log.3").exists());
+        for name in ["errors.log", "errors.log.1", "errors.log.2"] {
+            let size = fs::metadata(root.join("logs").join(name)).unwrap().len();
+            assert!(size <= 2 * 1024 * 1024, "{name}: {size}");
+        }
+        // agent.log follows logging.max_size_mb (5 MiB default) and did not rotate.
+        assert!(!root.join("logs/agent.log.1").exists());
+    }
 
     #[test]
     fn warnings_also_append_to_the_errors_log_sink() {

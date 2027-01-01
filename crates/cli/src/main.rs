@@ -4089,6 +4089,14 @@ async fn run() -> Result<()> {
                     }
                 }
                 Some(GatewayAction::Run { .. }) | None => {
+                    if let Some(elsewhere) =
+                        hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&root)
+                    {
+                        // Upstream `gateway.run_bootstrap._refuse_profile_run_elsewhere`: fatal
+                        // config exit before reading config or touching the pid file.
+                        eprintln!("{}", elsewhere.message());
+                        std::process::exit(78);
+                    }
                     if matches!(action, Some(GatewayAction::Run { replace: true })) {
                         let _ = gateway_status::stop(&root).await?;
                     }
@@ -4443,10 +4451,11 @@ async fn run() -> Result<()> {
                     None => None,
                 };
                 let config_source = profiles::read_config(&root).unwrap_or_default();
-                let script_timeout = cron_scheduler::resolve_script_timeout_seconds(
+                let script_timeout = cron_scheduler::resolve_script_timeout_seconds_at(
                     &root,
                     &config_source,
                     script_timeout_seconds,
+                    fake_now.unwrap_or_else(chrono::Utc::now),
                 );
                 let mut config = cron_scheduler::SchedulerConfig::new(root.clone())
                     .with_fixture(fixture)
