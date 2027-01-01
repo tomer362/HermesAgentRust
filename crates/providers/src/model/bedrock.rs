@@ -1803,6 +1803,9 @@ mod tests {
     }
     #[test]
     fn converse_prompt_cache_markers_apply_to_supported_families_only() {
+        let _guard = cache_point::REJECTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache_point::reset_rejections();
         let tools = vec![json!({
             "type": "function",

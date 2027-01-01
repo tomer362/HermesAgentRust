@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::model_picker_usage::PickerUsage;
 use crate::usage_gauges::{
     BP_FULL, WindowGauge, all_scope, gauge_title, parse_gauges_at, paused_for_payment,
     top_tier_gauge,
@@ -442,6 +443,8 @@ pub fn build_nous_credits_snapshot(payload: &Value, cta: bool, now: f64) -> Opti
             if cta {
                 details.push("Top up via /billing topup".to_owned());
             }
+            let plan_usage =
+                PickerUsage::from_portal_payload(payload, now_ms).map(|usage| usage.to_payload());
             return Some(UsageSnapshot {
                 provider: "nous".to_owned(),
                 source: "portal-account".to_owned(),
@@ -452,7 +455,7 @@ pub fn build_nous_credits_snapshot(payload: &Value, cta: bool, now: f64) -> Opti
                 details,
                 unavailable_reason: None,
                 identity: None,
-                plan_usage: None,
+                plan_usage,
             });
         }
     }

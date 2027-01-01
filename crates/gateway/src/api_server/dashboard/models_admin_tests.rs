@@ -2035,3 +2035,192 @@ async fn model_options_non_refresh_warms_pricing_and_usage_through_injected_work
     assert_eq!(worker.run_pending(), 1);
     assert_eq!(source_calls.load(Ordering::SeqCst), 1, "warm cache reused");
 }
+
+struct FakeNousPolicyAllowlist {
+    allowed: Option<std::collections::BTreeSet<String>>,
+}
+
+impl hermes_providers::live_pricing::NousPolicyAllowlist for FakeNousPolicyAllowlist {
+    fn allowed_ids(
+        &self,
+        _profile_root: &std::path::Path,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        self.allowed.clone()
+    }
+}
+
+#[tokio::test]
+async fn dashboard_model_options_and_recommended_default_apply_nous_policy_allowlist() {
+    let allowed: std::collections::BTreeSet<String> = ["openai/gpt-6.2-sol"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let static_ids: Vec<String> = hermes_providers::catalog::static_catalog("nous")
+        .iter()
+        .map(|model| (*model).to_owned())
+        .collect();
+    assert!(static_ids.len() > 2);
+    for (policy, expected_models, expected_default) in [
+        (
+            Some(allowed.clone()),
+            vec!["openai/gpt-6.2-sol".to_owned()],
+            "openai/gpt-6.2-sol".to_owned(),
+        ),
+        (None, static_ids, "z-ai/glm-5.3".to_owned()),
+    ] {
+        let (_dir, root) = test_root();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  default: z-ai/glm-5.3\n  provider: nous\n",
+        )
+        .unwrap();
+        let dash = dashboard(None);
+        dash.set_nous_policy_allowlist(Arc::new(FakeNousPolicyAllowlist { allowed: policy }));
+        let state = test_state(&root, dash, Arc::new(ScriptedRunner));
+        let (base, _server) = spawn_gateway(state).await;
+        let client = admin_client();
+
+        let options: Value = client
+            .get(format!("{base}/api/model/options?include_unconfigured=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nous = options["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["slug"] == "nous")
+            .unwrap();
+        assert_eq!(nous["models"], json!(expected_models), "{nous}");
+        assert_eq!(nous["default_model"], expected_default, "{nous}");
+        if expected_models.len() == 1 {
+            assert!(nous.get("pricing").is_none() || nous["pricing"].get("z-ai/glm-5.3").is_none());
+        }
+
+        let recommended: Value = client
+            .get(format!(
+                "{base}/api/model/recommended-default?provider=nous"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recommended["provider"], "nous");
+        assert_eq!(recommended["model"], expected_default);
+    }
+}
+
+#[tokio::test]
+async fn dashboard_nous_row_attaches_plan_usage_chrome_and_subscription_ids() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: z-ai/glm-5.3\n  provider: nous\n",
+    )
+    .unwrap();
+    let base_url = "http://127.0.0.1:43111/v1";
+    std::fs::write(
+        root.join(".env"),
+        format!("NOUS_API_KEY=nous-live-test-key\nNOUS_INFERENCE_BASE_URL={base_url}\n"),
+    )
+    .unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let now_ms = (now * 1000.0) as i64;
+    std::fs::create_dir_all(root.join("cache")).unwrap();
+    std::fs::write(
+        root.join("cache").join("account_usage.json"),
+        json!({
+            "providers": {
+                "nous": {
+                    "provider": "nous",
+                    "source": "portal-account",
+                    "title": "Nous credits",
+                    "plan": "Pro",
+                    "fetched_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "windows": [
+                        {"label": "Today", "used_percent": 100.0, "resets_at": null, "scope": "account"},
+                        {"label": "This week", "used_percent": 40.0, "resets_at": null, "scope": "account"}
+                    ],
+                    "details": [],
+                    "plan_usage": {
+                        "kind": "usage_window",
+                        "plan": "Pro",
+                        "gauges": [
+                            {"label": "day", "left_fraction": 0.0, "style": "red", "resets_at_ms": now_ms + 3_600_000, "scope": "all", "title": "Today"},
+                            {"label": "week", "left_fraction": 0.6, "style": "green", "resets_at_ms": now_ms + 86_400_000, "scope": "all", "title": "This week"}
+                        ],
+                        "subscription_model_ids": [],
+                        "featured_model_ids": ["openai/gpt-6.2-sol"],
+                        "paused_reason": null,
+                        "credits_pay": false
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let scope =
+        hermes_providers::live_pricing::pricing_cache_scope("nous", base_url, "nous-live-test-key")
+            .unwrap();
+    let mut rows = std::collections::BTreeMap::new();
+    let entry = |prompt: &str, completion: &str| hermes_providers::pricing::PricingEntry {
+        prompt: prompt.to_owned(),
+        completion: completion.to_owned(),
+        ..Default::default()
+    };
+    let paid = hermes_providers::pricing::PricingEntry {
+        usage_multiplier: Some(3.0),
+        ..entry("0.000003", "0.000015")
+    };
+    rows.insert("openai/gpt-6.2-sol".to_owned(), paid);
+    rows.insert("z-ai/glm-5.3".to_owned(), entry("0", "0"));
+    let sub = hermes_providers::pricing::PricingEntry {
+        billing_mode: Some("subscription".to_owned()),
+        ..entry("0.000001", "0.000002")
+    };
+    rows.insert("anthropic/claude-opus-5.5".to_owned(), sub);
+    let cache = hermes_providers::live_pricing::global_pricing_cache();
+    cache.store(&scope, "nous-live-test-key", rows, now, Some(300.0));
+
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let options: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nous = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "nous")
+        .unwrap();
+    assert_eq!(nous["plan_usage"]["kind"], "usage_window", "{nous}");
+    assert_eq!(
+        nous["usage"]["plan_usage"]["kind"], "usage_window",
+        "{nous}"
+    );
+    assert_eq!(
+        nous["usage"]["plan_usage"]["subscription_model_ids"],
+        json!(["anthropic/claude-opus-5.5"])
+    );
+    assert_eq!(
+        nous["usage_free_models"],
+        json!(["anthropic/claude-opus-5.5", "z-ai/glm-5.3"])
+    );
+    assert_eq!(nous["usage_multipliers"]["openai/gpt-6.2-sol"], 3.0);
+    assert!(nous["usage_multipliers"].get("z-ai/glm-5.3").is_none());
+    assert_eq!(nous["plan_usage"]["gauges"][0]["style"], "red");
+    assert_eq!(nous["plan_usage"]["gauges"][1]["left_fraction"], 0.6);
+    assert_eq!(nous["pricing"]["openai/gpt-6.2-sol"]["input"], "$3.00");
+}
