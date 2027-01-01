@@ -9921,8 +9921,10 @@ pub(crate) fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
     // An explicit empty list stays empty (fail closed); restricted toolsets are unavailable on
     // other platforms and `agent.disabled_toolsets` is the final suppression list.
     out.retain(|name| hermes_config::toolsets::toolset_allowed_for_platform(name, platform));
-    hermes_tools::toolset_scope::DisabledToolsets::load(raw).retain_enabled(&mut out);
-    out
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(raw);
+    disabled.retain_enabled(&mut out);
+    // Client-surface fold-in (desktop/TUI) and platform-gated toolset drops.
+    hermes_tools::toolset_scope::apply_session_toolset_folds(out, platform, &disabled, false)
 }
 
 fn format_usage_text(usage: &Value) -> String {

@@ -44,6 +44,8 @@ pub const MAX_PROCESSES: usize = 64;
 const MIN_PREFIX_CHARS: usize = 4;
 /// Grace between SIGTERM and SIGKILL on a kill.
 const KILL_GRACE: Duration = Duration::from_millis(1000);
+/// Default one-shot exit linger for pending notify-on-complete processes.
+const ONESHOT_COMPLETION_WAIT_SECONDS: f64 = 600.0;
 /// How long the pipes drain after the shell exits before group members holding them are cut.
 const DRAIN: Duration = Duration::from_millis(500);
 /// Watch-pattern rate limiting (`WATCH_MIN_INTERVAL_SECONDS` etc.).
@@ -917,6 +919,8 @@ struct Settings {
     results_dir: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     redactor: Redactor,
+    kill_grace: Duration,
+    oneshot_completion_wait_seconds: f64,
 }
 
 struct Shared {
@@ -1156,6 +1160,8 @@ impl Default for Registry {
                     results_dir: None,
                     output_dir: None,
                     redactor: no_redaction,
+                    kill_grace: KILL_GRACE,
+                    oneshot_completion_wait_seconds: ONESHOT_COMPLETION_WAIT_SECONDS,
                 }),
                 global_watch: Arc::new(Mutex::new(GlobalWatch::default())),
                 wait_observations: Mutex::new(VecDeque::new()),
@@ -1321,6 +1327,46 @@ impl Registry {
 
     pub fn output_dir(&self) -> Option<PathBuf> {
         lock(&self.shared.settings).output_dir.clone()
+    }
+
+    /// Configure the SIGTERM -> SIGKILL grace (`terminal.daemon_term_grace_seconds`).
+    /// Negative/non-finite values floor to 0 (escalation disabled), matching upstream
+    /// `_config_seconds`.
+    pub fn set_kill_grace_seconds(&mut self, seconds: f64) {
+        let seconds = if seconds.is_finite() && seconds > 0.0 {
+            Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
+        } else {
+            Duration::ZERO
+        };
+        lock(&self.shared.settings).kill_grace = seconds;
+    }
+
+    pub fn with_kill_grace_seconds(mut self, seconds: f64) -> Self {
+        self.set_kill_grace_seconds(seconds);
+        self
+    }
+
+    pub fn kill_grace_seconds(&self) -> f64 {
+        lock(&self.shared.settings).kill_grace.as_secs_f64()
+    }
+
+    /// Configure the one-shot exit linger (`terminal.oneshot_completion_wait_seconds`).
+    pub fn set_oneshot_completion_wait_seconds(&mut self, seconds: f64) {
+        let seconds = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        lock(&self.shared.settings).oneshot_completion_wait_seconds = seconds;
+    }
+
+    pub fn with_oneshot_completion_wait_seconds(mut self, seconds: f64) -> Self {
+        self.set_oneshot_completion_wait_seconds(seconds);
+        self
+    }
+
+    pub fn oneshot_completion_wait_seconds(&self) -> f64 {
+        lock(&self.shared.settings).oneshot_completion_wait_seconds
     }
 
     pub fn with_session_key(mut self, session_key: impl Into<String>) -> Self {
@@ -2223,7 +2269,8 @@ impl Registry {
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
-        let result = kill_process(&process, source).await;
+        let grace = self.shared.settings().kill_grace;
+        let result = kill_process(&process, source, grace).await;
         if result.get("status").and_then(Value::as_str) != Some("error") {
             self.shared.notices.mark_consumed(process.id());
         }
@@ -2326,6 +2373,87 @@ impl Registry {
         self.shared
             .notices
             .awaits_notification(owners, running, retained)
+    }
+
+    /// Bounded linger for `notify_on_complete` background processes at one-shot exit
+    /// (`terminal_backends/process_registry.py::wait_for_pending_completions`). `timeout=None`
+    /// reads `terminal.oneshot_completion_wait_seconds` (`<= 0` disables). Only processes with
+    /// a completion contract are waited on; servers/daemons are left alone. Returns
+    /// `{"waited": [...], "completed": [...], "timed_out": [...]}`.
+    pub async fn wait_for_pending_completions(
+        &self,
+        task_id: Option<&str>,
+        timeout: Option<f64>,
+    ) -> Value {
+        let mut result = json!({"waited": [], "completed": [], "timed_out": []});
+        let seconds =
+            timeout.unwrap_or_else(|| self.shared.settings().oneshot_completion_wait_seconds);
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return result;
+        }
+        self.refresh_detached();
+        let pending: Vec<Arc<Process>> = {
+            let processes = lock(&self.shared.inner).processes.clone();
+            processes
+                .into_iter()
+                .filter(|process| {
+                    if process.retained || !self.allows(process) {
+                        return false;
+                    }
+                    if task_id.is_some_and(|task| process.owner().as_str() != task) {
+                        return false;
+                    }
+                    let state = lock(&process.state);
+                    state.notify_on_complete && !state.exited
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return result;
+        }
+        let Some(window) = Duration::try_from_secs_f64(seconds).ok() else {
+            return result;
+        };
+        let deadline = tokio::time::Instant::now() + window;
+        let waited: Vec<String> = pending.iter().map(|process| process.id.clone()).collect();
+        let mut completed = Vec::new();
+        let mut timed_out = Vec::new();
+        for process in pending {
+            let mut exit = process.exit.subscribe();
+            loop {
+                if process.exited() {
+                    completed.push(process.id.clone());
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    timed_out.push(process.id.clone());
+                    break;
+                }
+                let slice = (deadline - now).min(Duration::from_millis(100));
+                match tokio::time::timeout(slice, exit.wait_for(|exited| *exited)).await {
+                    Ok(Ok(_)) => {
+                        completed.push(process.id.clone());
+                        break;
+                    }
+                    Ok(Err(_)) => {
+                        if process.exited() {
+                            completed.push(process.id.clone());
+                        } else {
+                            timed_out.push(process.id.clone());
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        self.refresh_detached();
+                    }
+                }
+            }
+        }
+        result["waited"] = json!(waited);
+        result["completed"] = json!(completed);
+        result["timed_out"] = json!(timed_out);
+        result
     }
 
     /// Stop every running process owned by `owner` (`agent_close` child teardown skips
@@ -2779,7 +2907,7 @@ fn prune(inner: &mut Inner, current: f64) {
     inner.processes.retain(|p| !remove.contains(&p.id));
 }
 
-async fn kill_process(process: &Arc<Process>, source: &'static str) -> Value {
+async fn kill_process(process: &Arc<Process>, source: &'static str, grace: Duration) -> Value {
     if process.exited() {
         kill_orphans(process);
         return process.exit_snapshot("already_exited");
@@ -2816,8 +2944,19 @@ async fn kill_process(process: &Arc<Process>, source: &'static str) -> Value {
         process.completion_output(&mut result);
         return result;
     }
+    // Grace 0 disables SIGKILL escalation: the group receives SIGTERM only.
+    if grace.is_zero() {
+        let mut result = json!({
+            "status": "killed",
+            "session_id": process.id,
+            "completion_reason": "killed",
+            "termination_source": source,
+        });
+        process.completion_output(&mut result);
+        return result;
+    }
     let mut exit = process.exit.subscribe();
-    if tokio::time::timeout(KILL_GRACE, exit.wait_for(|exited| *exited))
+    if tokio::time::timeout(grace, exit.wait_for(|exited| *exited))
         .await
         .is_err()
     {
@@ -4617,5 +4756,125 @@ mod depth_tests {
         assert!(!old_receipt.exists());
         assert!(fresh_receipt.exists());
         assert!(!old_log.exists(), "expired exited output log pruned");
+    }
+
+    #[tokio::test]
+    async fn kill_grace_zero_disables_sigkill_escalation_and_clamps_invalid_values() {
+        let mut registry = Registry::default();
+        assert_eq!(registry.kill_grace_seconds(), 1.0);
+        registry.set_kill_grace_seconds(-5.0);
+        assert_eq!(registry.kill_grace_seconds(), 0.0);
+        registry.set_kill_grace_seconds(f64::NAN);
+        assert_eq!(registry.kill_grace_seconds(), 0.0);
+        registry.set_oneshot_completion_wait_seconds(-2.0);
+        assert_eq!(registry.oneshot_completion_wait_seconds(), 0.0);
+        registry.set_oneshot_completion_wait_seconds(30.0);
+        assert_eq!(registry.oneshot_completion_wait_seconds(), 30.0);
+
+        let registry = Registry::default().with_kill_grace_seconds(0.0);
+        let backend = FakeBackend::new("fake", 911);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn(&dyn_backend, "job", Path::new("/tmp"))
+            .unwrap();
+        let killed = registry.kill(process.id()).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        assert_eq!(killed["termination_source"], "process.kill");
+        assert_eq!(backend.signals(), vec![(911, Signal::Term)]);
+    }
+
+    #[tokio::test]
+    async fn oneshot_linger_waits_on_notify_completions_only() {
+        let registry = Arc::new(Registry::default().with_oneshot_completion_wait_seconds(5.0));
+        let notify_backend = FakeBackend::new("fake", 921);
+        let dyn_notify: Arc<dyn ExecBackend> = notify_backend.clone();
+        let notify = registry
+            .spawn_with_options(
+                &dyn_notify,
+                "echo done",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        let plain_backend = FakeBackend::new("fake", 922);
+        let dyn_plain: Arc<dyn ExecBackend> = plain_backend.clone();
+        let plain = registry
+            .spawn(&dyn_plain, "server", Path::new("/tmp"))
+            .unwrap();
+
+        let wait_registry = Arc::clone(&registry);
+        let waiting =
+            tokio::spawn(
+                async move { wait_registry.wait_for_pending_completions(None, None).await },
+            );
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        notify_backend.exit(0);
+        let result = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("linger returns after completion")
+            .unwrap();
+        assert_eq!(result["waited"], json!([notify.id()]));
+        assert_eq!(result["completed"], json!([notify.id()]));
+        assert_eq!(result["timed_out"], json!([]));
+        let waited = result["waited"].as_array().unwrap();
+        assert!(!waited.iter().any(|id| id == plain.id()));
+
+        // No pending work is an immediate no-op.
+        let empty = registry.wait_for_pending_completions(None, Some(5.0)).await;
+        assert_eq!(
+            empty,
+            json!({"waited": [], "completed": [], "timed_out": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn oneshot_linger_times_out_filters_task_and_zero_disables() {
+        let registry = Registry::default();
+        let view_a = registry.scoped("task_a");
+        let view_b = registry.scoped("task_b");
+        let backend_a = FakeBackend::new("fake", 931);
+        let backend_b = FakeBackend::new("fake", 932);
+        let process_a = view_a
+            .spawn_with_options(
+                &(backend_a.clone() as Arc<dyn ExecBackend>),
+                "job a",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        let process_b = view_b
+            .spawn_with_options(
+                &(backend_b.clone() as Arc<dyn ExecBackend>),
+                "job b",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.wait_for_pending_completions(None, Some(0.0)).await,
+            json!({"waited": [], "completed": [], "timed_out": []})
+        );
+        let timed_out = registry
+            .wait_for_pending_completions(Some("task_a"), Some(0.05))
+            .await;
+        assert_eq!(timed_out["waited"], json!([process_a.id()]));
+        assert_eq!(timed_out["completed"], json!([]));
+        assert_eq!(timed_out["timed_out"], json!([process_a.id()]));
+        let waited = timed_out["waited"].as_array().unwrap();
+        assert!(!waited.iter().any(|id| id == process_b.id()));
     }
 }

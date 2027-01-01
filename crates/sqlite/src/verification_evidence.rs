@@ -7,9 +7,10 @@
 //! stale when the workspace is edited after it. Growth is bounded per (session, root), by age,
 //! and globally while never dropping a row still referenced by `verification_state`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use regex::Regex;
@@ -23,8 +24,29 @@ pub const MAX_EVIDENCE_AGE_DAYS: i64 = 30;
 pub const MAX_EVENTS_PER_SESSION_ROOT: i64 = 100;
 pub const MAX_TOTAL_UNREFERENCED_EVENTS: i64 = 10_000;
 pub const MAX_CHANGED_PATHS: usize = 200;
+const MAX_UNATTRIBUTED_RUNS: usize = 128;
+const NON_MESSAGING_SESSION_SURFACES: [&str; 12] = [
+    "",
+    "api_server",
+    "cli",
+    "codex",
+    "desktop",
+    "gateway",
+    "kanban",
+    "local",
+    "msgraph_webhook",
+    "tool",
+    "tui",
+    "webhook",
+];
 const VERIFY_SCHEMA_VERSION: &str = "1";
 const DB_FILE: &str = "verification_evidence.db";
+
+/// Latest verify command whose own status the shell could not attribute, keyed by
+/// `(session_id, workspace_root)` with its RFC3339 timestamp (`_UNATTRIBUTED_RUNS`).
+type UnattributedRun = (String, String);
+type UnattributedRuns = LazyLock<Mutex<VecDeque<((String, String), UnattributedRun)>>>;
+static UNATTRIBUTED_RUNS: UnattributedRuns = LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 const PROJECT_MARKERS: &[&str] = &[
     "pyproject.toml",
@@ -183,6 +205,41 @@ fn db_path(profile: &Path) -> PathBuf {
     profile.join(DB_FILE)
 }
 
+pub(crate) fn surface_is_messaging_for(platform: &str, source: &str) -> bool {
+    [
+        platform.trim().to_ascii_lowercase(),
+        source.trim().to_ascii_lowercase(),
+    ]
+    .into_iter()
+    .any(|ident| !ident.is_empty() && !NON_MESSAGING_SESSION_SURFACES.contains(&ident.as_str()))
+}
+
+fn surface_is_messaging() -> bool {
+    let platform = std::env::var("HERMES_PLATFORM")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var("HERMES_SESSION_PLATFORM").ok())
+        .unwrap_or_default();
+    let source = std::env::var("HERMES_SESSION_SOURCE").unwrap_or_default();
+    surface_is_messaging_for(&platform, &source)
+}
+
+pub(crate) fn parse_verify_on_stop_token(token: &str, messaging_surface: bool) -> bool {
+    match token
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "auto" => !messaging_surface,
+        "1" | "true" | "yes" | "on" => true,
+        _ => false,
+    }
+}
+
+/// Read the profile's `agent.verify_on_stop` value: bool, `"auto"` (surface-aware), or a
+/// truthy/falsy token. Missing/unrecognized values fall back OFF (upstream opt-in default).
 fn profile_verify_on_stop(profile: &Path) -> bool {
     let Ok(text) = fs::read_to_string(profile.join("config.yaml")) else {
         return false;
@@ -195,15 +252,15 @@ fn profile_verify_on_stop(profile: &Path) -> bool {
             continue;
         }
         if in_agent && let Some(value) = trimmed.strip_prefix("verify_on_stop:") {
-            let token = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-            return !matches!(token.as_str(), "0" | "false" | "no" | "off" | "");
+            return parse_verify_on_stop_token(value, surface_is_messaging());
         }
     }
     false
 }
 
-/// Upstream `_ledger_enabled`: opt-in verify-on-stop guard (env wins over config).
-pub fn ledger_enabled(profile: &Path) -> bool {
+/// Upstream `verify_on_stop_enabled`: env wins over config; a bool forces the guard,
+/// `"auto"` enables interactive/programmatic surfaces and disables messaging channels.
+pub fn verify_on_stop_enabled(profile: &Path) -> bool {
     if let Ok(value) = std::env::var("HERMES_VERIFY_ON_STOP") {
         return !matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -211,6 +268,11 @@ pub fn ledger_enabled(profile: &Path) -> bool {
         );
     }
     profile_verify_on_stop(profile)
+}
+
+/// Upstream `_ledger_enabled`: opt-in verify-on-stop guard (env wins over config).
+pub fn ledger_enabled(profile: &Path) -> bool {
+    verify_on_stop_enabled(profile)
 }
 
 fn connect(profile: &Path) -> Result<Connection, AdapterError> {
@@ -227,7 +289,26 @@ fn connect(profile: &Path) -> Result<Connection, AdapterError> {
 }
 
 fn resolve_dir(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    // Python `Path.resolve()` resolves the existing prefix even when the leaf does not exist
+    // yet (e.g. a project's `src/app.ts` parent). Canonicalize the nearest existing ancestor
+    // and append the remaining tail so root keys stay canonical across symlinked temp roots.
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(resolved) = fs::canonicalize(parent) {
+            if let Ok(tail) = path.strip_prefix(parent) {
+                return resolved.join(tail);
+            }
+            break;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
 }
 
 fn read_small(path: &Path) -> String {
@@ -1094,11 +1175,56 @@ fn insert_evidence(profile: &Path, evidence: VerificationEvidence) -> Option<Ver
         );
     }
     let _ = prune_old_events(&connection, &evidence.session_id, &evidence.root);
+    forget_unattributed_run(&evidence.session_id, &evidence.root);
     Some(VerificationEvidence {
         id: Some(event_id),
         created_at,
         ..evidence
     })
+}
+
+fn remember_unattributed_run(session_id: &str, root: &str, command: &str, at: &str) {
+    let key = (session_id.to_owned(), root.to_owned());
+    let mut runs = UNATTRIBUTED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    runs.retain(|(existing, _)| existing != &key);
+    runs.push_back((key, (command.to_owned(), at.to_owned())));
+    while runs.len() > MAX_UNATTRIBUTED_RUNS {
+        runs.pop_front();
+    }
+}
+
+fn forget_unattributed_run(session_id: &str, root: &str) {
+    let key = (session_id.to_owned(), root.to_owned());
+    UNATTRIBUTED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(existing, _)| existing != &key);
+}
+
+/// Upstream `last_unattributed_run`: the latest verify-command run in `root` whose own exit
+/// status could not be attributed, unless evidence recorded at `since` came after it.
+pub fn last_unattributed_run(
+    session_id: &str,
+    root: Option<&str>,
+    since: Option<&str>,
+) -> Option<String> {
+    let root = root?;
+    let session_id = if session_id.is_empty() {
+        "default"
+    } else {
+        session_id
+    };
+    let key = (session_id.to_owned(), root.to_owned());
+    let runs = UNATTRIBUTED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, (command, at)) = runs.iter().rev().find(|(existing, _)| existing == &key)?;
+    if since.is_some_and(|since| since >= at.as_str()) {
+        return None;
+    }
+    Some(command.clone())
 }
 
 /// Record a foreground terminal result when it is verification evidence.
@@ -1129,8 +1255,27 @@ pub fn record_terminal_result(
         exit_code,
         output,
         pipeline_status,
-    )?;
-    insert_evidence(profile, evidence)
+    );
+    if let Some(evidence) = evidence {
+        return insert_evidence(profile, evidence);
+    }
+    if find_canonical_match(
+        command,
+        &facts.verify_commands,
+        exit_code,
+        pipeline_status,
+        false,
+    )
+    .is_some()
+    {
+        remember_unattributed_run(
+            session_id,
+            &facts.root.to_string_lossy(),
+            command,
+            &now_text(),
+        );
+    }
+    None
 }
 
 /// Record a completed `hermes verify` run as workspace-scoped evidence.

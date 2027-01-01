@@ -119,6 +119,9 @@ pub(crate) fn state(profile_root: &Path, params: &Map<String, Value>) -> Result<
         .get("sessionless")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if sessionless {
+        let _ = setup_beat::retire_conversational_runs(profile_root);
+    }
     Ok(run_state(profile_root, assume_fresh, sessionless))
 }
 

@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 pub mod fetch;
+pub mod hooks;
 pub mod nous;
 pub mod warm;
 

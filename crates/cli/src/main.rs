@@ -3585,6 +3585,11 @@ async fn run() -> Result<()> {
             ) {
                 tools = tools.with_checkpoint_manager(manager);
             }
+            if !interactive_chat {
+                // Bind the session owner/key before the turn so terminal evidence and file-tool
+                // entries share the session id the native loop reports to verify-on-stop.
+                tools.scope_process_registry(session.id());
+            }
             let clock_store = std::sync::Arc::new(
                 hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new(),
             );
@@ -3714,6 +3719,9 @@ async fn run() -> Result<()> {
                         manager.shutdown_all();
                     });
                 }
+                // One-shot exit linger: wait (bounded by terminal.oneshot_completion_wait_seconds)
+                // for notify-on-complete background processes before teardown drops the registry.
+                let _ = tools.wait_for_pending_completions().await;
                 result?;
             }
             if let Some(host) = &plugin_host {

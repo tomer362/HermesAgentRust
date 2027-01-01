@@ -327,6 +327,13 @@ pub trait ToolDispatcher: Sync + Send {
     /// `delegate_task`) can propagate a parent cancel to their work.
     fn set_cancel(&self, _cancel: CancellationToken) {}
 
+    /// Verify-on-stop turn guard: return a synthetic follow-up nudge when this turn edited
+    /// code without fresh passing verification evidence (`agent/verification_stop.py`).
+    /// `attempts` counts nudges already issued in this turn; default hosts opt out.
+    fn verification_stop_nudge(&self, _session_id: &str, _attempts: usize) -> Option<String> {
+        None
+    }
+
     /// Optional lifecycle hooks wired into the native turn loop (pre/post tool calls, pre/post
     /// LLM-turn calls and session start/end events).
     fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
@@ -946,7 +953,8 @@ async fn run_turn_core(
     // A structural no-op is a verdict about one transcript shape: a grown one is new evidence.
     guard.lift_structural_if_grown(transcript.len());
     let mut total_input_tokens: u64 = 0;
-    for _ in 0..limits.max_model_calls {
+    let mut verification_stop_nudges = 0usize;
+    for iteration in 0..limits.max_model_calls {
         if input_budget_exhausted(&limits, total_input_tokens) {
             return Err(TurnError::InputBudget);
         }
@@ -1455,6 +1463,23 @@ async fn run_turn_core(
         }
         match outcome {
             ModelStep::Text(response, reasoning) => {
+                // Verify-on-stop: when the model stops right after editing code without fresh
+                // passing verification evidence, append the candidate answer plus a synthetic
+                // user nudge to the next request and continue the turn. Bounded by the host's
+                // nudge attempts and by remaining model-call budget; on the last allowed call we
+                // commit the candidate instead of consuming a budget error.
+                if iteration + 1 < limits.max_model_calls
+                    && let Some(nudge) = tools
+                        .verification_stop_nudge(session.id().as_str(), verification_stop_nudges)
+                {
+                    verification_stop_nudges += 1;
+                    request_tail.push(Message::Assistant {
+                        content: response,
+                        reasoning,
+                    });
+                    request_tail.push(Message::User { content: nudge });
+                    continue;
+                }
                 let message = Message::Assistant {
                     content: response.clone(),
                     reasoning: policy.redact_reasoning(reasoning),

@@ -545,6 +545,12 @@ impl XSearch {
         self
     }
 
+    /// Cheap offline credential probe (`tools/toolsets.py::_xai_credentials_present`): an
+    /// already-stored OAuth bearer or `XAI_API_KEY` resolves without network I/O.
+    pub fn credentials_present(profile: &Path) -> bool {
+        resolve_bearer(profile, None, DEFAULT_BASE_URL).is_ok()
+    }
+
     /// Upstream `check_x_search_requirements`: a usable xAI credential resolves.
     pub fn available(profile: &Path) -> bool {
         let settings = SearchSettings::load(profile).unwrap_or_else(|_| SearchSettings {

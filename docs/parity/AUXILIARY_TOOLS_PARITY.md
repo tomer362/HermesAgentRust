@@ -126,6 +126,59 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
     card/MCP enable/authorize, and the onboarding flow through card round-trips.
   - Unit tests in each new module for validation and state-machine helpers.
 
+## Depth slice 2 additions
+
+- **Hosted connector client** (`crates/tools/src/hosted_connectors.rs`): concrete
+  `PortalHostedConnectors` over an injectable `PortalTransport` (bounded blocking reqwest default),
+  injectable endpoints and token provider. Implements paginated `GET /v1/connectors`, the
+  `POST /v1/connectors/connections` mint body (`alias`, `connectionId`, `reinitiate`,
+  `initiator=agent_tool`, never retried), reconnect repair without a mint for already-active
+  targets, `force` re-mint by the named account id, per-account status reads, portal account
+  listing (`GET /api/v1/connectors/accounts`) with alias-or-label matching and `PATCH` renames
+  with upstream tool-error copy, and failed-mint enrichment (misrouted local MCP names and guessed
+  slugs naming the closest listed connector). Profile auth resolves
+  `TOOL_GATEWAY_USER_TOKEN` from the profile environment, then the profile/root `auth.json`
+  `providers.nous` bearer (including the guest connectors token with `nous.guest` on).
+  `ConnectionsTool` merges portal accounts into `status` (alias, label, status, active, retired)
+  and converges on the portal account failure paths.
+- **Desktop connector card and watcher** (`crates/tools/src/connections.rs`):
+  `connect`/`reconnect` on a desktop backend open a card payload carrying per-target state,
+  `connect_url` and `connection_id`, poll each minted account's status route through an injectable
+  `ConnectionWatch` (attempt budget + sleeper), apply active/failed/revoked/inactive/expired
+  outcomes, settle unsettled targets as `not_connected` with `timed_out`/`settled_by: deadline`,
+  and strip links and account ids from the model result. Off-desktop results keep `connect_url`.
+  A card answer may carry per-target `state`/`status` overrides (skip/not_connected/failed/expired).
+- **Onboarding `observe_tool_result`** (`crates/tools/src/setup_beat.rs`): `Applied` events settle
+  `theme`/`layout` from `set_theme`, `connectors` from `manage_connections(action="display")` and
+  `tour` from `gui_tour(action="start")`, including `already_theme`/`already_layout` reminders and
+  waiting-card clearing. The dispatcher invokes the hook after any tool result in a session that
+  carries the `onboarding` toolset and has a session id. `setup_beat` also writes the install flag
+  on run end (`onboarding.run: false` + `onboarding.seen.profile_build_offered: true`, preserving
+  config comments, skipped while another run is active, never for sessionless runs), marks
+  `onboarding.run: true` on `start_onboarding`, and exposes `retire_conversational_runs` (used by
+  the sessionless `onboarding.state` RPC).
+- **Onboarding copy** (`crates/tools/src/setup_beat.rs`, `crates/tools/src/onboarding_guidance.rs`):
+  the name-card question is localized from the run locale (ar/de/es/fr/ja/ru/zh/zh-hant) matching
+  upstream `onboarding_text.question`; the full first-task catalog, task gates, skill resolution
+  list and `build_guidance` prompt body (how-to-work, preview pane line, connector page guidance,
+  page library pins, OS/host/remote lines, close wording) are rendered for `build_*` reminders.
+- **Defaults and session folding** (`crates/config/src/toolsets.rs`,
+  `crates/tools/src/toolset_scope.rs`, `crates/tools/src/dispatcher.rs`,
+  `crates/gateway/src/api_server/mod.rs`, `crates/rpc/src/{backend,server,session_ops,tools_ops}.rs`):
+  `platform_default_toolsets_for_profile` (and the CLI/gateway/rpc callers) injects `x_search`
+  when xAI credentials resolve and `connections` when connectors are enabled with a Nous bearer,
+  only for implicit bundles; `session_platform_tool_drops` and `session_disabled_toolsets` expose
+  the desktop-only `catalog`/`onboarding` gating; `fold_gui_surface_toolsets` and
+  `onboarding_chat_toolsets` fold `desktop_ui`/`project`/`catalog` into desktop GUI sessions,
+  `project` into TUI sessions, and `onboarding` into chats with a run record (explicit empty lists
+  stay empty, `desktop_ui` survives disabled_toolsets). `apply_session_toolset_folds` runs in the
+  RPC backend, `tools.show`, `tools.list`/session inventory and the gateway tool resolver.
+- **Tests**: `crates/tools/tests/auxiliary_tools_depth2.rs` (portal pagination/auth/header,
+  status accounts, rename alias/label/errors, reconnect repair/force/label, unknown slug detail,
+  desktop watcher link hiding/outcomes/deadline, profile auth fallback, observe hook + dispatcher
+  integration, localized question + guidance body, install-flag/sessionless retirement, credential
+  defaults, session folding).
+
 ## Parity notes and documented gaps
 
 - **Browser / computer-use slices**: the browser CDP/use/vault and computer-use tools were
@@ -166,28 +219,32 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   wired into the tool. The card is one bounded synchronous round-trip; approved local
   plugins are enabled in `plugins.enabled` and previously installed skills report
   "already installed".
-- **manage_connections**: the hosted Nous Tool Gateway / portal client and account APIs are
-  not ported; `HostedConnectors` is the injectable seam and its default fails closed with
-  "Connectors are not available in this session." Hosted desktop card blocking/watchers,
-  account label/alias resolution through the portal, `reconnect` repair polling and URL
-  hiding in desktop card results are not ported. MCP `install` always reports an empty
-  catalog (no `optional-mcps/` catalog in this repo); interactive MCP OAuth login/device flow
-  and live tool registration are not ported (`authorize` validates cached `mcp-tokens/`
-  files only); the desktop card for MCP actions is a single bounded approval round-trip.
-- **setup_beat**: the run record is stored per session in `<profile>/onboarding/` rather
+- **manage_connections**: `PortalHostedConnectors` is the concrete injectable gateway/portal
+  client; the default `NoHostedConnectors` still fails closed with "Connectors are not available in
+  this session." Guest identity minting, portal entitlement probing (`managed_tools`, `nous.guest`
+  rollout), portal policy/catalog/tool listing routes, streaming/async card RPC retries and the
+  server-side operation registry (`connection.respond`/`connectors.operation.*` still default
+  fail-closed in the RPC connector registry) are not ported. The desktop connector card uses a
+  single blocking `connection_card` round-trip followed by the bounded injectable watcher (no
+  concurrent watcher during the card wait). MCP `install` still reads only local catalog manifests
+  and refuses git-bootstrap entries; `optional-mcps/` installation, interactive MCP OAuth/device
+  login, live tool registration, and discovery retry are not ported (`authorize` validates cached
+  `mcp-tokens/` files only); the desktop card for MCP actions is a single bounded approval
+  round-trip.
+- **setup_beat**: the run record is still stored per session in `<profile>/onboarding/` rather
   than `session_metadata.model_config` (no tool-facing `model_config` writer exists in the
   Rust session store yet); session id defaults to `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID`
-  or `default` unless set through `Tools::scope_process_registry`; the upstream
-  `observe_tool_result` hook that lets `set_theme` / `manage_connections(display)` /
-  `gui_tour` results auto-settle onboarding beats is not wired; localized question copy,
-  `apply` sessionless/retired install-flag writes, the full first-task prompt/skill guidance
-  body and late-adoption/install-flag config updates are not ported.
-- **Defaults and platform folding**: the new toolsets are explicit opt-ins, so existing default
-  platform toolset lists (`cli_default_toolsets`, gateway API server defaults) are unchanged.
-  Upstream's automatic `x_search` injection into default bundles when xAI credentials exist and
-  core `manage_connections` inclusion when connectors are available are not folded into defaults.
-  Upstream's desktop-session folding of `desktop_ui`/`project`/`catalog`, onboarding-chat-only
-  folding of `onboarding`, and `session_platform_tool_drops` for non-desktop sessions are not
-  ported: the toolsets can be selected explicitly on any surface and each handler enforces its
-  own desktop/onboarding gate (e.g. `manage_catalog` returns `NOT_HERE` off the desktop;
-  `setup_beat` refuses when no run record exists for the session).
+  or `default` unless set through `Tools::scope_process_registry`. The `observe_tool_result` hook
+  is wired through the dispatcher for sessions that carry the `onboarding` toolset (no
+  `valid_tool_names` agent object is consulted); the first-task guidance resolves skills by
+  identity (installed/plugin skill names are not filtered or mapped), the opening system note,
+  greeting and turn-note prelude remain unported, and the localized question copy is the upstream
+  name-only localization (other beats are English, as upstream).
+- **Defaults and platform folding**: automatic `x_search` injection and `connections` inclusion
+  are gated on resolvable credentials/bearer and implicit bundles; guest identity pending counts
+  as connectors-available upstream, while this port requires a Nous bearer (no guest minting).
+  The CLI checklist/`hermes tools` saved-list inference still treats `x_search`/`connections` as
+  explicit config entries; no `known_builtin_toolsets`/recently-shipped inference is ported. Session
+  folding is applied in the RPC backend, `tools.show`/inventory and gateway resolver; the classic
+  CLI one-shot path and plugin-projected toolset views do not consult session surface source beyond
+  what those adapters pass, and one-shot footprint drops/tool-search surface gating are not ported.

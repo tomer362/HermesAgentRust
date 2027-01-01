@@ -228,3 +228,90 @@ credential repair retries on the interactive path.
 Remaining pricing depth: plugin `fetch_account_usage` hooks, Portal org-policy gate wiring into
 CLI/dashboard pickers, provider cost APIs/generation reconciliation, and cross-process pricing
 cache mirroring remain unported.
+
+## Picker plan usage, org-policy gates and plugin usage hooks (slice 4)
+
+### Picker plan-usage chrome (`crates/providers/src/model_picker_usage.rs`)
+
+- Pure usage-window shape helpers shared by the Portal normalizer and dashboard rows:
+  `UsageGauge` (used/left fractions, green/yellow/red style thresholds, 10-cell bar, percent
+  formatting), `PickerUsage` (plan, gauges, paused reason, featured model order, free and
+  subscription-billed row sets, credits-pay rule, `exhausted_gauge`/`blocks`, wire `to_payload`),
+  `with_pricing`, `format_usage_multiplier` (`<0.1×` / `0.4×` / `3×`), `usage_chip_label`,
+  `featured_first`/`split_recommended` and `decorate_plan_usage`.
+- `usage_windows::nous::build_nous_credits_snapshot` now stamps the Portal snapshot's
+  `plan_usage` (`kind: "usage_window"`, plan, rounded `left_fraction` gauges with style/scope/title/
+  reset, featured ids, pause, `credits_pay` from `keep_going_on_credits` and purchased credits).
+- `catalog_metadata::usage_summary` carries that payload through the cache. Dashboard
+  `GET /api/model/options` enriches Nous rows with `usage_free_models`, `usage_multipliers`,
+  `usage_basis`/`usage_basis_name` (null until the catalog basis is retained) and refreshed
+  `plan_usage.subscription_model_ids` computed from raw pricing; `usage.plan_usage` and top-level
+  `plan_usage` both expose the decorated payload. Rows that draw on nothing (zero-priced,
+  subscription-billed, `:free`) stay listed in `usage_free_models`; subscription-billed rows stay
+  excluded from Free/multiplier chips and `blocks` respects the credits-pay rule.
+
+### Nous org-policy gates for dashboard reads and auxiliary picks
+
+- `live_pricing::nous_policy_allowed_ids_cached_with` / `nous_policy_allowed_ids_cached` read the
+  org allowlist from the process pricing cache only (no network I/O; miss/expired/no-policy fails
+  open), plus the injectable `NousPolicyAllowlist` trait and default
+  `CachedNousPolicyAllowlist`.
+- `DashboardState` carries an injectable allowlist source (default cached-only; tests inject a
+  fake). `GET /api/model/options` narrows the Nous `models`, related descriptions/pricing map
+  keys and default model through `restrict_to_nous_policy(..., rescue_empty: true)`;
+  `GET /api/model/recommended-default` applies the same filter before silent-default selection so
+  a policy-blocked model is never suggested.
+- `aux_models::aux_model_for_provider_with_policy` adds the upstream policy-aware ladder for Nous
+  (fast-catalog rung narrowed before matching; blocked static/default picks dropped) with
+  `aux_model_for_provider` preserving the unfiltered behavior.
+
+### Plugin `fetch_account_usage` hooks
+
+- `usage_windows::hooks` provides the bounded hook snapshot contract: JSON snapshot parsing
+  (direct or `{"snapshot": ...}`, bounded to 32 windows/32 details, truncated labels/details,
+  unknown provider mismatch ignored), `aggregate_hook_results` (first valid snapshot within 8
+  results, malformed entries skipped) and the injectable async `AccountUsageHookRunner` seam.
+- `PluginHost::fetch_account_usage_hook` sends the provider slug plus optional base URL/API key
+  through the existing isolated `fetch_account_usage` lifecycle hook (`invoke_hook` keeps
+  per-plugin error/timeout isolation and returns results in load order).
+- `hermes usage` falls back to the plugin hook for providers without a built-in fetcher through
+  `run_with_hook_runner`; production loads the profile plugin host on demand, tests inject a
+  deterministic runner. Hook snapshots map into the same CLI snapshot/cache shape (source and
+  `plan_usage` preserved) and failures report a sanitized non-secret cause.
+
+### Tests (slice 4)
+
+- `crates/providers/src/model_picker_usage.rs`: gauge style/bar/percent and multiplier formatting
+  edges, Portal `plan_usage` payload derivation/credits/blocking, chrome decoration and featured
+  ordering.
+- `crates/providers/src/usage_windows/hooks.rs`: bounded snapshot parsing, aggregation bounds,
+  injected async runner.
+- `crates/providers/src/live_pricing.rs`: cached-only org allowlist with policy/no-policy/expired
+  cache cases.
+- `crates/providers/tests/provider_usage_depth.rs`: Portal snapshot carries `plan_usage`.
+- `crates/providers/tests/provider_catalog.rs`: policy-aware auxiliary fast/default picks.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: injected Nous policy allowlist
+  gates `/api/model/options` and `/api/model/recommended-default`; seeded Portal snapshot + live
+  pricing rows expose gauges, free/subscription rows and multipliers on the Nous row.
+- `crates/cli/src/usage_cmd.rs`: plugin hook fallback aggregation and sanitized failure through
+  `run_with_hook_runner`/fake runner.
+- `crates/tools/tests/plugins_host.rs` + `crates/tools/tests/fixtures/fake_worker.py`:
+  `fetch_account_usage` hook dispatch, empty results and isolated hook errors.
+
+### Remaining pricing/usage gaps (slice 4)
+
+- Provider actual cost capture remains response-usage based (`usage.cost` / `usage.total_cost`);
+  OpenRouter generation reconciliation, provider cost APIs and plugin/profile `get_usage_cost`
+  hooks are still unported.
+- Plugin `fetch_account_usage` hooks are dispatched on the `hermes usage` CLI fallback; dashboard
+  background usage warming (`BuiltinUsageFetcher` / `UsageWarmer`) still covers only the built-in
+  Codex/Anthropic/OpenRouter/Nous/OpenCode Go fetchers.
+- Dashboard plan chrome returns null `usage_basis`/`usage_basis_name` because the live pricing
+  parser/cache does not yet retain the Nous catalog top-level `usage_basis`; per-token pricing
+  rows are kept alongside the plan chrome rather than removed.
+- Portal org-policy gating is wired on dashboard model options/recommended-default and the
+  auxiliary ladder helper; CLI interactive/JSON pickers keep their existing async HTTP allowlist
+  read. Cached-only dashboard policy fails open on a cold cache.
+- Cross-process pricing cache disk mirroring (advisory locks/stale TTL for live pricing catalogs),
+  Claude plan limits on DirectSDK, and Codex/Anthropic 401 credential repair retries on the
+  interactive path remain unported.
