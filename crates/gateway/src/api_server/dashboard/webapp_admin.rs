@@ -440,7 +440,7 @@ if (!/^[a-f0-9-]{36}$/.test(id)) {
 }
 "#;
 
-fn normalise_prefix(raw: Option<&str>) -> String {
+pub(super) fn normalise_prefix(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return String::new();
     };

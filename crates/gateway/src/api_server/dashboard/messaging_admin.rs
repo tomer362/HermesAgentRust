@@ -308,8 +308,13 @@ fn messaging_env_field(
 }
 
 struct PlatformStatusContext {
+    root: PathBuf,
+    profile_name: String,
+    scoped: bool,
     config: Value,
     env: BTreeMap<String, String>,
+    profile_env: BTreeMap<String, String>,
+    runtime: Value,
     relay_url: String,
     relay_allow_direct: bool,
     relay_platforms: BTreeSet<String>,
@@ -353,7 +358,7 @@ fn relay_settings(
 fn platform_verdict(
     def: &PlatformDef,
     ctx: &PlatformStatusContext,
-) -> (bool, bool, String, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let id = def.id.as_str();
     let config_enabled = config_bool(&ctx.config, &format!("platforms.{id}.enabled"));
     let top_enabled = config_bool(&ctx.config, &format!("{id}.enabled"));
@@ -448,23 +453,23 @@ fn platform_verdict(
         enabled = false;
         disabled_by_relay = true;
     }
-    let state = if !enabled {
-        "disabled".to_owned()
-    } else if !configured {
-        "not_configured".to_owned()
-    } else if ctx.gateway_running {
-        "connected".to_owned()
-    } else {
-        "stopped".to_owned()
-    };
     (
         enabled,
         configured,
-        state,
         disabled_by_relay,
         relay_fronted,
         relay_exclusive,
     )
+}
+
+fn retained_gateway_state(runtime: &Value) -> &str {
+    if runtime.get("desired_state").and_then(Value::as_str) == Some("stopped") {
+        return "gateway_stopped";
+    }
+    runtime
+        .get("gateway_state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
 fn platform_payload(
@@ -472,7 +477,7 @@ fn platform_payload(
     ctx: &PlatformStatusContext,
     env_info: &Map<String, Value>,
 ) -> Value {
-    let (enabled, configured, state, disabled_by_relay, relay_fronted, relay_exclusive) =
+    let (enabled, configured, disabled_by_relay, relay_fronted, relay_exclusive) =
         platform_verdict(def, ctx);
     let env_vars: Vec<Value> = def
         .env_vars
@@ -486,7 +491,77 @@ fn platform_payload(
             )
         })
         .collect();
-    json!({
+    let runtime_platform = if ctx.gateway_running {
+        ctx.runtime
+            .get("platforms")
+            .and_then(Value::as_object)
+            .and_then(|platforms| platforms.get(&def.id))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    let home_channel = ctx
+        .config
+        .get("platforms")
+        .and_then(|platforms| platforms.get(&def.id))
+        .and_then(|platform| platform.get("home_channel"))
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut state = runtime_platform
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if !enabled {
+        state = "disabled".to_owned();
+    } else if !configured {
+        state = "not_configured".to_owned();
+    } else if ctx.gateway_running && state.is_empty() {
+        state = "pending_restart".to_owned();
+    } else if !ctx.gateway_running && state.is_empty() {
+        state = if retained_gateway_state(&ctx.runtime) == "startup_failed" {
+            "startup_failed"
+        } else {
+            "gateway_stopped"
+        }
+        .to_owned();
+    }
+    let mut error_code = runtime_platform
+        .get("error_code")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut error_message = runtime_platform
+        .get("error_message")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if state == "startup_failed" {
+        if error_code.is_null() {
+            error_code = json!("startup_failed");
+        }
+        if error_message.is_null() {
+            error_message = ctx
+                .runtime
+                .get("exit_reason")
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+    }
+    let updated_at = runtime_platform
+        .get("updated_at")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ingress_url = if ctx.gateway_running {
+        runtime_platform
+            .get("ingress_url")
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let mut payload = json!({
         "id": def.id,
         "name": def.name,
         "description": def.description,
@@ -497,33 +572,225 @@ fn platform_payload(
         "configured": configured,
         "state": state,
         "gateway_running": ctx.gateway_running,
-        "home_channel": Value::Null,
+        "home_channel": home_channel,
         "disabled_by_relay": disabled_by_relay,
         "relay_fronted": relay_fronted,
         "relay_exclusive": relay_exclusive,
-        "error_message": Value::Null,
-    })
+        "error_code": error_code,
+        "error_message": error_message,
+        "updated_at": updated_at,
+        "ingress_url": ingress_url,
+    });
+    if def.id == "whatsapp" {
+        let mode = ctx
+            .env
+            .get("WHATSAPP_MODE")
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
+        let mode = if matches!(mode.as_str(), "bot" | "self-chat") {
+            mode
+        } else {
+            String::new()
+        };
+        let allowed_users_set = ctx
+            .env
+            .get("WHATSAPP_ALLOWED_USERS")
+            .is_some_and(|value| !value.trim().is_empty());
+        payload["whatsapp_setup"] = json!({
+            "mode": mode,
+            "allowed_users_set": allowed_users_set,
+            "home_channel_set": !home_channel.is_null(),
+        });
+    }
+    payload
 }
 
-fn status_context(root: &Path) -> PlatformStatusContext {
+fn status_context(root: &Path, profile_name: &str, scoped: bool) -> PlatformStatusContext {
     let config = profile_config_value(root);
+    let profile_env = env_file::read_profile_env(root).unwrap_or_default();
     let env = env_lookup(root);
-    let (relay_url, relay_allow_direct, relay_platforms, relay_opted_out) =
-        relay_settings(&config, &env);
-    let gateway_running = std::fs::read_to_string(root.join("gateway_state.json"))
+    let runtime = std::fs::read_to_string(root.join("gateway_state.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("pid").and_then(Value::as_i64))
-        .is_some_and(|pid| pid > 0);
+        .unwrap_or_else(|| json!({}));
+    let pid = runtime.get("pid").and_then(Value::as_i64).unwrap_or(0);
+    let runtime_state = runtime
+        .get("gateway_state")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let desired_state = runtime
+        .get("desired_state")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let gateway_running = pid > 0
+        && crate::kanban_supervision::pid_exists(pid)
+        && !matches!(runtime_state, "stopped" | "startup_failed")
+        && desired_state != "stopped";
+    let (relay_url, relay_allow_direct, relay_platforms, relay_opted_out) =
+        relay_settings(&config, &env);
     PlatformStatusContext {
+        root: root.to_path_buf(),
+        profile_name: profile_name.to_owned(),
+        scoped,
         config,
         env,
+        profile_env,
+        runtime,
         relay_url,
         relay_allow_direct,
         relay_platforms,
         relay_opted_out,
         gateway_running,
     }
+}
+
+struct PlatformPosture {
+    posture: &'static str,
+    message: String,
+}
+
+fn platform_authz_envs(platform_id: &str) -> Option<(String, String)> {
+    const AUTHZ_PLATFORMS: [&str; 20] = [
+        "a2a",
+        "bluebubbles",
+        "buzz",
+        "discord",
+        "email",
+        "google_chat",
+        "irc",
+        "line",
+        "matrix",
+        "mattermost",
+        "ntfy",
+        "photon",
+        "signal",
+        "simplex",
+        "slack",
+        "sms",
+        "teams",
+        "telegram",
+        "whatsapp",
+        "whatsapp_cloud",
+    ];
+    if !AUTHZ_PLATFORMS.contains(&platform_id) {
+        return None;
+    }
+    let prefix = platform_id.to_ascii_uppercase();
+    Some((
+        format!("{prefix}_ALLOWED_USERS"),
+        format!("{prefix}_ALLOW_ALL_USERS"),
+    ))
+}
+
+fn messaging_platform_posture(
+    platform_id: &str,
+    platform_name: &str,
+    ctx: &PlatformStatusContext,
+) -> Option<PlatformPosture> {
+    let (allowed_env, allow_all_env) = platform_authz_envs(platform_id)?;
+    let gate_env = |name: &str| -> String {
+        if ctx.scoped {
+            ctx.profile_env.get(name).cloned().unwrap_or_default()
+        } else {
+            ctx.env.get(name).cloned().unwrap_or_default()
+        }
+    };
+    let truthy_gate = |value: &str| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        )
+    };
+    if !allow_all_env.is_empty() && truthy_gate(&gate_env(&allow_all_env)) {
+        return Some(PlatformPosture {
+            posture: "open",
+            message: format!("{platform_name} is open: {allow_all_env} is set."),
+        });
+    }
+    if truthy_gate(&gate_env("GATEWAY_ALLOW_ALL_USERS")) {
+        return Some(PlatformPosture {
+            posture: "open",
+            message: "Gateway is open: GATEWAY_ALLOW_ALL_USERS is set.".to_owned(),
+        });
+    }
+    let mut allowlists = vec![
+        (allowed_env.clone(), gate_env(&allowed_env)),
+        (
+            "GATEWAY_ALLOWED_USERS".to_owned(),
+            gate_env("GATEWAY_ALLOWED_USERS"),
+        ),
+    ];
+    if platform_id == "telegram" {
+        allowlists.push((
+            "TELEGRAM_GROUP_ALLOWED_USERS".to_owned(),
+            gate_env("TELEGRAM_GROUP_ALLOWED_USERS"),
+        ));
+        allowlists.push((
+            "TELEGRAM_GROUP_ALLOWED_CHATS".to_owned(),
+            gate_env("TELEGRAM_GROUP_ALLOWED_CHATS"),
+        ));
+    }
+    for (env_name, value) in allowlists {
+        if !value.trim().is_empty() {
+            let count = value
+                .split(',')
+                .filter(|part| !part.trim().is_empty())
+                .count();
+            return Some(PlatformPosture {
+                posture: "allowlist",
+                message: format!(
+                    "Connected. {count} user{} allowlisted via {env_name}.",
+                    if count == 1 { "" } else { "s" }
+                ),
+            });
+        }
+    }
+    let dm_policy = ctx
+        .config
+        .get("platforms")
+        .and_then(|platforms| platforms.get(platform_id))
+        .and_then(|platform| platform.get("extra"))
+        .and_then(|extra| extra.get("dm_policy"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if dm_policy == "allowlist" {
+        return Some(PlatformPosture {
+            posture: "allowlist",
+            message: "Connected. Access restricted by the configured allow_from policy.".to_owned(),
+        });
+    }
+    let mut approved = 0usize;
+    let mut pending = 0usize;
+    if let Ok(store) = crate::pairing::PairingStore::open(&ctx.root, Some(&ctx.profile_name)) {
+        approved = store.list_approved(Some(platform_id)).len();
+        pending = store
+            .list_pending(Some(platform_id))
+            .map(|requests| requests.len())
+            .unwrap_or(0);
+    }
+    if approved > 0 {
+        return Some(PlatformPosture {
+            posture: "pairing",
+            message: format!(
+                "Connected. {approved} user{} paired.",
+                if approved == 1 { "" } else { "s" }
+            ),
+        });
+    }
+    let mut base = format!(
+        "{platform_name} is connected, but no users are authorized yet — set {allowed_env}, approve a pairing request, or enable pairing for new users."
+    );
+    if pending > 0 {
+        base.push_str(&format!(
+            " {pending} pairing request{} pending approval.",
+            if pending == 1 { "" } else { "s" }
+        ));
+    }
+    Some(PlatformPosture {
+        posture: "deny_all",
+        message: base,
+    })
 }
 
 fn resolve_profile_scope(
@@ -567,10 +834,12 @@ pub(super) async fn get_messaging_platforms(
         Err(response) => return response,
     };
     let root = resolved.root.clone();
+    let profile_name = resolved.name.clone();
+    let scoped = resolved.root != state.profile_root;
     let result = tokio::task::spawn_blocking(move || {
         let catalog = build_catalog(document::optional_env());
         let env_info = env_info_map(document::optional_env());
-        let ctx = status_context(&root);
+        let ctx = status_context(&root, &profile_name, scoped);
         let platforms: Vec<Value> = catalog
             .iter()
             .map(|def| platform_payload(def, &ctx, &env_info))
@@ -578,7 +847,7 @@ pub(super) async fn get_messaging_platforms(
         json!({
             "signature": platform_signature(&root),
             "env_path": root.join(".env").display().to_string(),
-            "gateway_start_command": format!("hermes -p {} gateway start", resolved.name),
+            "gateway_start_command": format!("hermes -p {profile_name} gateway start"),
             "platforms": platforms,
             "available": [],
         })
@@ -777,6 +1046,7 @@ pub(super) async fn test_messaging_platform(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
+    let scoped = resolved.root != state.profile_root;
     let platform_id = platform_id.trim().to_ascii_lowercase();
     let result = tokio::task::spawn_blocking(move || {
         let catalog = build_catalog(document::optional_env());
@@ -787,7 +1057,7 @@ pub(super) async fn test_messaging_platform(
             ));
         };
         let env_info = env_info_map(document::optional_env());
-        let ctx = status_context(&resolved.root);
+        let ctx = status_context(&resolved.root, &resolved.name, scoped);
         let payload = platform_payload(&def, &ctx, &env_info);
         let result = |ok: bool, state: &str, message: String| {
             json!({"ok": ok, "state": state, "message": message})
@@ -826,7 +1096,21 @@ pub(super) async fn test_messaging_platform(
             ));
         }
         if state == "connected" {
+            if let Some(posture) = messaging_platform_posture(&def.id, &def.name, &ctx) {
+                return Ok(json!({
+                    "ok": true,
+                    "state": state,
+                    "message": posture.message,
+                    "auth_posture": posture.posture,
+                }));
+            }
             return Ok(result(true, &state, format!("{} is connected.", def.name)));
+        }
+        if let Some(error_message) = payload["error_message"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+        {
+            return Ok(result(false, &state, error_message.to_owned()));
         }
         Ok(result(
             false,

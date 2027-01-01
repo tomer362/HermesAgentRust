@@ -695,6 +695,9 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   the embedded page, and SPA/API fallback routing; see
   `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`. Slice 6 deepens the
   files/fs/cron/profile surface; see `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`.
+  Slice 7 adds the Webapp relay proxy (`/api/relay/*` HTTP + WebSocket) and messaging
+  platform runtime-state/auth-posture depth; see
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE7_PARITY.md`.
 - **Other web routers**: the bounded admin-routers slice ports machine-level UI
   preferences, shared-metrics consent, delegation routing, desktop-plugin
   root/list/read/reconcile, safe host-local `/api/fs/*` routes and clipboard image upload,
@@ -726,9 +729,10 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   socket-ticket handoffs, `/api/host-terminal`, `/api/display/ws` RFB bridge and streaming
   audio WebSockets (`/api/audio/{speak,transcribe}-stream`) — see
   `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md` for route semantics, tests and bounded
-  gaps. Still unported: real SSH tunnels/token refresh rotation, plugin-platform remote
+  gaps. Still unported: real SSH tunnels, cross-process token refresh single-flight, plugin-platform remote
   discovery/install, the CLI import/terminal launch pipelines, and host-terminal persistent-shell
-  retention. Ops/diagnostics/logs/analytics/git are
+  retention; the slice 7 relay proxy buffers HTTP bodies and keeps the remaining Webapp relay
+  limits documented in `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE7_PARITY.md`. Ops/diagnostics/logs/analytics/git are
   ported to bounded slices; MCP OAuth start/status/cancel/callback routes are
   ported to the bounded slice above. Cron UI/blueprints, ops/diagnostics/logs/
   analytics, git reads/mutations and bounded profile session fan-out/project
@@ -796,4 +800,11 @@ scoping, built-in media model catalogs, profile describe-auto seam + export extr
 paths, read-data-url ETag 304, fs download ranges, credential-store/link-chain/namespace
 write guards, media-proxy `*.fal.run`, cron trigger force/live-claim 409 + ledger/doc/session
 run reconciliation, profile SOUL BOM stripping) in
-`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`.
+`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`. Slice 7 closes the remaining
+unregistered router surface: `/api/relay/{connection_id}/{*path}` HTTP forwarding and relayed
+WebSocket proxy over saved gateway connections (OAuth refresh/forced 401 retry, response
+hardening, redirect containment, injectable HTTP/WS transport seam, relay-ticket admission,
+connection removal/re-point socket teardown), plus messaging platform runtime-state/auth-posture
+depth — see `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE7_PARITY.md`. Remaining unregistered
+upstream route: the dynamic Python plugin backend proxy `/api/plugins/{name}/{path}` (requires
+the plugin runtime); see the slice 7 doc for bounded relay/messaging gaps.

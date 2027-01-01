@@ -1003,6 +1003,157 @@ fn drop_tokens(root: &Path, ids: &[String]) {
     let _ = atomic_write_json(&tokens_path(root), &doc);
 }
 
+pub(super) fn relay_store_root(state: &GatewayState) -> PathBuf {
+    store_root(state)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RelayOAuthTokens {
+    pub(super) access_token: String,
+    pub(super) refresh_token: String,
+    pub(super) expires_at: i64,
+    pub(super) provider: String,
+    pub(super) base_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RelayConnectionSnapshot {
+    pub(super) connection_id: String,
+    pub(super) label: String,
+    pub(super) kind: String,
+    pub(super) base_url: Option<String>,
+    pub(super) auth_mode: String,
+    pub(super) headers: HashMap<String, String>,
+    pub(super) token: String,
+    pub(super) oauth: Option<RelayOAuthTokens>,
+}
+
+fn store_error_text(error: StoreError) -> String {
+    match error {
+        StoreError::NotFound(message)
+        | StoreError::BadRequest(message)
+        | StoreError::Busy(message) => message,
+    }
+}
+
+fn parse_relay_oauth_tokens(value: &Value) -> Option<RelayOAuthTokens> {
+    let access_token = value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if access_token.is_empty() {
+        return None;
+    }
+    let expires_at = value
+        .get("expiresAt")
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|number| number as i64))
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(0);
+    Some(RelayOAuthTokens {
+        access_token,
+        refresh_token: value
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        expires_at,
+        provider: value
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        base_url: value
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_owned(),
+    })
+}
+
+/// One registry read for the Webapp relay proxy: saved credential material for `connection_id`
+/// (never exposed to public routes). `local` and unknown ids answer `None`.
+pub(super) fn relay_snapshot(
+    root: &Path,
+    connection_id: &str,
+) -> Result<Option<RelayConnectionSnapshot>, String> {
+    let registry = read_registry(root).map_err(store_error_text)?;
+    let Some(entry) = entry_by_id(&registry, connection_id) else {
+        return Ok(None);
+    };
+    let kind = entry
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if kind == "local" {
+        return Ok(None);
+    }
+    let label = entry
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(connection_id)
+        .to_owned();
+    let auth_mode = entry
+        .get("authMode")
+        .and_then(Value::as_str)
+        .unwrap_or("token")
+        .to_owned();
+    let oauth = if matches!(kind.as_str(), "remote" | "cloud") && auth_mode == "oauth" {
+        read_tokens(root, connection_id)
+            .map_err(store_error_text)?
+            .as_ref()
+            .and_then(parse_relay_oauth_tokens)
+    } else {
+        None
+    };
+    Ok(Some(RelayConnectionSnapshot {
+        connection_id: connection_id.to_owned(),
+        label,
+        kind: kind.clone(),
+        base_url: entry_url(entry),
+        auth_mode,
+        headers: connection_headers(entry),
+        token: plain_secret(entry.get("token")),
+        oauth,
+    }))
+}
+
+/// What `connection_id` currently names (URL, SSH host or id), or `None` once removed: the relay
+/// checks this after dialing so a connection removed mid-dial does not keep a live socket.
+pub(super) fn relay_entry_identity(root: &Path, connection_id: &str) -> Option<String> {
+    let registry = read_registry(root).ok()?;
+    let entry = entry_by_id(&registry, connection_id)?;
+    entry
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("host").and_then(Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+}
+
+pub(super) fn relay_parse_oauth_token_response(body: &Value) -> Result<Value, String> {
+    parse_token_response(body)
+}
+
+pub(super) fn relay_write_oauth_tokens(
+    root: &Path,
+    connection_id: &str,
+    token_set: Value,
+    issued_by: &str,
+) -> Result<(), String> {
+    write_tokens(root, connection_id, Some(token_set), Some(issued_by)).map_err(store_error_text)
+}
+
+pub(super) fn relay_drop_oauth_tokens(root: &Path, connection_id: &str) {
+    drop_tokens(root, &[connection_id.to_owned()]);
+}
+
 #[derive(Clone, Debug)]
 enum NormalizedEntryInput {
     Local,
@@ -1338,7 +1489,7 @@ fn normalize_connection_input(
 fn save_connection_entry(
     root: &Path,
     payload: &Map<String, Value>,
-) -> Result<(Value, Value), StoreError> {
+) -> Result<(Value, Value, bool), StoreError> {
     let existing_id = payload
         .get("id")
         .and_then(Value::as_str)
@@ -1415,10 +1566,11 @@ fn save_connection_entry(
         entry.get("authMode").cloned(),
         entry.get("ownerTokens").cloned(),
     );
-    if before_dial.is_some() && before_dial != Some(after_dial) {
+    let dial_moved = before_dial.is_some() && before_dial != Some(after_dial);
+    if dial_moved {
         drop_tokens(root, &[saved_id]);
     }
-    Ok((public_connection(&entry), registry))
+    Ok((public_connection(&entry), registry, dial_moved))
 }
 
 // ---- HTTP handlers -------------------------------------------------------
@@ -1453,12 +1605,17 @@ pub(super) async fn save_connection(State(state): State<GatewayState>, body: Byt
     let root = store_root(&state);
     let result = tokio::task::spawn_blocking(move || save_connection_entry(&root, &payload)).await;
     match result {
-        Ok(Ok((connection, registry))) => Json(json!({
-            "ok": true,
-            "connection": connection,
-            "registry": public_registry(&registry),
-        }))
-        .into_response(),
+        Ok(Ok((connection, registry, dial_moved))) => {
+            if dial_moved && let Some(id) = connection.get("id").and_then(Value::as_str) {
+                super::webapp_relay_admin::close_gateway_sockets(&state, id);
+            }
+            Json(json!({
+                "ok": true,
+                "connection": connection,
+                "registry": public_registry(&registry),
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => store_error_response(error),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1473,6 +1630,7 @@ pub(super) async fn remove_connection(
     AxumPath(connection_id): AxumPath<String>,
 ) -> Response {
     let root = store_root(&state);
+    let close_id = connection_id.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, StoreError> {
         let current = require_entry(&read_registry(&root)?, &connection_id)?;
         if current.get("kind").and_then(Value::as_str) == Some("local") {
@@ -1504,6 +1662,15 @@ pub(super) async fn remove_connection(
     .await;
     match result {
         Ok(Ok(registry)) => {
+            super::webapp_relay_admin::close_gateway_sockets(&state, &close_id);
+            {
+                let mut flights = state
+                    .dashboard
+                    .gateway_oauth_flights
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                flights.retain(|_, flight| flight.connection_id != close_id);
+            }
             Json(json!({"ok": true, "registry": public_registry(&registry)})).into_response()
         }
         Ok(Err(error)) => store_error_response(error),
