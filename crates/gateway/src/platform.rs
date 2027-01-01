@@ -442,6 +442,18 @@ pub trait Platform: Send + Sync {
         }
     }
 
+    /// Discover reachable channels/contacts for the channel directory (upstream
+    /// `adapter.list_channels()` hook). `None` falls back to session/config discovery.
+    async fn list_channels(&self) -> Option<Vec<crate::channel_directory::ChannelEntry>> {
+        None
+    }
+
+    /// Configured targets that must stay sendable even before first traffic (upstream
+    /// `adapter.configured_channels()`, e.g. Telegram `extra.dm_topics`).
+    fn configured_channels(&self) -> Vec<crate::channel_directory::ChannelEntry> {
+        Vec::new()
+    }
+
     /// Chat info with at least `name` and `type` (`dm`, `group`, `channel`).
     async fn chat_info(&self, chat_id: &str) -> Value {
         serde_json::json!({"name": chat_id, "type": "dm"})

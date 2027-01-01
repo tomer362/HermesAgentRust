@@ -5,15 +5,18 @@
 //! live here so the CLI `hermes send` command and the gateway delivery bridge share one
 //! implementation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::platform::{MessageType, PlatformCapabilities};
+use crate::channel_directory::ChannelDirectory;
+use crate::platform::{MessageType, PlatformCapabilities, PlatformConfig};
+use crate::registry::{PlatformEntry, PlatformRegistry, StandaloneSendRequest};
 use crate::settings::GatewaySettings;
+use crate::target_syntax::TargetSyntax;
 
 /// Native caption limit (chars): conservative shared ceiling (upstream `_DEFAULT_CAPTION_LIMIT`).
 pub const DEFAULT_CAPTION_LIMIT: usize = 4096;
@@ -46,6 +49,22 @@ static GENERIC_SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static E164_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\+(\d{7,15})\s*$").expect("e164"));
+static MD_IMAGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\((https?://[^\s\)]+)\)").expect("md image"));
+static HTML_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<img\s+src=["']?(https?://[^\s"'<>]+)["']?\s*/?>\s*(?:</img>)?"#)
+        .expect("html image")
+});
+const IMAGE_URL_MARKERS: &[&str] = &[
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    "fal.media",
+    "fal-cdn",
+    "replicate.delivery",
+];
 
 /// One `MEDIA:<path>` attachment extracted from an outgoing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +185,178 @@ fn extension(path: &Path) -> String {
         .and_then(|value| value.to_str())
         .map(|value| format!(".{}", value.to_ascii_lowercase()))
         .unwrap_or_default()
+}
+
+fn looks_like_image_url(url: &str) -> bool {
+    let lowered = url.to_ascii_lowercase();
+    IMAGE_URL_MARKERS
+        .iter()
+        .any(|marker| lowered.ends_with(marker) || lowered.contains(marker))
+}
+
+/// Extract `![alt](https://...png)` and `<img src="...">` image URLs from a response, returning
+/// `([(url, alt), ...], content with only the extracted tags removed)`. Non-image markdown links
+/// and image tags carrying non-image URLs survive untouched (upstream
+/// `BasePlatformAdapter.extract_images`).
+pub fn extract_images(content: &str) -> (Vec<(String, String)>, String) {
+    let mut images: Vec<(String, String)> = Vec::new();
+    for captures in MD_IMAGE_RE.captures_iter(content) {
+        let Some(url) = captures.get(2).map(|value| value.as_str()) else {
+            continue;
+        };
+        if !looks_like_image_url(url) {
+            continue;
+        }
+        let alt = captures
+            .get(1)
+            .map(|value| value.as_str().to_owned())
+            .unwrap_or_default();
+        images.push((url.to_owned(), alt));
+    }
+    for captures in HTML_IMAGE_RE.captures_iter(content) {
+        let Some(url) = captures.get(1).map(|value| value.as_str()) else {
+            continue;
+        };
+        images.push((url.to_owned(), String::new()));
+    }
+    if images.is_empty() {
+        return (images, content.to_owned());
+    }
+    let extracted_urls: HashSet<&str> = images.iter().map(|(url, _)| url.as_str()).collect();
+    let cleaned = MD_IMAGE_RE.replace_all(content, |captures: &regex::Captures<'_>| {
+        let url = captures.get(2).map_or("", |value| value.as_str());
+        if extracted_urls.contains(url) {
+            String::new()
+        } else {
+            captures
+                .get(0)
+                .map_or("", |value| value.as_str())
+                .to_owned()
+        }
+    });
+    let cleaned = HTML_IMAGE_RE.replace_all(&cleaned, |captures: &regex::Captures<'_>| {
+        let url = captures.get(1).map_or("", |value| value.as_str());
+        if extracted_urls.contains(url) {
+            String::new()
+        } else {
+            captures
+                .get(0)
+                .map_or("", |value| value.as_str())
+                .to_owned()
+        }
+    });
+    let mut cleaned = cleaned.into_owned();
+    while cleaned.contains("\n\n\n") {
+        cleaned = cleaned.replace("\n\n\n", "\n\n");
+    }
+    (images, cleaned.trim().to_owned())
+}
+
+/// Human-readable mirror summary for a media-only send (upstream `_describe_media_for_mirror`).
+pub fn describe_media_for_mirror(attachments: &[OutboundAttachment]) -> String {
+    match attachments {
+        [] => String::new(),
+        [attachment] => {
+            let ext = extension(&attachment.path);
+            if attachment.is_voice && VOICE_EXTS.contains(&ext.as_str()) {
+                return "[Sent voice message]".to_owned();
+            }
+            let kind = if IMAGE_EXTS.contains(&ext.as_str()) {
+                "image"
+            } else if VIDEO_EXTS.contains(&ext.as_str()) {
+                "video"
+            } else if AUDIO_EXTS.contains(&ext.as_str()) {
+                "audio"
+            } else {
+                "document"
+            };
+            format!("[Sent {kind} attachment]")
+        }
+        many => format!("[Sent {} media attachments]", many.len()),
+    }
+}
+
+/// Best-effort mirror of a successful outbound message into the target chat's gateway session
+/// transcript (upstream `_mirror_sent_message`); returns whether the session was updated.
+pub fn mirror_sent_message(
+    profile_root: &Path,
+    platform: &str,
+    chat_id: &str,
+    thread_id: Option<&str>,
+    message: &str,
+    source_label: &str,
+    user_id: Option<&str>,
+) -> bool {
+    let _ = user_id;
+    let extraction = extract_media(message);
+    let cleaned = extraction.cleaned_text.trim();
+    let mirror_text = if cleaned.is_empty() {
+        describe_media_for_mirror(&extraction.attachments)
+    } else {
+        cleaned.to_owned()
+    };
+    if mirror_text.is_empty() {
+        return false;
+    }
+    crate::webhook::mirror::mirror_to_session(
+        profile_root,
+        platform,
+        chat_id,
+        &mirror_text,
+        source_label,
+        thread_id,
+        "assistant",
+    )
+}
+
+/// Skip a redundant cron `send_message` when the scheduler will already auto-deliver the job's
+/// final response to the same target (upstream `_maybe_skip_cron_duplicate_send`).
+pub fn maybe_skip_cron_duplicate_send(
+    env: &dyn Fn(&str) -> Option<String>,
+    platform: &str,
+    chat_id: &str,
+    thread_id: Option<&str>,
+) -> Option<OutboundSendResult> {
+    let auto_platform = env("HERMES_CRON_AUTO_DELIVER_PLATFORM")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let auto_chat_id = env("HERMES_CRON_AUTO_DELIVER_CHAT_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let auto_thread = env("HERMES_CRON_AUTO_DELIVER_THREAD_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let auto_thread = (!auto_thread.is_empty()).then_some(auto_thread);
+    let target_thread = thread_id.map(str::trim).filter(|thread| !thread.is_empty());
+    if auto_platform.is_empty()
+        || auto_chat_id.is_empty()
+        || auto_platform != platform.trim().to_ascii_lowercase()
+        || auto_chat_id != chat_id.trim()
+        || auto_thread.as_deref() != target_thread
+    {
+        return None;
+    }
+    let target_label = match target_thread {
+        Some(thread) => format!("{}:{}:{thread}", platform.trim(), chat_id.trim()),
+        None => format!("{}:{}", platform.trim(), chat_id.trim()),
+    };
+    Some(OutboundSendResult {
+        success: true,
+        platform: Some(platform.trim().to_ascii_lowercase()),
+        chat_id: Some(chat_id.trim().to_owned()),
+        skipped: Some(true),
+        reason: Some("cron_auto_delivery_duplicate_target".to_owned()),
+        target: Some(target_label.clone()),
+        note: Some(format!(
+            "Skipped send_message to {target_label}. This cron job will already auto-deliver its \
+             final response to that same target. Put the intended user-facing content in your \
+             final response instead, or use a different target if you want an additional message."
+        )),
+        ..OutboundSendResult::default()
+    })
 }
 
 /// Decide whether text rides on a single captionable media bubble (upstream
@@ -359,6 +550,344 @@ pub fn resolve_target(
     })
 }
 
+fn legacy_parse_explicit_target(
+    platform: &str,
+    target_ref: &str,
+) -> (Option<String>, Option<String>, bool) {
+    let trimmed = target_ref.trim();
+    if trimmed.is_empty() {
+        return (None, None, false);
+    }
+    if trimmed.starts_with("user:") || trimmed.starts_with("user_name:") {
+        return (Some(trimmed.to_owned()), None, true);
+    }
+    if platform == "matrix" {
+        let (chat_id, thread_id) = match trimmed.rfind(":$") {
+            Some(index) if index > 0 => (
+                trimmed[..index].to_owned(),
+                Some(trimmed[index + 1..].to_owned()),
+            ),
+            _ => (trimmed.to_owned(), None),
+        };
+        let explicit = chat_id.starts_with('!') || chat_id.starts_with('@');
+        return (
+            explicit.then_some(chat_id),
+            if explicit { thread_id } else { None },
+            explicit,
+        );
+    }
+    if PHONE_PLATFORMS.contains(&platform) && E164_RE.is_match(trimmed) {
+        return (Some(trimmed.to_owned()), None, true);
+    }
+    if matches!(platform, "signal" | "teams" | "simplex" | "email") {
+        let explicit = match platform {
+            "signal" => trimmed.starts_with("group:") || trimmed.starts_with('+'),
+            "teams" => {
+                trimmed.starts_with("19:")
+                    || trimmed.contains("@thread")
+                    || trimmed.starts_with("a:")
+                    || trimmed.starts_with("8:")
+            }
+            "simplex" => {
+                trimmed.starts_with("group:")
+                    || (!trimmed.is_empty() && trimmed.chars().all(|ch| ch.is_ascii_digit()))
+            }
+            "email" => trimmed.contains('@') && trimmed.rsplit_once('.').is_some(),
+            _ => false,
+        };
+        return (explicit.then(|| trimmed.to_owned()), None, explicit);
+    }
+    let digits = trimmed.trim_start_matches('-');
+    let numeric = !digits.is_empty()
+        && digits.chars().all(|ch| ch.is_ascii_digit())
+        && trimmed.chars().filter(|ch| *ch == '-').count() <= 1;
+    let explicit = numeric || (platform == "xmpp" && trimmed.contains('@'));
+    if explicit {
+        (Some(trimmed.to_owned()), None, true)
+    } else {
+        (None, None, false)
+    }
+}
+
+fn validate_target(
+    entry: Option<&PlatformEntry>,
+    platform: &str,
+    target_ref: &str,
+    chat_id: String,
+    thread_id: Option<String>,
+) -> Result<(String, Option<String>), String> {
+    let Some(validator) = entry.and_then(PlatformEntry::target_validator) else {
+        return Ok((chat_id, thread_id));
+    };
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validator(&chat_id)));
+    match verdict {
+        Err(_) => Err(format!("Target validator failed for platform '{platform}'")),
+        Ok(Ok(())) => Ok((chat_id, thread_id)),
+        Ok(Err(detail)) => {
+            let detail = detail.trim();
+            if detail.is_empty() {
+                Err(format!("Invalid target '{target_ref}' on {platform}"))
+            } else {
+                Err(format!(
+                    "Invalid target '{target_ref}' on {platform}: {detail}"
+                ))
+            }
+        }
+    }
+}
+
+enum ParserClaim {
+    Claimed(Result<(String, Option<String>), String>),
+    NotExplicit,
+    Unrecognized,
+}
+
+fn claim_with_parser(entry: &PlatformEntry, platform: &str, target_ref: &str) -> ParserClaim {
+    let Some(parser) = entry.target_parser() else {
+        return ParserClaim::Unrecognized;
+    };
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser(target_ref)));
+    match parsed {
+        Err(_) | Ok(Err(_)) => ParserClaim::Claimed(Err(format!(
+            "Target parser failed for platform '{platform}'"
+        ))),
+        Ok(Ok(TargetSyntax::Explicit { chat_id, thread_id })) => {
+            if chat_id.trim().is_empty() {
+                return ParserClaim::Claimed(Err(format!(
+                    "Target parser for platform '{platform}' returned an invalid result"
+                )));
+            }
+            ParserClaim::Claimed(validate_target(
+                Some(entry),
+                platform,
+                target_ref,
+                chat_id,
+                thread_id,
+            ))
+        }
+        Ok(Ok(TargetSyntax::NotExplicit)) => ParserClaim::NotExplicit,
+        Ok(Ok(TargetSyntax::Unrecognized)) => ParserClaim::Unrecognized,
+    }
+}
+
+fn parse_directory_result(
+    platform: &str,
+    resolved: &str,
+    entry: Option<&PlatformEntry>,
+) -> (String, Option<String>) {
+    if let Some(entry) = entry
+        && let ParserClaim::Claimed(Ok((chat_id, thread_id))) =
+            claim_with_parser(entry, platform, resolved)
+    {
+        return (chat_id, thread_id);
+    }
+    let (chat_id, thread_id, explicit) = legacy_parse_explicit_target(platform, resolved);
+    match (explicit, chat_id) {
+        (true, Some(chat_id)) => (chat_id, thread_id),
+        _ => (resolved.trim().to_owned(), None),
+    }
+}
+
+/// Resolve one send target the same way for every caller (CLI, cron, future model tool):
+/// plugin-declared parsers are the authority on native syntax, then generic explicit rules
+/// (E.164 phone numbers, numeric ids, Matrix `!`/`@`, XMPP JIDs), then channel-directory name
+/// resolution; validators have the final say. `pass_unresolved_references` hands unresolved targets
+/// on built-in/parser-less plugin platforms to the adapter unchanged (cron fallback).
+pub fn resolve_send_target(
+    platform_name: &str,
+    target_ref: &str,
+    registry: &PlatformRegistry,
+    directory: Option<&ChannelDirectory>,
+    pass_unresolved_references: bool,
+) -> Result<(String, Option<String>), String> {
+    let platform = platform_name.trim().to_ascii_lowercase();
+    let target_ref = target_ref.trim();
+    let entry = registry.get(&platform);
+    let mut skip_generic = false;
+    if let Some(entry) = entry {
+        match claim_with_parser(entry, &platform, target_ref) {
+            ParserClaim::Claimed(result) => return result,
+            ParserClaim::NotExplicit => skip_generic = true,
+            ParserClaim::Unrecognized => {}
+        }
+    }
+    if !skip_generic {
+        let (chat_id, thread_id, explicit) = legacy_parse_explicit_target(&platform, target_ref);
+        if explicit && let Some(chat_id) = chat_id {
+            return validate_target(entry, &platform, target_ref, chat_id, thread_id);
+        }
+    }
+    if let Some(resolved) =
+        directory.and_then(|directory| directory.resolve_channel_name(&platform, target_ref))
+    {
+        let (chat_id, thread_id) = parse_directory_result(&platform, &resolved, entry);
+        return validate_target(entry, &platform, target_ref, chat_id, thread_id);
+    }
+    let Some(entry) = entry else {
+        return Err(unknown_platform_error(&platform));
+    };
+    let is_plugin = entry.is_plugin();
+    if pass_unresolved_references && !(is_plugin && entry.target_parser().is_some()) {
+        return validate_target(
+            Some(entry),
+            &platform,
+            target_ref,
+            target_ref.to_owned(),
+            None,
+        );
+    }
+    let hint = if is_plugin {
+        "The plugin parser did not recognize it and no channel-directory entry matched."
+    } else {
+        "Run `hermes send --list` to see available targets."
+    };
+    Err(format!(
+        "Could not resolve '{target_ref}' on {platform}. {hint}"
+    ))
+}
+
+/// New-send target resolution: home channels plus directory-aware explicit/plugin resolution.
+pub fn resolve_target_for_send(
+    raw: &str,
+    settings: &GatewaySettings,
+    env: &dyn Fn(&str) -> Option<String>,
+    registry: &PlatformRegistry,
+    directory: Option<&ChannelDirectory>,
+    pass_unresolved_references: bool,
+) -> Result<ResolvedTarget, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("target is required".to_owned());
+    }
+    let (platform, target_ref) = match raw.split_once(':') {
+        Some((platform, rest)) => (platform.trim().to_ascii_lowercase(), Some(rest.trim())),
+        None => (raw.to_ascii_lowercase(), None),
+    };
+    if platform.is_empty() {
+        return Err(format!("invalid target {raw:?}"));
+    }
+    if let Some(target_ref) = target_ref.filter(|rest| !rest.is_empty()) {
+        let (chat_id, thread_id) = resolve_send_target(
+            &platform,
+            target_ref,
+            registry,
+            directory,
+            pass_unresolved_references,
+        )?;
+        return Ok(ResolvedTarget {
+            platform,
+            chat_id,
+            thread_id,
+            used_home_channel: false,
+        });
+    }
+    let Some((chat_id, thread_id)) = home_channel(settings, &platform, env) else {
+        let env_var = home_env_var(&platform);
+        return Err(format!(
+            "No home channel set for {platform} to determine where to send the message. \
+             Either specify a channel directly with '{platform}:CHANNEL_NAME', or set a home \
+             channel via: hermes config set {env_var} <channel_id>"
+        ));
+    };
+    Ok(ResolvedTarget {
+        platform,
+        chat_id,
+        thread_id,
+        used_home_channel: true,
+    })
+}
+
+/// One-shot send through a plugin platform's registered standalone sender (`standalone_sender_fn`).
+pub async fn send_via_standalone(
+    entry: &PlatformEntry,
+    config: &PlatformConfig,
+    profile_root: Option<&Path>,
+    target: &ResolvedTarget,
+    message: &str,
+    options: &OutboundOptions,
+) -> OutboundSendResult {
+    let platform_name = target.platform.trim().to_ascii_lowercase();
+    let chat_id = target.chat_id.trim();
+    let mut result = OutboundSendResult {
+        platform: Some(platform_name.clone()),
+        chat_id: Some(chat_id.to_owned()),
+        ..OutboundSendResult::default()
+    };
+    if platform_name.is_empty() || chat_id.is_empty() {
+        result.error = Some("target requires a platform and chat id".to_owned());
+        return result;
+    }
+    let Some(sender) = entry.standalone_sender() else {
+        result.error = Some(format!(
+            "{} plugin not registered or missing standalone_sender_fn",
+            entry.label
+        ));
+        return result;
+    };
+    let mentions = match normalize_mentions(&platform_name, &options.mentions) {
+        Ok(mentions) => mentions,
+        Err(error) => {
+            result.error = Some(sanitize_error_text(&error));
+            return result;
+        }
+    };
+    let extraction = extract_media(message);
+    result.media_dropped = extraction.dropped.clone();
+    if extraction.cleaned_text.trim().is_empty() && extraction.attachments.is_empty() {
+        result.error =
+            Some("No deliverable text or media remained after processing MEDIA tags".to_owned());
+        return result;
+    }
+    let request = StandaloneSendRequest {
+        config: config.clone(),
+        profile_root: profile_root.map(Path::to_path_buf),
+        chat_id: chat_id.to_owned(),
+        thread_id: target.thread_id.clone(),
+        message: extraction.cleaned_text,
+        media: extraction
+            .attachments
+            .iter()
+            .map(|attachment| {
+                (
+                    attachment.path.clone(),
+                    attachment.is_voice,
+                    options.force_document || attachment.as_document,
+                )
+            })
+            .collect(),
+        mentions,
+        notify: options.notify,
+        job_id: options.job_id.clone(),
+    };
+    let sent = sender.send(&request).await;
+    if !sent.success {
+        let detail = bounded_send_error(sent.error.as_deref().unwrap_or("unknown error"));
+        result.error = Some(sanitize_error_text(&format!(
+            "Plugin standalone send failed: {detail}"
+        )));
+        return result;
+    }
+    if !result.media_dropped.is_empty() {
+        result.success = false;
+        result.partial_success = true;
+        result.error = Some(format!(
+            "Delivery incomplete: {} requested MEDIA attachment(s) dropped before delivery \
+             (see media_dropped)",
+            result.media_dropped.len()
+        ));
+        return result;
+    }
+    result.success = true;
+    result.message_id = sent.message_id;
+    result.media_delivered = !request.media.is_empty();
+    if target.used_home_channel {
+        result.note = Some(format!(
+            "Sent to {platform_name} home channel (chat_id: {chat_id})"
+        ));
+    }
+    result
+}
+
 /// Bound untrusted adapter/plugin error detail returned to callers.
 pub fn bounded_send_error(detail: &str) -> String {
     let detail = if detail.trim().is_empty() {
@@ -419,7 +948,10 @@ pub struct OutboundSendResult {
     pub total_chunks: usize,
     pub note: Option<String>,
     pub filtered: Option<String>,
-    pub skipped: Option<String>,
+    pub skipped: Option<bool>,
+    pub reason: Option<String>,
+    pub target: Option<String>,
+    pub mirrored: bool,
 }
 
 impl OutboundSendResult {
@@ -490,11 +1022,20 @@ impl OutboundSendResult {
         if let Some(note) = &self.note {
             map.insert("note".to_owned(), Value::String(note.clone()));
         }
+        if self.mirrored {
+            map.insert("mirrored".to_owned(), Value::Bool(true));
+        }
         if let Some(filtered) = &self.filtered {
             map.insert("filtered".to_owned(), Value::String(filtered.clone()));
         }
-        if let Some(skipped) = &self.skipped {
-            map.insert("skipped".to_owned(), Value::String(skipped.clone()));
+        if self.skipped == Some(true) {
+            map.insert("skipped".to_owned(), Value::Bool(true));
+        }
+        if let Some(reason) = &self.reason {
+            map.insert("reason".to_owned(), Value::String(reason.clone()));
+        }
+        if let Some(target) = &self.target {
+            map.insert("target".to_owned(), Value::String(target.clone()));
         }
         Value::Object(map)
     }
@@ -761,5 +1302,444 @@ mod tests {
         assert_eq!(json["media_dropped"], serde_json::json!(["x"]));
         assert!(json.get("success").is_none());
         assert_eq!(json["error"], serde_json::json!("Delivery incomplete"));
+    }
+
+    #[test]
+    fn extract_images_matches_upstream_shapes() {
+        let (images, cleaned) = extract_images("Just regular text.");
+        assert!(images.is_empty());
+        assert_eq!(cleaned, "Just regular text.");
+
+        let (images, cleaned) =
+            extract_images("Here is a photo: ![cat](https://example.com/cat.png)");
+        assert_eq!(
+            images,
+            vec![("https://example.com/cat.png".to_owned(), "cat".to_owned())]
+        );
+        assert!(!cleaned.contains("![cat]"));
+
+        let (images, _) = extract_images("![gen](https://fal.media/files/abc123/output.png)");
+        assert_eq!(
+            images,
+            vec![(
+                "https://fal.media/files/abc123/output.png".to_owned(),
+                "gen".to_owned()
+            )]
+        );
+        let (images, _) = extract_images("![](https://replicate.delivery/pbxt/abc/output)");
+        assert_eq!(
+            images,
+            vec![(
+                "https://replicate.delivery/pbxt/abc/output".to_owned(),
+                String::new()
+            )]
+        );
+        let (images, cleaned) =
+            extract_images("Check this: <img src=\"https://example.com/photo.png\">");
+        assert_eq!(
+            images,
+            vec![("https://example.com/photo.png".to_owned(), String::new())]
+        );
+        assert!(!cleaned.contains("<img"));
+
+        let content = "Here is the image: ![photo](https://fal.media/cat.png)\n\
+                       And a doc: ![report](https://example.com/report.pdf)";
+        let (images, cleaned) = extract_images(content);
+        assert_eq!(
+            images,
+            vec![("https://fal.media/cat.png".to_owned(), "photo".to_owned())]
+        );
+        assert!(cleaned.contains("![report](https://example.com/report.pdf)"));
+        assert!(!cleaned.contains("![photo]"));
+    }
+
+    #[test]
+    fn media_mirror_descriptions_and_summaries() {
+        let image = OutboundAttachment {
+            path: PathBuf::from("/tmp/a.png"),
+            is_voice: false,
+            as_document: false,
+        };
+        let voice = OutboundAttachment {
+            path: PathBuf::from("/tmp/a.ogg"),
+            is_voice: true,
+            as_document: false,
+        };
+        assert_eq!(describe_media_for_mirror(&[]), "");
+        assert_eq!(
+            describe_media_for_mirror(std::slice::from_ref(&image)),
+            "[Sent image attachment]"
+        );
+        assert_eq!(
+            describe_media_for_mirror(std::slice::from_ref(&voice)),
+            "[Sent voice message]"
+        );
+        assert_eq!(
+            describe_media_for_mirror(&[image.clone(), image]),
+            "[Sent 2 media attachments]"
+        );
+    }
+
+    #[test]
+    fn mirror_sent_message_appends_to_target_session_and_handles_media_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let seed = hermes_sqlite::NewSession {
+            id: Some("dm-send".into()),
+            source: "telegram".into(),
+            ..Default::default()
+        };
+        hermes_sqlite::create_session_api(root, seed).unwrap();
+        hermes_sqlite::record_gateway_session_identity(
+            root,
+            "dm-send",
+            &hermes_sqlite::GatewaySessionIdentity {
+                session_key: "agent:main:telegram:dm:42".into(),
+                platform: "telegram".into(),
+                chat_id: "42".into(),
+                chat_type: "dm".into(),
+                thread_id: None,
+                user_id: Some("42".into()),
+                profile: None,
+            },
+        )
+        .unwrap();
+        assert!(mirror_sent_message(
+            root,
+            "telegram",
+            "42",
+            None,
+            "hello from cli",
+            "cli",
+            None
+        ));
+        let rows = hermes_sqlite::session_mirror_messages(root, "dm-send");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["role"], "assistant");
+        assert_eq!(rows[0]["content"], "hello from cli");
+
+        let image = directory.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let media_message = format!("MEDIA:{}", image.display());
+        assert!(mirror_sent_message(
+            root,
+            "telegram",
+            "42",
+            None,
+            &media_message,
+            "cli",
+            None
+        ));
+        let rows = hermes_sqlite::session_mirror_messages(root, "dm-send");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["content"], "[Sent image attachment]");
+        assert!(!mirror_sent_message(
+            root,
+            "telegram",
+            "missing-chat",
+            None,
+            "x",
+            "cli",
+            None
+        ));
+        assert!(!mirror_sent_message(
+            root, "telegram", "42", None, "", "cli", None
+        ));
+    }
+
+    #[test]
+    fn cron_duplicate_send_skip_matches_target_and_thread() {
+        let env = |name: &str| match name {
+            "HERMES_CRON_AUTO_DELIVER_PLATFORM" => Some("Telegram".to_owned()),
+            "HERMES_CRON_AUTO_DELIVER_CHAT_ID" => Some("42".to_owned()),
+            "HERMES_CRON_AUTO_DELIVER_THREAD_ID" => Some("7".to_owned()),
+            _ => None,
+        };
+        assert!(maybe_skip_cron_duplicate_send(&env, "telegram", "42", None).is_none());
+        assert!(maybe_skip_cron_duplicate_send(&env, "telegram", "42", Some("8")).is_none());
+        assert!(maybe_skip_cron_duplicate_send(&env, "discord", "42", Some("7")).is_none());
+        let skipped = maybe_skip_cron_duplicate_send(&env, "Telegram", "42", Some("7")).unwrap();
+        let json = skipped.to_json();
+        assert_eq!(json["success"], serde_json::json!(true));
+        assert_eq!(json["skipped"], serde_json::json!(true));
+        assert_eq!(
+            json["reason"],
+            serde_json::json!("cron_auto_delivery_duplicate_target")
+        );
+        assert_eq!(json["target"], serde_json::json!("Telegram:42:7"));
+        assert!(
+            json["note"]
+                .as_str()
+                .unwrap()
+                .contains("already auto-deliver")
+        );
+        let no_thread_env = |name: &str| match name {
+            "HERMES_CRON_AUTO_DELIVER_PLATFORM" => Some("telegram".to_owned()),
+            "HERMES_CRON_AUTO_DELIVER_CHAT_ID" => Some("42".to_owned()),
+            _ => None,
+        };
+        let skipped =
+            maybe_skip_cron_duplicate_send(&no_thread_env, "telegram", "42", None).unwrap();
+        assert_eq!(
+            skipped.to_json()["target"],
+            serde_json::json!("telegram:42")
+        );
+    }
+
+    fn custom_registry(entries: Vec<PlatformEntry>) -> PlatformRegistry {
+        let mut registry = PlatformRegistry::new();
+        for entry in entries {
+            registry.register(entry);
+        }
+        registry
+    }
+
+    fn fake_entry(name: &str, source: crate::registry::PlatformSource) -> PlatformEntry {
+        PlatformEntry::new(name, "Fixture", source, &[], |_| None)
+    }
+
+    #[test]
+    fn plugin_parser_and_validator_are_authoritative() {
+        let name = "fmsg-ext";
+        let registry = custom_registry(vec![
+            fake_entry(name, crate::registry::PlatformSource::Plugin)
+                .with_target_parser_fn(|reference| {
+                    let normalized = reference.trim().to_ascii_lowercase();
+                    if normalized.starts_with('@') && normalized[1..].contains('@') {
+                        Ok(TargetSyntax::Explicit {
+                            chat_id: normalized,
+                            thread_id: None,
+                        })
+                    } else {
+                        Ok(TargetSyntax::Unrecognized)
+                    }
+                })
+                .with_target_validator_fn(|chat_id| {
+                    if chat_id.ends_with("@blocked.example") {
+                        Err("recipient is outside the allowlist".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }),
+        ]);
+        assert_eq!(
+            resolve_send_target(name, "  @Alice@Example.COM  ", &registry, None, false),
+            Ok(("@alice@example.com".to_owned(), None))
+        );
+        let error = resolve_send_target(name, "@alice@blocked.example", &registry, None, false)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Invalid target '@alice@blocked.example' on fmsg-ext: recipient is outside the allowlist"
+        );
+        let error = resolve_send_target(name, "dm:opaque", &registry, None, false).unwrap_err();
+        assert!(
+            error.contains("plugin parser did not recognize it"),
+            "{error}"
+        );
+        assert!(resolve_send_target(name, "dm:opaque", &registry, None, true).is_err());
+
+        let failing = custom_registry(vec![
+            fake_entry("fmsg-fail", crate::registry::PlatformSource::Plugin)
+                .with_target_parser_fn(|_| Err("credential-shaped detail".to_owned())),
+        ]);
+        assert_eq!(
+            resolve_send_target("fmsg-fail", "recipient", &failing, None, false),
+            Err("Target parser failed for platform 'fmsg-fail'".to_owned())
+        );
+        let invalid_shape = custom_registry(vec![
+            fake_entry("fmsg-invalid", crate::registry::PlatformSource::Plugin)
+                .with_target_parser_fn(|_| {
+                    Ok(TargetSyntax::Explicit {
+                        chat_id: String::new(),
+                        thread_id: None,
+                    })
+                }),
+        ]);
+        assert_eq!(
+            resolve_send_target("fmsg-invalid", "recipient", &invalid_shape, None, false),
+            Err("Target parser for platform 'fmsg-invalid' returned an invalid result".to_owned())
+        );
+        let panicking = custom_registry(vec![
+            fake_entry("fmsg-panic", crate::registry::PlatformSource::Plugin)
+                .with_target_parser_fn(|_| panic!("plugin bug")),
+        ]);
+        assert_eq!(
+            resolve_send_target("fmsg-panic", "recipient", &panicking, None, false),
+            Err("Target parser failed for platform 'fmsg-panic'".to_owned())
+        );
+    }
+
+    #[test]
+    fn parserless_plugin_and_builtin_pass_through_only_when_requested() {
+        let registry = custom_registry(vec![fake_entry(
+            "fmsg-plain",
+            crate::registry::PlatformSource::Plugin,
+        )]);
+        assert!(
+            resolve_send_target("fmsg-plain", "dm:panyaozhen", &registry, None, false)
+                .unwrap_err()
+                .contains("Could not resolve")
+        );
+        assert_eq!(
+            resolve_send_target("fmsg-plain", "dm:panyaozhen", &registry, None, true),
+            Ok(("dm:panyaozhen".to_owned(), None))
+        );
+        let builtin = PlatformRegistry::with_builtin();
+        assert_eq!(
+            resolve_send_target("telegram", "ops-room", &builtin, None, true),
+            Ok(("ops-room".to_owned(), None))
+        );
+        assert!(
+            resolve_send_target("telegram", "ops-room", &builtin, None, false)
+                .unwrap_err()
+                .contains("Run `hermes send --list`")
+        );
+    }
+
+    #[test]
+    fn builtin_parsers_and_directory_resolution_cover_send_shapes() {
+        let registry = PlatformRegistry::with_builtin();
+        assert_eq!(
+            resolve_send_target("telegram", "-100123:55", &registry, None, false),
+            Ok(("-100123".to_owned(), Some("55".to_owned())))
+        );
+        assert_eq!(
+            resolve_send_target("telegram", "@my_channel", &registry, None, false),
+            Ok(("@my_channel".to_owned(), None))
+        );
+        assert!(resolve_send_target("telegram", "-100123:Debug", &registry, None, false).is_err());
+        assert_eq!(
+            resolve_send_target("slack", "@ann", &registry, None, false),
+            Ok(("user_name:ann".to_owned(), None))
+        );
+        assert_eq!(
+            resolve_send_target("slack", "C0123ABCDE:111.222", &registry, None, false),
+            Ok(("C0123ABCDE".to_owned(), Some("111.222".to_owned())))
+        );
+        assert_eq!(
+            resolve_send_target("matrix", "!room:example.org:$evt", &registry, None, false),
+            Ok(("!room:example.org".to_owned(), Some("$evt".to_owned())))
+        );
+        assert_eq!(
+            resolve_send_target("email", " Alice@Example.com ", &registry, None, false),
+            Ok(("Alice@Example.com".to_owned(), None))
+        );
+        assert_eq!(
+            resolve_send_target("signal", "group: abc ", &registry, None, false),
+            Ok(("group:abc".to_owned(), None))
+        );
+        assert_eq!(
+            resolve_send_target("sms", "+15551234567", &registry, None, false),
+            Ok(("+15551234567".to_owned(), None))
+        );
+
+        let mut directory = ChannelDirectory::default();
+        directory.platforms.insert(
+            "discord".to_owned(),
+            vec![crate::channel_directory::ChannelEntry::new(
+                "111", "bot-home", "channel",
+            )],
+        );
+        assert_eq!(
+            resolve_send_target("discord", "#bot-home", &registry, Some(&directory), false),
+            Ok(("111".to_owned(), None))
+        );
+        let error = resolve_send_target(
+            "discord",
+            "missing-room",
+            &registry,
+            Some(&directory),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing-room") && error.contains("Could not resolve"));
+    }
+
+    struct FakeSender {
+        calls: std::sync::Mutex<Vec<StandaloneSendRequest>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::registry::StandaloneSender for FakeSender {
+        async fn send(&self, request: &StandaloneSendRequest) -> crate::platform::SendResult {
+            self.calls.lock().unwrap().push(request.clone());
+            if self.fail {
+                crate::platform::SendResult::failed(
+                    "transport down",
+                    crate::platform::SendErrorKind::Transient,
+                )
+            } else {
+                crate::platform::SendResult::ok(Some("msg-7".into()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_sender_seam_passes_request_and_maps_outcomes() {
+        let sender = std::sync::Arc::new(FakeSender {
+            calls: std::sync::Mutex::default(),
+            fail: false,
+        });
+        let entry = fake_entry("fmsg-send", crate::registry::PlatformSource::Plugin)
+            .with_standalone_sender(sender.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let config = PlatformConfig {
+            enabled: true,
+            ..PlatformConfig::default()
+        };
+        let target = ResolvedTarget {
+            platform: "fmsg-send".to_owned(),
+            chat_id: "room-1".to_owned(),
+            thread_id: Some("th".to_owned()),
+            used_home_channel: false,
+        };
+        let result = send_via_standalone(
+            &entry,
+            &config,
+            Some(directory.path()),
+            &target,
+            &format!("caption MEDIA:{}", image.display()),
+            &OutboundOptions {
+                job_id: Some("job-1".into()),
+                notify: Some(false),
+                ..OutboundOptions::default()
+            },
+        )
+        .await;
+        assert!(result.success);
+        assert_eq!(result.message_id.as_deref(), Some("msg-7"));
+        assert!(result.media_delivered);
+        {
+            let calls = sender.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].chat_id, "room-1");
+            assert_eq!(calls[0].thread_id.as_deref(), Some("th"));
+            assert_eq!(calls[0].message, "caption");
+            assert_eq!(calls[0].media.len(), 1);
+            assert_eq!(calls[0].profile_root.as_deref(), Some(directory.path()));
+            assert_eq!(calls[0].job_id.as_deref(), Some("job-1"));
+            assert_eq!(calls[0].notify, Some(false));
+        }
+
+        let failing = fake_entry("fmsg-fail-send", crate::registry::PlatformSource::Plugin)
+            .with_standalone_sender(std::sync::Arc::new(FakeSender {
+                calls: std::sync::Mutex::default(),
+                fail: true,
+            }));
+        let result = send_via_standalone(
+            &failing,
+            &config,
+            None,
+            &target,
+            "hello",
+            &OutboundOptions::default(),
+        )
+        .await;
+        assert!(!result.success);
+        assert!(result.error.as_deref().unwrap().contains("transport down"));
     }
 }

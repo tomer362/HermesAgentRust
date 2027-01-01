@@ -46,7 +46,9 @@ use crate::clarify::{
     clarify_timeout_for_profile,
 };
 use crate::continuity::{LifecycleTracker, drain_requested};
+use crate::dead_targets::DeadTargetRegistry;
 use crate::inbound_context;
+use crate::messaging::outbound;
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
 use crate::routes::{ModelOverride, RouteIndex};
@@ -188,6 +190,7 @@ pub struct GatewayRouter {
     lifecycle: Arc<LifecycleTracker>,
     bot_loop: BotLoopGuard,
     owner_notices: Mutex<UnauthorizedOwnerNotifier>,
+    dead_targets: Option<Arc<DeadTargetRegistry>>,
 }
 
 /// `/name args` → (`/name` lower-cased without an `@bot` suffix, args).
@@ -327,7 +330,16 @@ impl GatewayRouter {
             lifecycle,
             bot_loop,
             owner_notices: Mutex::new(UnauthorizedOwnerNotifier::default()),
+            dead_targets: None,
         }
+    }
+
+    /// Attach the persistent dead-target registry so direct replies short-circuit known-dead
+    /// chats and self-heal/mark whole-chat failures (upstream `record_send_outcome`).
+    #[must_use]
+    pub fn with_dead_targets(mut self, registry: Arc<DeadTargetRegistry>) -> Self {
+        self.dead_targets = Some(registry);
+        self
     }
 
     /// Serve `platform`, authorizing its senders with `authz`.
@@ -2208,6 +2220,8 @@ impl GatewayRouter {
     }
 
     /// Send `text`, split to the platform's limit; only the first chunk replies to `reply_to`.
+    /// Markdown/HTML image tags are extracted and delivered through `send_multiple_images`
+    /// (upstream `extract_images` + `_send_image_batch`); known-dead targets short-circuit.
     async fn send(
         &self,
         platform: &Arc<dyn Platform>,
@@ -2216,26 +2230,91 @@ impl GatewayRouter {
         reply_to: Option<&str>,
         thread_id: Option<&str>,
     ) {
+        let platform_name = platform.id().to_string();
+        if let Some(registry) = self.dead_targets.as_deref()
+            && registry.is_dead(&platform_name, Some(chat_id))
+        {
+            eprintln!("[gateway] skipping send to dead target {platform_name}:{chat_id}");
+            return;
+        }
+        let metadata = thread_id.map(|thread| json!({"thread_id": thread}));
+        let (images, cleaned) = outbound::extract_images(text);
+        let mut send_error: Option<String> = None;
+        if !images.is_empty() {
+            let result = platform
+                .send_multiple_images(chat_id, &images, metadata.as_ref())
+                .await;
+            if result.success {
+                eprintln!(
+                    "[gateway] {} delivered {} extracted image(s) to {chat_id}",
+                    platform.id(),
+                    images.len()
+                );
+            } else {
+                let detail = result.error.as_deref().unwrap_or("image send failed");
+                eprintln!("[gateway] {} image send failed: {detail}", platform.id());
+                if let Some(registry) = self.dead_targets.as_deref() {
+                    crate::dead_targets::record_send_outcome(
+                        registry,
+                        &platform_name,
+                        chat_id,
+                        Some(detail),
+                    );
+                }
+                send_error = Some(detail.to_owned());
+            }
+            if cleaned.trim().is_empty() {
+                return;
+            }
+        }
+        let text = if images.is_empty() {
+            text
+        } else {
+            cleaned.as_str()
+        };
         let capabilities = platform.capabilities();
         let unit = capabilities.length_unit;
         let chunks = match capabilities.max_message_length {
             Some(limit) => chunk_markdown_message_with(text, limit, |part| unit.measure(part)),
             None => vec![text.to_owned()],
         };
-        let metadata = thread_id.map(|thread| json!({"thread_id": thread}));
         for (index, chunk) in chunks.iter().enumerate() {
             let reply_to = if index == 0 { reply_to } else { None };
             let result = platform
                 .send(chat_id, chunk, reply_to, metadata.as_ref())
                 .await;
             if !result.success {
-                eprintln!(
-                    "[gateway] {} send failed: {}",
-                    platform.id(),
-                    result.error.as_deref().unwrap_or("unknown error")
-                );
+                let detail = result.error.as_deref().unwrap_or("unknown error");
+                eprintln!("[gateway] {} send failed: {detail}", platform.id());
+                if let Some(registry) = self.dead_targets.as_deref() {
+                    crate::dead_targets::record_send_outcome(
+                        registry,
+                        &platform_name,
+                        chat_id,
+                        Some(detail),
+                    );
+                }
+                send_error = Some(detail.to_owned());
+                // Keep the recorded outcome (dead-target classification) and return early.
+                if let Some(registry) = self.dead_targets.as_deref() {
+                    crate::dead_targets::record_send_outcome(
+                        registry,
+                        &platform_name,
+                        chat_id,
+                        Some(detail),
+                    );
+                }
+                let _ = send_error;
                 return;
             }
+        }
+        if let Some(registry) = self.dead_targets.as_deref() {
+            crate::dead_targets::record_send_outcome(
+                registry,
+                &platform_name,
+                chat_id,
+                send_error.as_deref(),
+            );
         }
     }
 }

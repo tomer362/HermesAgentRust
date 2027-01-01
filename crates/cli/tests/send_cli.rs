@@ -198,6 +198,93 @@ async fn reads_stdin_and_lists_configured_targets() {
     let missing = hermes(&state, &["send", "--list", "discord"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("no targets found for platform 'discord'"));
+
+    // Channel directory entries and aliases merge into --list and resolve friendly targets.
+    let profile = state.join("profiles").join("coder");
+    std::fs::write(
+        profile.join("channel_directory.json"),
+        json!({
+            "updated_at": "2026-01-01T00:00:00",
+            "platforms": {
+                "telegram": [
+                    {"id": "88:5", "name": "ops", "type": "group", "thread_id": "5"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("channel_aliases.json"),
+        json!({"telegram": {"88:5": "alerts"}}).to_string(),
+    )
+    .unwrap();
+    let listed = hermes(&state, &["send", "--list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let payload: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    let entries = payload["platforms"]["telegram"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["id"], json!("42"));
+    assert_eq!(entries[1]["id"], json!("88:5"));
+    assert_eq!(entries[1]["name"], json!("alerts"));
+    let sent = hermes(
+        &state,
+        &[
+            "send",
+            "--to",
+            "telegram:#alerts",
+            "directory hello",
+            "--json",
+        ],
+    );
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    let payload: Value = serde_json::from_str(&stdout(&sent)).unwrap();
+    assert_eq!(payload["chat_id"], json!("88"));
+    assert_eq!(payload["mirrored"], Value::Null);
+    let sent = telegram.sent.lock().unwrap();
+    assert_eq!(sent.last().unwrap()["chat_id"], json!("88"));
+    assert_eq!(sent.last().unwrap()["message_thread_id"], json!(5));
+    assert_eq!(sent.last().unwrap()["text"], json!("directory hello"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mirrors_sent_text_into_target_session_and_reports_flag() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let (base_url, _) = serve().await;
+    let profile = seed(&state, &base_url);
+    let seed = hermes_sqlite::NewSession {
+        id: Some("dm-42".into()),
+        source: "telegram".into(),
+        ..Default::default()
+    };
+    hermes_sqlite::create_session_api(&profile, seed).unwrap();
+    hermes_sqlite::record_gateway_session_identity(
+        &profile,
+        "dm-42",
+        &hermes_sqlite::GatewaySessionIdentity {
+            session_key: "agent:main:telegram:dm:42".into(),
+            platform: "telegram".into(),
+            chat_id: "42".into(),
+            chat_type: "dm".into(),
+            thread_id: None,
+            user_id: Some("42".into()),
+            profile: None,
+        },
+    )
+    .unwrap();
+    let output = hermes(
+        &state,
+        &["send", "--to", "telegram:42", "mirror me", "--json"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(payload["success"], json!(true));
+    assert_eq!(payload["mirrored"], json!(true));
+    let rows = hermes_sqlite::session_mirror_messages(&profile, "dm-42");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["role"], json!("assistant"));
+    assert_eq!(rows[0]["content"], json!("mirror me"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

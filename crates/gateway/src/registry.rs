@@ -3,12 +3,37 @@
 //! checks are not ported; entries are registered eagerly.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+
 use crate::authz::AuthzNames;
-use crate::platform::{Platform, PlatformConfig, PlatformId};
+use crate::platform::{Platform, PlatformConfig, PlatformId, SendResult};
+use crate::target_syntax::{TargetRefParser, TargetRefValidator, TargetSyntax};
 
 type Factory = dyn Fn(&PlatformConfig) -> Option<Box<dyn Platform>> + Send + Sync;
+
+/// Request handed to a plugin platform's out-of-process (`standalone_sender_fn`) sender.
+#[derive(Debug, Clone, Default)]
+pub struct StandaloneSendRequest {
+    pub config: PlatformConfig,
+    pub profile_root: Option<PathBuf>,
+    pub chat_id: String,
+    pub thread_id: Option<String>,
+    pub message: String,
+    /// `(path, is_voice, as_document)` media descriptors extracted from the message.
+    pub media: Vec<(PathBuf, bool, bool)>,
+    pub mentions: Vec<String>,
+    pub notify: Option<bool>,
+    pub job_id: Option<String>,
+}
+
+/// Out-of-process delivery seam for plugin platforms (upstream `standalone_sender_fn`).
+#[async_trait]
+pub trait StandaloneSender: Send + Sync {
+    async fn send(&self, request: &StandaloneSendRequest) -> SendResult;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformSource {
@@ -26,6 +51,9 @@ pub struct PlatformEntry {
     /// Allowlist env names the router authorizes this platform's senders with.
     pub authz: AuthzNames,
     factory: Arc<Factory>,
+    target_parser: Option<TargetRefParser>,
+    target_validator: Option<TargetRefValidator>,
+    standalone_sender: Option<Arc<dyn StandaloneSender>>,
 }
 
 impl PlatformEntry {
@@ -43,6 +71,9 @@ impl PlatformEntry {
             required_env: required_env.iter().map(|s| (*s).to_owned()).collect(),
             authz: AuthzNames::for_platform(name),
             factory: Arc::new(factory),
+            target_parser: None,
+            target_validator: None,
+            standalone_sender: None,
         }
     }
 
@@ -50,6 +81,73 @@ impl PlatformEntry {
     pub fn with_authz(mut self, authz: AuthzNames) -> Self {
         self.authz = authz;
         self
+    }
+
+    /// Declare the platform's native target-reference syntax parser.
+    #[must_use]
+    pub fn with_target_parser(mut self, parser: TargetRefParser) -> Self {
+        self.target_parser = Some(parser);
+        self
+    }
+
+    /// Declare a parser from a plain function.
+    #[must_use]
+    pub fn with_target_parser_fn(
+        mut self,
+        parser: impl Fn(&str) -> Result<TargetSyntax, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.target_parser = Some(Arc::new(parser));
+        self
+    }
+
+    /// Declare a parser from a pure syntax rule (`TargetSyntax` function).
+    #[must_use]
+    pub fn with_target_syntax(
+        mut self,
+        parser: impl Fn(&str) -> TargetSyntax + Send + Sync + 'static,
+    ) -> Self {
+        self.target_parser = Some(Arc::new(move |reference| Ok(parser(reference))));
+        self
+    }
+
+    /// Declare a validator with the final say over every resolved chat id.
+    #[must_use]
+    pub fn with_target_validator(mut self, validator: TargetRefValidator) -> Self {
+        self.target_validator = Some(validator);
+        self
+    }
+
+    /// Declare a validator from a plain function.
+    #[must_use]
+    pub fn with_target_validator_fn(
+        mut self,
+        validator: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.target_validator = Some(Arc::new(validator));
+        self
+    }
+
+    /// Declare an out-of-process sender (upstream `standalone_sender_fn`).
+    #[must_use]
+    pub fn with_standalone_sender(mut self, sender: Arc<dyn StandaloneSender>) -> Self {
+        self.standalone_sender = Some(sender);
+        self
+    }
+
+    pub fn target_parser(&self) -> Option<&TargetRefParser> {
+        self.target_parser.as_ref()
+    }
+
+    pub fn target_validator(&self) -> Option<&TargetRefValidator> {
+        self.target_validator.as_ref()
+    }
+
+    pub fn standalone_sender(&self) -> Option<Arc<dyn StandaloneSender>> {
+        self.standalone_sender.clone()
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        self.source == PlatformSource::Plugin
     }
 }
 
@@ -105,6 +203,10 @@ impl PlatformRegistry {
 
     pub fn get(&self, name: &str) -> Option<&PlatformEntry> {
         self.entries.get(&PlatformId::new(name))
+    }
+
+    pub fn standalone_sender(&self, name: &str) -> Option<Arc<dyn StandaloneSender>> {
+        self.get(name).and_then(PlatformEntry::standalone_sender)
     }
 
     pub fn is_registered(&self, name: &str) -> bool {

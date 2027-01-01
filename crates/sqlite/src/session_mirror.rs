@@ -135,6 +135,89 @@ pub fn find_origin_session(
     None
 }
 
+/// List `{"origin": {...}, "chat_type": ...}` rows for gateway sessions of `platform` from
+/// `sessions.sqlite3` (upstream channel-directory state.db discovery). Tolerates older databases
+/// missing routing columns; returns an empty list when the store/schema is unavailable.
+pub fn list_gateway_session_origins(root: &Path, platform: &str) -> Vec<Value> {
+    let db_path = root.join("sessions.sqlite3");
+    let metadata = match fs::symlink_metadata(&db_path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        _ => return Vec::new(),
+    };
+    let _ = metadata;
+    let Ok(connection) = connect_existing(&db_path) else {
+        return Vec::new();
+    };
+    let columns: HashSet<String> = match connection
+        .prepare("PRAGMA table_info(session_metadata)")
+        .ok()
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        }) {
+        Some(columns) => columns,
+        None => return Vec::new(),
+    };
+    for required in ["session_id", "source", "chat_id"] {
+        if !columns.contains(required) {
+            return Vec::new();
+        }
+    }
+    let column = |name: &str, fallback: &str| -> String {
+        if columns.contains(name) {
+            format!("COALESCE({name}, '')")
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let sql = format!(
+        "SELECT {chat_id}, {thread_id}, {user_id}, {chat_type} FROM session_metadata \
+         WHERE LOWER(COALESCE(source, '')) = LOWER(?1) ORDER BY session_id ASC",
+        chat_id = column("chat_id", "''"),
+        thread_id = column("thread_id", "''"),
+        user_id = column("user_id", "''"),
+        chat_type = column("chat_type", "'dm'"),
+    );
+    let Ok(mut statement) = connection.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([platform], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut origins = Vec::new();
+    for (chat_id, thread_id, user_id, chat_type) in rows.filter_map(Result::ok) {
+        if chat_id.trim().is_empty() {
+            continue;
+        }
+        let mut origin = serde_json::Map::new();
+        origin.insert(
+            "platform".to_owned(),
+            Value::String(platform.to_ascii_lowercase()),
+        );
+        origin.insert("chat_id".to_owned(), Value::String(chat_id));
+        if !thread_id.trim().is_empty() {
+            origin.insert("thread_id".to_owned(), Value::String(thread_id));
+        }
+        if !user_id.trim().is_empty() {
+            origin.insert("user_name".to_owned(), Value::String(user_id));
+        }
+        origins.push(serde_json::json!({
+            "origin": Value::Object(origin),
+            "chat_type": if chat_type.trim().is_empty() { "dm".to_owned() } else { chat_type },
+        }));
+    }
+    origins
+}
+
 fn load_gateway_routes(root: &Path) -> Vec<Value> {
     let path = root.join("sessions").join("gateway_routes.json");
     let Ok(text) = fs::read_to_string(path) else {
