@@ -17,7 +17,9 @@ use crate::browser::holders::{ProcessProbe, SystemProcessProbe};
 
 pub const LIGHTPANDA_HTTP_CACHE_FLAG: &str = "--http-cache-dir";
 const HELP_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const TERMINATE_POLL: Duration = Duration::from_millis(50);
+#[cfg(unix)]
 const TERMINATE_ATTEMPTS: usize = 100;
 
 /// Injectable `<binary> help` output probe.
