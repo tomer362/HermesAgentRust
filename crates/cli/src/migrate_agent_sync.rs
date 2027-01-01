@@ -17,6 +17,39 @@ use crate::migrate_agent::{
     AgentImportArgs, IMPORT_SOURCES, apply_plan_sync, plan_for, print_preview,
 };
 
+/// Skills previously imported for an agent, mapped to the destination digest recorded at import
+/// time (`None` = a pre-digest manifest listed the skill as trusted). Supports the Rust
+/// `imported_skills` list + `skill_digests` map, the newer upstream `imported_skills` object
+/// shape, and legacy manifests that only carry an `imported_skills` list.
+pub(crate) fn managed_skills(
+    record: &serde_json::Map<String, Value>,
+) -> BTreeMap<String, Option<String>> {
+    let mut managed = BTreeMap::new();
+    match record.get("imported_skills") {
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                managed.insert(name.clone(), value.as_str().map(str::to_owned));
+            }
+        }
+        Some(Value::Array(items)) => {
+            for name in items.iter().filter_map(Value::as_str) {
+                managed.insert(name.to_owned(), None);
+            }
+        }
+        _ => {}
+    }
+    if let Some(map) = record.get("skill_digests").and_then(Value::as_object) {
+        for (name, value) in map {
+            if let Some(digest) = value.as_str() {
+                managed.insert(name.clone(), Some(digest.to_owned()));
+            } else {
+                managed.entry(name.clone()).or_insert(None);
+            }
+        }
+    }
+    managed
+}
+
 /// Re-import every registered source whose digest changed. `filter` restricts sync to one agent
 /// name when provided; `overwrite` forces conflict replacement regardless of the stored setting.
 pub(crate) fn run_sync(
@@ -87,19 +120,7 @@ pub(crate) fn run_sync(
             .get("overwrite")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let previous_skill_digests: BTreeMap<String, String> = record
-            .get("skill_digests")
-            .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(name, value)| {
-                        value
-                            .as_str()
-                            .map(|digest| (name.clone(), digest.to_owned()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let previous_skill_digests = managed_skills(record);
         let args = AgentImportArgs {
             source: Some(source_path.to_owned()),
             dry_run,
@@ -108,6 +129,7 @@ pub(crate) fn run_sync(
             migrate_secrets: false,
             activate_routines: false,
             bots: Vec::new(),
+            no_backup: true,
         };
         match plan_for(root, source.name, &args) {
             Ok(plan) => {
@@ -145,4 +167,40 @@ pub(crate) fn run_sync(
         println!("No agent sources changed.");
     }
     Ok(if failures > 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn managed_skills_reads_list_legacy_manifest_as_trusted() {
+        let record = json!({
+            "source": "/tmp/.claude",
+            "digest": "abc",
+            "imported_skills": ["demo", "notes"],
+        });
+        let managed = managed_skills(record.as_object().unwrap());
+        assert_eq!(
+            managed,
+            BTreeMap::from([("demo".to_owned(), None), ("notes".to_owned(), None),])
+        );
+    }
+
+    #[test]
+    fn managed_skills_prefers_recorded_skill_digests_and_object_shape() {
+        let record = json!({
+            "imported_skills": {"demo": "digest-a", "old": null},
+            "skill_digests": {"demo": "digest-b"},
+        });
+        let managed = managed_skills(record.as_object().unwrap());
+        assert_eq!(
+            managed,
+            BTreeMap::from([
+                ("demo".to_owned(), Some("digest-b".to_owned())),
+                ("old".to_owned(), None),
+            ])
+        );
+    }
 }

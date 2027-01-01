@@ -718,6 +718,412 @@ fn openclaw_maps_secret_refs_allowlist_tts_and_auth_profiles() {
     }
 }
 
+#[test]
+fn openclaw_imports_providers_messaging_tts_assets_and_archives() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let source = home.join(".openclaw");
+    std::fs::create_dir_all(source.join("workspace/tts/voices")).unwrap();
+    std::fs::create_dir_all(source.join("workspace/tts/generated")).unwrap();
+    std::fs::create_dir_all(source.join("workspace/tts/__pycache__")).unwrap();
+    std::fs::create_dir_all(source.join("credentials")).unwrap();
+    std::fs::write(source.join("workspace/IDENTITY.md"), "identity doc\n").unwrap();
+    std::fs::write(source.join("workspace/TOOLS.md"), "tools doc\n").unwrap();
+    std::fs::write(source.join("workspace/HEARTBEAT.md"), "heartbeat doc\n").unwrap();
+    std::fs::write(source.join("workspace/BOOTSTRAP.md"), "bootstrap doc\n").unwrap();
+    std::fs::write(source.join("workspace/tts/voices/v1.mp3"), b"voice-bytes").unwrap();
+    std::fs::write(source.join("workspace/tts/generated/skip.mp3"), b"skip").unwrap();
+    std::fs::write(source.join("workspace/tts/__pycache__/x.pyc"), b"skip").unwrap();
+    std::fs::write(
+        source.join("credentials/telegram-default-allowFrom.json"),
+        r#"{"allowFrom": [222, "333"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("openclaw.json"),
+        r##"{
+  "models": {"providers": {
+    "acme": {"baseUrl": "https://acme.test/v1", "apiType": "anthropic-messages", "apiKey": "sk-acme-secret"},
+    "local": {"baseUrl": "http://127.0.0.1:8080/v1", "api": "openai-completions"}
+  }},
+  "channels": {
+    "telegram": {"botToken": "tg-secret", "allowFrom": ["111"]},
+    "discord": {"token": "dc-secret", "allowFrom": ["u1", "u2"], "requireMention": true, "autoThread": false},
+    "slack": {"botToken": "sb-secret", "appToken": "sa-secret", "allowFrom": ["s1"]},
+    "whatsapp": {"allowFrom": ["15550001"]},
+    "signal": {"account": "+15550002", "httpUrl": "http://signal.test", "allowFrom": ["+15550003"]},
+    "matrix": {"accessToken": "mt-secret", "homeserverUrl": "https://matrix.test", "userId": "@bot:test", "allowFrom": ["@alice:test"]},
+    "mattermost": {"botToken": "mm-secret", "url": "https://mm.test", "teamId": "T1", "allowFrom": ["m1"]},
+    "irc": {"server": "irc.test", "nick": "hermes", "channels": ["#a", "#b"]},
+    "googlechat": {"serviceAccountKeyPath": "/path/key.json"},
+    "msteams": {"botToken": "teams-secret", "allowFrom": ["t1"]},
+    "twitch": {"token": "tw-secret", "channels": ["chan"]},
+    "nostr": {"nsec": "ns-secret", "relays": ["wss://r.test"]},
+    "bluebubbles": {"server": "http://bb.test", "password": "bb-secret"}
+  },
+  "messages": {"tts": {"providers": {
+    "elevenlabs": {"voiceId": "v1", "apiKey": "el-secret"},
+    "openai": {"voice": "alloy", "apiKey": "oa-secret"}
+  }}},
+  "plugins": {"entries": {"p1": {"enabled": true}}},
+  "cron": {"jobs": [{"name": "job1"}]},
+  "hooks": {"internal": {"enabled": true}},
+  "memory": {"backend": "qmd"},
+  "skills": {"entries": {"skill1": {"enabled": true}}},
+  "ui": {"theme": "dark"},
+  "logging": {"level": "debug"},
+  "agents": {"defaults": {"models": {"alias": "model-x"}}, "list": [{"id": "a1"}]},
+  "bindings": [{"agentId": "a1", "channel": "telegram"}],
+  "session": {"identityLinks": {"a": "b"}}
+}"##,
+    )
+    .unwrap();
+    let source_str = source.to_str().unwrap();
+
+    let dry_state = temp.path().join("dry-state");
+    let dry = cli(
+        &dry_state,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source_str,
+            "--migrate-secrets",
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{} {}", stdout(&dry), stderr(&dry));
+    let preview = stdout(&dry);
+    assert!(
+        preview.contains("custom provider: acme (https://acme.test/v1, anthropic_messages)"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("custom provider: local (http://127.0.0.1:8080/v1, chat_completions)"),
+        "{preview}"
+    );
+    assert!(preview.contains("TTS assets: 1 file(s)"), "{preview}");
+    assert!(
+        preview.contains("archive: workspace/IDENTITY.md"),
+        "{preview}"
+    );
+    assert!(preview.contains("archive: cron-config.json"), "{preview}");
+    assert!(
+        preview.contains("archive: channels-deep-config.json"),
+        "{preview}"
+    );
+    assert!(!dry_state.join("tts").exists());
+    assert!(!dry_state.join("migration").exists());
+    assert!(!dry_state.join("config.yaml").exists());
+
+    let state = temp.path().join("state");
+    let imported = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source_str,
+            "--migrate-secrets",
+            "-y",
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "{} {}",
+        stdout(&imported),
+        stderr(&imported)
+    );
+    let config = parse_yaml(&state.join("config.yaml"));
+    let providers = config["custom_providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2, "{providers:?}");
+    let acme = providers
+        .iter()
+        .find(|entry| entry["name"] == "acme")
+        .unwrap();
+    assert_eq!(acme["base_url"], "https://acme.test/v1");
+    assert_eq!(acme["api_mode"], "anthropic_messages");
+    assert_eq!(acme["api_key"], "");
+    let local = providers
+        .iter()
+        .find(|entry| entry["name"] == "local")
+        .unwrap();
+    assert_eq!(local["base_url"], "http://127.0.0.1:8080/v1");
+    assert_eq!(local["api_mode"], "chat_completions");
+    assert_eq!(config["discord"]["require_mention"], true);
+    assert_eq!(config["discord"]["auto_thread"], false);
+
+    let env = std::fs::read_to_string(state.join(".env")).unwrap();
+    for expected in [
+        "TELEGRAM_ALLOWED_USERS=111,222,333",
+        "DISCORD_ALLOWED_USERS=u1,u2",
+        "SLACK_ALLOWED_USERS=s1",
+        "WHATSAPP_ALLOWED_USERS=15550001",
+        "SIGNAL_ACCOUNT=+15550002",
+        "SIGNAL_HTTP_URL=http://signal.test",
+        "SIGNAL_ALLOWED_USERS=+15550003",
+        "MATRIX_ALLOWED_USERS=@alice:test",
+        "MATRIX_HOMESERVER_URL=https://matrix.test",
+        "MATRIX_USER_ID=@bot:test",
+        "MATTERMOST_ALLOWED_USERS=m1",
+        "MATTERMOST_URL=https://mm.test",
+        "MATTERMOST_TEAM_ID=T1",
+        "IRC_SERVER=irc.test",
+        "IRC_NICK=hermes",
+        "IRC_CHANNELS=\"#a,#b\"",
+        "GOOGLE_CHAT_SA_KEY_PATH=/path/key.json",
+        "MSTEAMS_ALLOWED_USERS=t1",
+        "BLUEBUBBLES_SERVER=http://bb.test",
+        "NOSTR_RELAYS=wss://r.test",
+        "TWITCH_CHANNELS=chan",
+        "TELEGRAM_BOT_TOKEN=tg-secret",
+        "DISCORD_BOT_TOKEN=dc-secret",
+        "SLACK_BOT_TOKEN=sb-secret",
+        "SLACK_APP_TOKEN=sa-secret",
+        "MATRIX_ACCESS_TOKEN=mt-secret",
+        "MATTERMOST_BOT_TOKEN=mm-secret",
+        "MSTEAMS_BOT_TOKEN=teams-secret",
+        "TWITCH_BOT_TOKEN=tw-secret",
+        "NOSTR_NSEC=ns-secret",
+        "BLUEBUBBLES_PASSWORD=bb-secret",
+        "ELEVENLABS_API_KEY=el-secret",
+        "VOICE_TOOLS_OPENAI_KEY=oa-secret",
+    ] {
+        assert!(env.contains(expected), "missing {expected} in {env}");
+    }
+    assert!(!stdout(&imported).contains("tg-secret"));
+    assert_eq!(
+        std::fs::read(state.join("tts/voices/v1.mp3")).unwrap(),
+        b"voice-bytes"
+    );
+    assert!(!state.join("tts/generated/skip.mp3").exists());
+    assert!(!state.join("tts/__pycache__/x.pyc").exists());
+
+    let migrations = state.join("migration/openclaw");
+    let stamp_dir = std::fs::read_dir(&migrations)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .map(|entry| entry.path())
+        .unwrap();
+    let archive = stamp_dir.join("archive");
+    assert_eq!(
+        std::fs::read_to_string(archive.join("workspace/IDENTITY.md")).unwrap(),
+        "identity doc\n"
+    );
+    assert!(archive.join("workspace/TOOLS.md").is_file());
+    for name in [
+        "plugins-config.json",
+        "cron-config.json",
+        "hooks-config.json",
+        "memory-backend-config.json",
+        "skills-registry-config.json",
+        "ui-identity-config.json",
+        "logging-diagnostics-config.json",
+        "agents-list.json",
+        "bindings.json",
+        "model-aliases.json",
+        "session-config.json",
+        "channels-deep-config.json",
+    ] {
+        assert!(archive.join(name).is_file(), "missing archive {name}");
+    }
+    let mut archived_text = String::new();
+    for entry in walk_files(&archive) {
+        archived_text.push_str(&std::fs::read_to_string(entry).unwrap_or_default());
+    }
+    for secret in [
+        "tg-secret",
+        "dc-secret",
+        "bb-secret",
+        "ns-secret",
+        "mt-secret",
+    ] {
+        assert!(
+            !archived_text.contains(secret),
+            "archive leaked {secret}: {archived_text}"
+        );
+    }
+    let deep: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(archive.join("channels-deep-config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deep["irc"]["nick"], "hermes");
+    assert_eq!(deep["mattermost"]["teamId"], "T1");
+    assert!(deep["discord"].is_null());
+
+    let gated_state = temp.path().join("gated-state");
+    let gated = cli(
+        &gated_state,
+        &home,
+        &["migrate", "openclaw", "--source", source_str, "-y"],
+    );
+    assert!(
+        gated.status.success(),
+        "{} {}",
+        stdout(&gated),
+        stderr(&gated)
+    );
+    let gated_text = stdout(&gated);
+    assert!(
+        gated_text.contains("API key/token candidate(s) were not imported"),
+        "{gated_text}"
+    );
+    let gated_env = std::fs::read_to_string(gated_state.join(".env")).unwrap();
+    for expected in [
+        "TELEGRAM_ALLOWED_USERS=111,222,333",
+        "SIGNAL_ACCOUNT=+15550002",
+        "IRC_CHANNELS=\"#a,#b\"",
+        "DISCORD_ALLOWED_USERS=u1,u2",
+    ] {
+        assert!(
+            gated_env.contains(expected),
+            "missing {expected} in {gated_env}"
+        );
+    }
+    for forbidden in [
+        "TELEGRAM_BOT_TOKEN",
+        "DISCORD_BOT_TOKEN",
+        "ELEVENLABS_API_KEY",
+        "VOICE_TOOLS_OPENAI_KEY",
+        "BLUEBUBBLES_PASSWORD",
+        "sk-acme-secret",
+    ] {
+        assert!(
+            !gated_env.contains(forbidden),
+            "leaked {forbidden} in {gated_env}"
+        );
+    }
+}
+
+fn walk_files(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn openclaw_custom_provider_conflicts_overwrite_and_backup_controls() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let source = home.join(".openclaw");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("openclaw.json"),
+        r#"{"models": {"providers": {"acme": {"baseUrl": "https://old.test/v1", "apiType": "openai"}}}}"#,
+    )
+    .unwrap();
+    let source_str = source.to_str().unwrap();
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "model:\n  provider: auto\n  default: \"\"\ncustom_providers:\n  - name: acme\n    base_url: https://old.test/v1\n    api_key: \"\"\n    api_mode: chat_completions\n",
+    )
+    .unwrap();
+
+    let dry = cli(
+        &state,
+        &home,
+        &["migrate", "openclaw", "--source", source_str, "--dry-run"],
+    );
+    assert!(dry.status.success(), "{} {}", stdout(&dry), stderr(&dry));
+    assert!(!state.join("backups").exists());
+
+    let imported = cli(
+        &state,
+        &home,
+        &["migrate", "openclaw", "--source", source_str, "-y"],
+    );
+    assert!(
+        imported.status.success(),
+        "{} {}",
+        stdout(&imported),
+        stderr(&imported)
+    );
+    let text = stdout(&imported);
+    assert!(
+        text.contains("custom provider 'acme' already exists; kept"),
+        "{text}"
+    );
+    assert!(text.contains("Pre-migration backup:"), "{text}");
+    let config = parse_yaml(&state.join("config.yaml"));
+    assert_eq!(
+        config["custom_providers"][0]["base_url"],
+        "https://old.test/v1"
+    );
+    let backups: Vec<_> = std::fs::read_dir(state.join("backups"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("pre-migration-") && name.ends_with(".zip"))
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(std::fs::metadata(&backups[0]).unwrap().len() > 0);
+
+    std::fs::write(
+        source.join("openclaw.json"),
+        r#"{"models": {"providers": {"acme": {"baseUrl": "https://new.test/v1", "apiType": "anthropic-messages"}}}}"#,
+    )
+    .unwrap();
+    let overwritten = cli(
+        &state,
+        &home,
+        &[
+            "migrate",
+            "openclaw",
+            "--source",
+            source_str,
+            "--overwrite",
+            "--no-backup",
+            "-y",
+        ],
+    );
+    assert!(
+        overwritten.status.success(),
+        "{} {}",
+        stdout(&overwritten),
+        stderr(&overwritten)
+    );
+    assert!(!stdout(&overwritten).contains("Pre-migration backup:"));
+    let config = parse_yaml(&state.join("config.yaml"));
+    let providers = config["custom_providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1, "{providers:?}");
+    assert_eq!(providers[0]["base_url"], "https://new.test/v1");
+    assert_eq!(providers[0]["api_mode"], "anthropic_messages");
+    let backups_after: Vec<_> = std::fs::read_dir(state.join("backups"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("pre-migration-") && name.ends_with(".zip"))
+        })
+        .collect();
+    assert_eq!(backups_after.len(), 1, "{backups_after:?}");
+}
+
 fn create_openbot_db(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
     connection

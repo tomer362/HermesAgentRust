@@ -94,8 +94,33 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - OpenClaw imports read `exec-approvals.json` allowlist patterns, `messages.tts` / `talk.providers`
   / flat TTS mappings, template and `SecretRef {source: "env", id}` secrets, per-agent
   `agents/main/agent/auth-profiles.json` credentials, additional channel tokens (Discord, Slack
-  bot/app, Matrix, Mattermost), `tools.web.search.brave.apiKey` and `gateway.auth.token`; all
-  secrets remain behind `--migrate-secrets` and file/exec SecretRefs warn instead of guessing.
+  bot/app, Matrix, Mattermost, MS Teams, Twitch, Nostr, BlueBubbles), TTS provider API keys
+  (`ELEVENLABS_API_KEY` / `VOICE_TOOLS_OPENAI_KEY`), `tools.web.search.brave.apiKey` and
+  `gateway.auth.token`; all secrets remain behind `--migrate-secrets` and file/exec SecretRefs
+  warn instead of guessing.
+- OpenClaw importer depth (same bounded local importer):
+  - non-well-known `models.providers.*` entries with a `baseUrl` become `custom_providers` items
+    (`name`, `base_url`, empty `api_key`, normalized `api_mode`: `anthropic`/`anthropic-messages`
+    -> `anthropic_messages`, everything else -> `chat_completions`), conflict-skipped by name
+    unless `--overwrite`; provider API keys resolve by provider name, base URL or API type;
+  - messaging allowlists and platform fields import without `--migrate-secrets`: Telegram
+    `credentials/telegram-default-allowFrom.json` plus channel `allowFrom`, Discord/Slack/
+    WhatsApp/Signal/Matrix/Mattermost/MS Teams allowlists, Signal `account`/`httpUrl`, Matrix
+    `homeserverUrl`/`userId`, Mattermost `url`/`teamId`, IRC server/nick/channels, Google Chat
+    `serviceAccountKeyPath`, BlueBubbles server, Nostr relays, Twitch channels and Discord
+    `requireMention`/`autoThread` config mappings (tokens/passwords/nsec stay gated); flat and
+    `accounts.default` channel layouts both resolve;
+  - workspace `tts/` assets copy non-destructively into `<profile>/tts/` skipping `.venv`,
+    `generated` and `__pycache__`; conflicting files are kept unless `--overwrite`;
+  - unmapped workspace docs (`IDENTITY.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md`) and
+    config slices (`plugins`, `cron`, `hooks`, `memory`, `skills`, `ui`, `logging`/`diagnostics`,
+    `agents.list`, `bindings`, model aliases, advanced `session`, non-secret channel extras with
+    token/password/nsec keys omitted) are archived under
+    `<profile>/migration/openclaw/<timestamp>/archive/`;
+  - applying an OpenClaw import first writes a full pre-migration backup ZIP at
+    `<profile>/backups/pre-migration-<timestamp>.zip` (same manifest format as `hermes backup`,
+    restorable with `hermes import`; pruned to the last 5 same-prefix archives without touching
+    other backups) unless `--no-backup` is passed; dry runs and profiles with no state skip it.
 
 ### Profile clone/import config migration consistency
 
@@ -149,7 +174,14 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
     applies changed ones prompt-free; `--dry-run` previews without writing;
   - `skill_digests` are recorded in the manifest alongside `imported_skills`; sync refreshes a
     previously imported skill in place only while its destination still matches the recorded
-    digest, so user-created/modified skills keep normal conflict semantics (`--overwrite` forces).
+    digest, so user-created/modified skills keep normal conflict semantics (`--overwrite` forces);
+  - manifests without `skill_digests` (the legacy `imported_skills` list) trust their listed
+    skills for in-place refresh, and manifests using the newer upstream `imported_skills` object
+    (`name -> digest`) are read as recorded digests.
+- Bare `hermes import-agent` with several detected sources prompts on a TTY with a numbered
+  choice through the injectable `Console` seam (`choose_detected_source`,
+  `run_import_agent_with_console`); non-interactive sessions keep the deterministic candidate
+  listing. `hermes migrate openclaw` / `hermes import-agent` accept `--no-backup`.
 
 ### OpenBot database import (`openbot.db`)
 
@@ -240,6 +272,19 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - `crates/cli/src/migrate_agent_setup.rs` unit tests: single/multi-source offer dialogue,
   description/checklist wiring, decline, refused-enable warning, exit-2 update retry and
   config/env change reporting through fake terminal/installer/runner seams.
+- `crates/cli/src/migrate_agent.rs` unit tests: multiple detected sources prompt through the
+  injectable console (choice, invalid-number re-prompt, EOF), custom provider API-mode
+  normalization/well-known filtering.
+- `crates/cli/src/migrate_agent_sync.rs` unit tests: legacy list and object manifest skill
+  parsing with `skill_digests` precedence.
+- `crates/cli/src/backup_cmd.rs` unit tests: deterministic pre-migration backup creation,
+  permissions/prefix pruning isolation from pre-update/handmade zips, and empty/missing roots.
+- `crates/cli/tests/migrate_agent_cli.rs`: OpenClaw custom provider catalogs + conflict/overwrite,
+  messaging allowlists/platform fields with secret gating, TTS asset copy, archived workspace
+  docs/config slices with no archived token leakage, pre-migration backup creation and
+  `--no-backup`/dry-run controls.
+- `crates/cli/tests/migrate_agent_import_cli.rs`: legacy pre-digest manifest refresh, object
+  manifest refresh + user-edit guard, non-interactive multiple-source candidate report.
 - `crates/cli/src/migrate_openbot_db.rs` unit tests: schema alias discovery, memories/MCP/
   schedule mapping, read-only non-mutation and malformed database error; `migrate_agent.rs` unit
   test for the injected `OpenBotStore` seam.
@@ -266,12 +311,12 @@ Read-only upstream docs: `website/docs/user-guide/import-from-other-agents.md`,
 - Config migration for library-only callers that bypass the CLI (for example dashboard unit tests
   constructing `Profiles` directly) requires the host process to install the migrator hook;
   `--clone-all` snapshots stay unmigrated by design.
-- Agent importer gaps: OpenClaw custom provider catalogs, messaging allowlists and some
-  platform-specific fields beyond the mapped tokens/allowlisted env keys, TTS asset copying,
-  archives, and pre-migration backup archives are not fully mapped; OpenBot event/trigger
+- Agent importer gaps: OpenClaw `--preset`/`--include`/`--exclude`, `--workspace-target`,
+  `--skill-conflict rename`, `report.json`/`summary.md`/`MIGRATION_NOTES.md` output and directory
+  archival (`extensions/`, `cron/`, workspace hooks) are not ported; TTS asset copying covers
+  `workspace/tts/` only; deep channel archives omit secret-named keys. OpenBot event/trigger
   routines without a schedule are warned/skipped and chats/provider accounts stay in OpenBot
   (per upstream docs); `hermes import-agent` without an agent reports multiple detected sources
-  instead of prompting for one, and `--sync` refreshes skills in place only for manifests that
-  carry `skill_digests` (older manifests keep conflict semantics).
+  non-interactively instead of prompting (TTY sessions prompt).
 - Profile transfer archive export remains the existing in-memory tar.gz implementation (1 GiB /
   100k member caps, no Windows read-only/NTFS junction cleanup seams).

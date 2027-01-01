@@ -187,6 +187,132 @@ fn import_agent_previews_applies_and_sync_refreshes_changed_sources() {
 }
 
 #[test]
+fn import_agent_sync_refreshes_pre_digest_and_object_manifests() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    let source = home.join(".claude");
+    std::fs::create_dir_all(source.join("skills/demo")).unwrap();
+    std::fs::write(source.join("CLAUDE.md"), "Keep skills in sync.\n").unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "# demo v1\n").unwrap();
+    let source_str = source.to_str().unwrap();
+    let applied = cli(
+        &state,
+        &home,
+        &["import-agent", "claude-code", "--source", source_str, "-y"],
+    );
+    assert!(
+        applied.status.success(),
+        "{} {}",
+        stdout(&applied),
+        stderr(&applied)
+    );
+    let manifest_path = state.join("import-sync.json");
+
+    // Legacy (pre-digest) manifest: imported_skills list without skill_digests is trusted, so
+    // sync refreshes the previously imported skill in place.
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["agents"]["claude-code"]
+        .as_object_mut()
+        .unwrap()
+        .remove("skill_digests");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "# demo v2\n").unwrap();
+    let legacy_sync = cli(&state, &home, &["import-agent", "--sync"]);
+    assert!(
+        legacy_sync.status.success(),
+        "{} {}",
+        stdout(&legacy_sync),
+        stderr(&legacy_sync)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("skills/claude-code-imports/demo/SKILL.md")).unwrap(),
+        "# demo v2\n"
+    );
+
+    // Newer upstream object shape (`imported_skills` maps name -> destination digest) still
+    // refreshes unmodified copies and preserves user edits.
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let digest = manifest["agents"]["claude-code"]["skill_digests"]["demo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut object_manifest = manifest.clone();
+    let agent = object_manifest["agents"]["claude-code"]
+        .as_object_mut()
+        .unwrap();
+    agent.insert(
+        "imported_skills".to_owned(),
+        serde_json::json!({"demo": digest}),
+    );
+    agent.remove("skill_digests");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&object_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "# demo v3\n").unwrap();
+    let object_sync = cli(&state, &home, &["import-agent", "--sync"]);
+    assert!(
+        object_sync.status.success(),
+        "{} {}",
+        stdout(&object_sync),
+        stderr(&object_sync)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("skills/claude-code-imports/demo/SKILL.md")).unwrap(),
+        "# demo v3\n"
+    );
+
+    std::fs::write(
+        state.join("skills/claude-code-imports/demo/SKILL.md"),
+        "# user edit\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "# demo v4\n").unwrap();
+    let guarded = cli(&state, &home, &["import-agent", "--sync"]);
+    assert!(
+        guarded.status.success(),
+        "{} {}",
+        stdout(&guarded),
+        stderr(&guarded)
+    );
+    assert!(
+        stdout(&guarded).contains("skill 'demo' already exists"),
+        "{}",
+        stdout(&guarded)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("skills/claude-code-imports/demo/SKILL.md")).unwrap(),
+        "# user edit\n"
+    );
+}
+
+#[test]
+fn bare_import_agent_reports_multiple_detected_sources_non_interactively() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    let output = cli(&state, &home, &["import-agent"]);
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "Found: Claude Code (claude-code), Cursor (cursor). Choose one: hermes import-agent <agent>"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn import_agent_sync_filter_and_missing_manifest() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("state");
