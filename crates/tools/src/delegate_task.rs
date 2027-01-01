@@ -231,7 +231,10 @@ impl DelegateTask {
                             Some(&parent),
                             subagent_id,
                             message,
-                            BackgroundDispatchOptions::default(),
+                            BackgroundDispatchOptions {
+                                session_key: host.background_session_key(),
+                                ..BackgroundDispatchOptions::default()
+                            },
                         )
                     }
                     _ => unreachable!("matched control action"),
@@ -263,11 +266,11 @@ impl DelegateTask {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if background && let Some(registry) = self.registry() {
-            return registry.dispatch(
-                host.parent_session_id(),
-                tasks,
-                BackgroundDispatchOptions::default(),
-            );
+            let options = BackgroundDispatchOptions {
+                session_key: host.background_session_key(),
+                ..BackgroundDispatchOptions::default()
+            };
+            return registry.dispatch(host.parent_session_id(), tasks, options);
         }
         run_delegation(host, tasks, cancel).await
     }

@@ -23,7 +23,9 @@ use hermes_runtime::clock::SystemClock;
 use hermes_runtime::compaction::{self, CompactionGuard, CompactionPolicy, SummaryFailure};
 use hermes_runtime::manual_compress::{self, ManualApply, ManualPlan};
 use hermes_runtime::reliability::ReliabilityPolicy;
-use hermes_runtime::subagent::{BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost};
+use hermes_runtime::subagent::{
+    AutoResumePolicy, BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost,
+};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
     ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
@@ -318,11 +320,23 @@ impl ProfileBackend {
         host: Arc<dyn SubagentHost>,
         root: &Path,
     ) -> Arc<BackgroundSubagentRegistry> {
+        let policy = hermes_config::profile_config::read_config(root)
+            .ok()
+            .and_then(|source| {
+                hermes_config::delegation::DelegationConfig::parse_for_profile(root, &source).ok()
+            })
+            .unwrap_or_default();
+        let auto_resume = AutoResumePolicy {
+            enabled: policy.auto_resume,
+            deadline_seconds: policy.auto_resume_deadline_minutes * 60.0,
+            ..AutoResumePolicy::default()
+        };
         let Some(slot) = &self.subagent_registry_slot else {
             let runner = Arc::new(HostBackgroundRunner::new(host));
             let registry =
                 BackgroundSubagentRegistry::new(runner, Arc::new(SystemClock), root.to_path_buf())
-                    .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())));
+                    .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())))
+                    .with_auto_resume_policy(auto_resume);
             return Arc::new(match &self.delegation_pause {
                 Some(flag) => registry.with_spawn_pause_flag(Arc::clone(flag)),
                 None => registry,
@@ -348,7 +362,8 @@ impl ProfileBackend {
             Arc::new(SystemClock),
             root.to_path_buf(),
         )
-        .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())));
+        .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf())))
+        .with_auto_resume_policy(auto_resume);
         let registry = Arc::new(match &self.delegation_pause {
             Some(flag) => registry.with_spawn_pause_flag(Arc::clone(flag)),
             None => registry,

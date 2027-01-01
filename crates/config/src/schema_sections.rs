@@ -2900,6 +2900,7 @@ pub const KEYS: &[&str] = &[
     "delegation.resumable_ttl_hours",
     "delegation.subagent_auto_approve",
     "delegation.surface_child_process_notifications",
+    "delegation.worktree_isolation",
     "desktop.auto_continue.enabled",
     "desktop.auto_continue.freshness_minutes",
     "desktop.auto_continue.max_attempts",

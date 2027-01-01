@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -24,7 +24,13 @@ use crate::completion_notices::{
     NoticeLifecycle, drain_notifications as drain_notice_events, format_process_notification,
 };
 use crate::monitoring::redaction::redact_for_export;
+use crate::subagent::auto_resume::{AUTO_RESUME_MESSAGE, AutoResumePolicy, AutoResumeReport};
+use crate::subagent::delivery::{
+    DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELIVERY_DROPPED,
+    DeliveryOutcome, SubagentCompletionRecord,
+};
 use crate::subagent::live_log::{LiveTranscriptWriter, read_tail_path};
+use crate::subagent::stall::{StallConfig, StallContext, StallSweepReport};
 use crate::subagent::{
     DelegationLimits, SubagentHost, SubagentRole, SubagentTask, TaskRunOptions, run_delegation_task,
 };
@@ -83,9 +89,16 @@ pub struct SubagentStatusRecord {
     pub resume: Option<BackgroundResumeSpec>,
     pub missed_steer: Option<String>,
     pub root: Option<String>,
+    /// Persisted automatic-resume bookkeeping (`delegation.auto_resume`).
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub auto_attempts: u32,
+    #[serde(default)]
+    pub first_stopped_at: Option<f64>,
 }
 
-/// Persistence seam for durable status/transcript-tail records.
+/// Persistence seam for durable status/transcript-tail and completion-delivery records.
 pub trait SubagentJournal: Send + Sync {
     fn record(&self, record: &SubagentStatusRecord);
 
@@ -100,6 +113,19 @@ pub trait SubagentJournal: Send + Sync {
     fn list(&self) -> Vec<SubagentStatusRecord> {
         Vec::new()
     }
+
+    /// Persist one durable completion-delivery row (event + claim/ack state).
+    fn record_completion(&self, _record: &SubagentCompletionRecord) {}
+
+    /// Load one durable completion-delivery row.
+    fn load_completion(&self, _delegation_id: &str) -> Option<SubagentCompletionRecord> {
+        None
+    }
+
+    /// All durable completion-delivery rows, for restart replay.
+    fn list_completions(&self) -> Vec<SubagentCompletionRecord> {
+        Vec::new()
+    }
 }
 
 /// Upstream `set_spawn_paused` refusal text for new spawns/continues.
@@ -110,6 +136,13 @@ pub const SPAWN_PAUSED_ERROR: &str = "Delegation spawning is paused. Clear the p
 /// `format_process_notification`.
 pub trait CompletionDelivery: Send + Sync {
     fn deliver(&self, event: Value);
+
+    /// Deliver one terminal event and report whether the consumer accepted it. The default
+    /// preserves the legacy infallible seam; durable delivery tests/hosts override it.
+    fn deliver_event(&self, event: Value) -> DeliveryOutcome {
+        self.deliver(event);
+        DeliveryOutcome::Accepted
+    }
 }
 
 /// Default delivery into a [`NoticeLifecycle`] queue.
@@ -156,14 +189,36 @@ impl CompletionDelivery for RecordingDelivery {
 }
 
 /// Live activity state shared between a running child task and the registry.
-#[derive(Default)]
 pub struct BackgroundChildActivity {
     child_session_id: Mutex<Option<String>>,
     tool_count: AtomicUsize,
     last_tool: Mutex<Option<String>>,
+    progress_seq: AtomicU64,
+    in_tool_count: AtomicUsize,
+    last_progress_at: Mutex<f64>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for BackgroundChildActivity {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemClock))
+    }
 }
 
 impl BackgroundChildActivity {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let now = clock.now();
+        Self {
+            child_session_id: Mutex::new(None),
+            tool_count: AtomicUsize::new(0),
+            last_tool: Mutex::new(None),
+            progress_seq: AtomicU64::new(0),
+            in_tool_count: AtomicUsize::new(0),
+            last_progress_at: Mutex::new(now),
+            clock,
+        }
+    }
+
     pub fn set_child_session_id(&self, session_id: &str) {
         if !session_id.trim().is_empty() {
             *lock(&self.child_session_id) = Some(session_id.to_owned());
@@ -174,12 +229,40 @@ impl BackgroundChildActivity {
         lock(&self.child_session_id).clone()
     }
 
-    pub fn tool_started(&self, name: &str) {
-        self.tool_count.fetch_add(1, Ordering::Relaxed);
-        *lock(&self.last_tool) = Some(name.to_owned());
+    pub fn touch(&self) {
+        self.progress_seq.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.last_progress_at) = self.clock.now();
     }
 
-    pub fn tool_finished(&self) {}
+    pub fn progress_token(&self) -> u64 {
+        self.progress_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn last_progress_at(&self) -> f64 {
+        *lock(&self.last_progress_at)
+    }
+
+    pub fn tool_started(&self, name: &str) {
+        self.tool_count.fetch_add(1, Ordering::Relaxed);
+        self.in_tool_count.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.last_tool) = Some(name.to_owned());
+        self.touch();
+    }
+
+    pub fn tool_finished(&self) {
+        loop {
+            let current = self.in_tool_count.load(Ordering::Relaxed);
+            let next = current.saturating_sub(1);
+            if self
+                .in_tool_count
+                .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        self.touch();
+    }
 
     pub fn tool_count(&self) -> usize {
         self.tool_count.load(Ordering::Relaxed)
@@ -187,6 +270,10 @@ impl BackgroundChildActivity {
 
     pub fn last_tool(&self) -> Option<String> {
         lock(&self.last_tool).clone()
+    }
+
+    pub fn in_tool(&self) -> bool {
+        self.in_tool_count.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -235,6 +322,13 @@ impl HostBackgroundRunner {
     pub fn new(host: Arc<dyn SubagentHost>) -> Self {
         Self {
             host: Mutex::new(Some(host)),
+        }
+    }
+
+    /// Runner without a host yet; hosts call [`Self::set_host`] before dispatching.
+    pub fn unbound() -> Self {
+        Self {
+            host: Mutex::new(None),
         }
     }
 
@@ -308,6 +402,10 @@ pub struct BackgroundDispatchOptions {
     pub session_key: Option<String>,
     pub origin_session_id: Option<String>,
     pub origin_ui_session_id: Option<String>,
+    /// Gateway-shutdown/restart automatic resume bookkeeping carried onto the resumed run.
+    pub resumable: bool,
+    pub auto_attempts: u32,
+    pub first_stopped_at: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -331,6 +429,13 @@ struct ActiveChild {
     live_transcript: Option<LiveTranscriptWriter>,
     activity: Arc<BackgroundChildActivity>,
     resume: Option<BackgroundResumeSpec>,
+    last_progress_at: f64,
+    progress_token: u64,
+    stalled_at: Option<f64>,
+    stall_context: Option<StallContext>,
+    resumable: bool,
+    auto_attempts: u32,
+    first_stopped_at: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -373,6 +478,65 @@ impl UnitState {
             .clone()
             .filter(|group| !group.trim().is_empty())
             .unwrap_or_else(|| format!("__task_{index}"))
+    }
+
+    fn combined_goal(&self) -> String {
+        if self.goals.len() == 1 {
+            self.goals.first().cloned().unwrap_or_default()
+        } else {
+            format!(
+                "{} parallel subagents: {}",
+                self.goals.len(),
+                self.goals
+                    .iter()
+                    .map(|goal| goal.chars().take(40).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        }
+    }
+
+    fn base_event(&self, status: &str, completed_at: f64) -> Map<String, Value> {
+        let mut event = Map::new();
+        event.insert("type".to_owned(), json!("async_delegation"));
+        event.insert("delegation_id".to_owned(), json!(self.delegation_id));
+        event.insert("session_key".to_owned(), json!(self.session_key));
+        event.insert(
+            "origin_ui_session_id".to_owned(),
+            json!(self.origin_ui_session_id),
+        );
+        event.insert(
+            "origin_session_id".to_owned(),
+            json!(self.origin_session_id.clone().unwrap_or_default()),
+        );
+        event.insert(
+            "parent_session_id".to_owned(),
+            json!(self.parent_session_id),
+        );
+        event.insert(
+            "goal".to_owned(),
+            json!(self.goals.first().cloned().unwrap_or_default()),
+        );
+        event.insert("goals".to_owned(), json!(self.goals));
+        event.insert("context".to_owned(), json!(self.context));
+        event.insert("role".to_owned(), json!(self.role));
+        event.insert("status".to_owned(), json!(status));
+        event.insert("dispatched_at".to_owned(), json!(self.dispatched_at));
+        event.insert("completed_at".to_owned(), json!(completed_at));
+        event
+    }
+
+    fn build_failure_notice(&self, entry: &Value, completed_at: f64) -> Value {
+        let mut event = self.base_event("running", completed_at);
+        event.insert("task_failure_notice".to_owned(), json!(true));
+        event.insert("is_batch".to_owned(), json!(true));
+        event.insert("n_tasks".to_owned(), json!(self.goals.len()));
+        event.insert("goal".to_owned(), json!(self.combined_goal()));
+        event.insert("results".to_owned(), Value::Array(vec![entry.clone()]));
+        if let Some(model) = entry.get("model") {
+            event.insert("model".to_owned(), model.clone());
+        }
+        Value::Object(event)
     }
 
     fn build_event(&self, indices: &[usize], completed_at: f64) -> Value {
@@ -470,7 +634,20 @@ impl UnitState {
                     .and_then(Value::as_str)
                     .is_some_and(|status| status != "completed")
             });
-        let status = if all_failed { "error" } else { "completed" };
+        let all_stalled = !results.is_empty()
+            && results.iter().all(|result| {
+                result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status == "stalled")
+            });
+        let status = if all_stalled {
+            "stalled"
+        } else if all_failed {
+            "error"
+        } else {
+            "completed"
+        };
         let group = if self.group_mode {
             indices
                 .first()
@@ -480,19 +657,7 @@ impl UnitState {
         } else {
             None
         };
-        let combined_goal = if self.goals.len() == 1 {
-            self.goals[0].clone()
-        } else {
-            format!(
-                "{} parallel subagents: {}",
-                self.goals.len(),
-                self.goals
-                    .iter()
-                    .map(|goal| goal.chars().take(40).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
+        let combined_goal = self.combined_goal();
         let mut event = Map::new();
         event.insert("type".to_owned(), json!("async_delegation"));
         event.insert("delegation_id".to_owned(), json!(self.delegation_id));
@@ -534,6 +699,41 @@ struct RegistryState {
     recent: HashMap<String, RecentChild>,
     recent_order: VecDeque<String>,
     units: HashMap<String, UnitState>,
+    completions: HashMap<String, SubagentCompletionRecord>,
+}
+
+fn active_snapshot_json(child: &ActiveChild, now: f64) -> Value {
+    let last_progress = child
+        .last_progress_at
+        .max(child.activity.last_progress_at());
+    let mut value = json!({
+        "subagent_id": child.subagent_id,
+        "parent_id": Value::Null,
+        "depth": child.depth,
+        "task_index": child.task_index,
+        "goal": child.goal,
+        "delegation_id": child.delegation_id,
+        "model": child.model,
+        "started_at": child.started_at,
+        "status": child.status,
+        "running_seconds": round1((now - child.started_at).max(0.0)),
+        "seconds_since_progress": round1((now - last_progress).max(0.0)),
+        "accepting_steer": child.accepting_steer,
+        "live_transcript": child.live_transcript.as_ref().map(LiveTranscriptWriter::path_string),
+        "child_session_id": child.activity.child_session_id(),
+        "tool_count": child.activity.tool_count(),
+        "last_tool": child.activity.last_tool(),
+        "in_tool": child.activity.in_tool(),
+    });
+    if let Some(context) = &child.stall_context
+        && let (Some(object), Some(meta)) = (value.as_object_mut(), context.meta().as_object())
+    {
+        for (key, item) in meta {
+            object.insert(key.clone(), item.clone());
+        }
+        object.insert("stall_in_tool".to_owned(), json!(context.in_tool));
+    }
+    value
 }
 
 /// Live background subagent registry and control plane.
@@ -548,6 +748,8 @@ pub struct BackgroundSubagentRegistry {
     state: Mutex<RegistryState>,
     changed_tx: watch::Sender<u64>,
     spawn_paused: Arc<AtomicBool>,
+    stall_config: StallConfig,
+    auto_resume: AutoResumePolicy,
 }
 
 impl BackgroundSubagentRegistry {
@@ -573,9 +775,12 @@ impl BackgroundSubagentRegistry {
                 recent: HashMap::new(),
                 recent_order: VecDeque::new(),
                 units: HashMap::new(),
+                completions: HashMap::new(),
             }),
             changed_tx,
             spawn_paused: Arc::new(AtomicBool::new(false)),
+            stall_config: StallConfig::default(),
+            auto_resume: AutoResumePolicy::default(),
         }
     }
 
@@ -594,6 +799,23 @@ impl BackgroundSubagentRegistry {
 
     pub fn is_spawn_paused(&self) -> bool {
         self.spawn_paused.load(Ordering::Relaxed)
+    }
+
+    /// Shared operator spawn-pause flag for nested registries.
+    pub fn spawn_pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.spawn_paused)
+    }
+
+    #[must_use]
+    pub fn with_stall_config(mut self, config: StallConfig) -> Self {
+        self.stall_config = config;
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_resume_policy(mut self, policy: AutoResumePolicy) -> Self {
+        self.auto_resume = policy;
+        self
     }
 
     /// Use a system clock (convenience for CLI/RPC wiring).
@@ -672,6 +894,13 @@ impl BackgroundSubagentRegistry {
         if let Some(journal) = &self.journal {
             let _guard = lock(&self.journal_lock);
             journal.record(&record);
+        }
+    }
+
+    fn journal_completion(&self, record: &SubagentCompletionRecord) {
+        if let Some(journal) = &self.journal {
+            let _guard = lock(&self.journal_lock);
+            journal.record_completion(record);
         }
     }
 
@@ -780,6 +1009,9 @@ impl BackgroundSubagentRegistry {
             },
             missed_steer,
             root: None,
+            resumable: active.resumable && status != "completed",
+            auto_attempts: active.auto_attempts,
+            first_stopped_at: active.first_stopped_at,
         }
     }
 
@@ -902,8 +1134,15 @@ impl BackgroundSubagentRegistry {
                 steer: SteerQueue::default(),
                 accepting_steer: true,
                 live_transcript: writer,
-                activity: Arc::new(BackgroundChildActivity::default()),
+                activity: Arc::new(BackgroundChildActivity::new(Arc::clone(&self.clock))),
                 resume: None,
+                last_progress_at: now,
+                progress_token: 0,
+                stalled_at: None,
+                stall_context: None,
+                resumable: false,
+                auto_attempts: 0,
+                first_stopped_at: None,
             };
             subagent_ids.push(subagent_id);
             records.push(active);
@@ -1080,8 +1319,15 @@ impl BackgroundSubagentRegistry {
                 steer: SteerQueue::default(),
                 accepting_steer: true,
                 live_transcript: writer,
-                activity: Arc::new(BackgroundChildActivity::default()),
+                activity: Arc::new(BackgroundChildActivity::new(Arc::clone(&self.clock))),
                 resume: Some(resume.clone()),
+                last_progress_at: now,
+                progress_token: 0,
+                stalled_at: None,
+                stall_context: None,
+                resumable: options.resumable,
+                auto_attempts: options.auto_attempts,
+                first_stopped_at: options.first_stopped_at,
             };
             let session_key = options
                 .session_key
@@ -1210,8 +1456,10 @@ impl BackgroundSubagentRegistry {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
-            if !matches!(status, "interrupted" | "timeout" | "error" | "failed")
-                && let Some(object) = entry.as_object_mut()
+            if !matches!(
+                status,
+                "interrupted" | "timeout" | "error" | "failed" | "stalled"
+            ) && let Some(object) = entry.as_object_mut()
             {
                 object.insert("status".to_owned(), json!("interrupted"));
                 object.insert("exit_reason".to_owned(), json!("interrupted"));
@@ -1299,6 +1547,7 @@ impl BackgroundSubagentRegistry {
             resume: resume.clone(),
         };
         let mut event_to_deliver: Option<Value> = None;
+        let mut interim_failure_notice: Option<Value> = None;
         {
             let mut state = lock(&self.state);
             if let Some(unit) = state.units.get_mut(&active.delegation_id) {
@@ -1324,6 +1573,13 @@ impl BackgroundSubagentRegistry {
                 if let Some(indices) = emit {
                     let event = unit.build_event(&indices, now);
                     event_to_deliver = Some(event);
+                } else if status != "completed"
+                    && (unit.goals.len() > 1 || unit.group_mode)
+                    && unit.results.len() < unit.goals.len()
+                {
+                    // Early per-task notice: surface a failed child of a still-running batch now
+                    // instead of waiting for the slowest sibling (never persisted/claimed).
+                    interim_failure_notice = Some(unit.build_failure_notice(&entry, now));
                 }
                 let complete = unit.results.len() == unit.goals.len();
                 if complete {
@@ -1334,7 +1590,13 @@ impl BackgroundSubagentRegistry {
         self.journal_record(journal_record);
         if let Some(mut event) = event_to_deliver {
             redact_event(&mut event);
-            self.delivery.deliver(event);
+            self.persist_and_deliver_completion(event);
+        }
+        if let Some(mut notice) = interim_failure_notice {
+            redact_event(&mut notice);
+            // Interim notices are in-process only: they never claim, acknowledge or dedup the
+            // durable batch completion row.
+            let _ = self.delivery.deliver_event(notice);
         }
         {
             let mut state = lock(&self.state);
@@ -1349,6 +1611,485 @@ impl BackgroundSubagentRegistry {
             }
         }
         self.bump_changed();
+    }
+
+    fn persist_and_deliver_completion(&self, event: Value) {
+        let Some(delegation_id) = event
+            .get("delegation_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            self.delivery.deliver(event);
+            return;
+        };
+        let now = self.clock.now();
+        let record = SubagentCompletionRecord::pending(delegation_id.clone(), event, now);
+        {
+            let mut state = lock(&self.state);
+            state
+                .completions
+                .insert(delegation_id.clone(), record.clone());
+        }
+        self.journal_completion(&record);
+        self.deliver_durable_event(&delegation_id);
+    }
+
+    /// Claim and deliver one pending durable completion event; returns whether it was accepted.
+    pub fn deliver_durable_event(&self, delegation_id: &str) -> bool {
+        let now = self.clock.now();
+        let claim_id = format!(
+            "registry:{}:{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
+        let (snapshot, claimed) = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            let claimed = record.claim(&claim_id, now);
+            (record.clone(), claimed)
+        };
+        self.journal_completion(&snapshot);
+        if !claimed {
+            return false;
+        }
+        let outcome = self.delivery.deliver_event(snapshot.event.clone());
+        let updated = {
+            let now = self.clock.now();
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return outcome == DeliveryOutcome::Accepted;
+            };
+            match outcome {
+                DeliveryOutcome::Accepted => {
+                    record.acknowledge(&claim_id, now);
+                }
+                DeliveryOutcome::Retry => {
+                    record.release(&claim_id, now);
+                }
+                DeliveryOutcome::Deferred => {
+                    record.defer(&claim_id, now);
+                }
+                DeliveryOutcome::Dropped => {
+                    record.drop_claim(&claim_id, now);
+                }
+            }
+            record.clone()
+        };
+        self.journal_completion(&updated);
+        outcome == DeliveryOutcome::Accepted
+    }
+
+    /// Claim one pending completion delivery row (manual seam for RPC/CLI consumers).
+    pub fn claim_completion_delivery(&self, delegation_id: &str, claim_id: &str) -> bool {
+        let now = self.clock.now();
+        let snapshot = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            record.claim(claim_id, now);
+            record.clone()
+        };
+        self.journal_completion(&snapshot);
+        snapshot.claim_id.as_deref() == Some(claim_id)
+    }
+
+    pub fn complete_completion_delivery(&self, delegation_id: &str, claim_id: &str) -> bool {
+        let now = self.clock.now();
+        let snapshot = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            if !record.acknowledge(claim_id, now) {
+                return false;
+            }
+            record.clone()
+        };
+        self.journal_completion(&snapshot);
+        true
+    }
+
+    pub fn release_completion_delivery(&self, delegation_id: &str, claim_id: &str) -> bool {
+        let now = self.clock.now();
+        let snapshot = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            if !record.release(claim_id, now) {
+                return false;
+            }
+            record.clone()
+        };
+        self.journal_completion(&snapshot);
+        true
+    }
+
+    pub fn defer_completion_delivery(&self, delegation_id: &str, claim_id: &str) -> bool {
+        let now = self.clock.now();
+        let snapshot = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            if !record.defer(claim_id, now) {
+                return false;
+            }
+            record.clone()
+        };
+        self.journal_completion(&snapshot);
+        true
+    }
+
+    pub fn drop_completion_delivery(&self, delegation_id: &str, claim_id: &str) -> bool {
+        let now = self.clock.now();
+        let snapshot = {
+            let mut state = lock(&self.state);
+            let Some(record) = state.completions.get_mut(delegation_id) else {
+                return false;
+            };
+            if !record.drop_claim(claim_id, now) {
+                return false;
+            }
+            record.clone()
+        };
+        self.journal_completion(&snapshot);
+        true
+    }
+
+    /// Durable completion row for one delegation id (for status/tests).
+    pub fn completion_record(&self, delegation_id: &str) -> Option<SubagentCompletionRecord> {
+        {
+            let state = lock(&self.state);
+            if let Some(record) = state.completions.get(delegation_id) {
+                return Some(record.clone());
+            }
+        }
+        let record = self.journal.as_ref()?.load_completion(delegation_id)?;
+        let mut state = lock(&self.state);
+        state
+            .completions
+            .entry(delegation_id.to_owned())
+            .or_insert_with(|| record.clone());
+        Some(record)
+    }
+
+    /// Restart replay: import persisted pending completions and offer every pending, unclaimed
+    /// row whose age is within the replay window; older rows converge to terminal `dropped`.
+    pub fn replay_pending_completions(&self) -> Vec<String> {
+        let now = self.clock.now();
+        if let Some(journal) = &self.journal {
+            let persisted = journal.list_completions();
+            let mut state = lock(&self.state);
+            for record in persisted {
+                let replace = state
+                    .completions
+                    .get(&record.delegation_id)
+                    .is_none_or(|existing| record.updated_at > existing.updated_at);
+                if replace {
+                    state
+                        .completions
+                        .insert(record.delegation_id.clone(), record);
+                }
+            }
+        }
+        let mut expired = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            for record in state.completions.values_mut() {
+                if record.is_pending()
+                    && now - record.created_at > DELEGATION_REPLAY_MAX_AGE_SECONDS
+                {
+                    record.delivery_state = DELIVERY_DROPPED.to_owned();
+                    record.claim_id = None;
+                    record.claimed_at = None;
+                    record.updated_at = now;
+                    expired.push(record.clone());
+                }
+            }
+        }
+        // Persist expired transitions outside the state lock.
+        for record in expired {
+            self.journal_completion(&record);
+        }
+        let mut pending: Vec<(f64, String)> = {
+            let state = lock(&self.state);
+            let mut pending = state
+                .completions
+                .iter()
+                .filter(|(_, record)| {
+                    record.is_pending()
+                        && record.delivery_attempts < DELEGATION_MAX_DELIVERY_ATTEMPTS
+                        && !record.claim_is_live(now)
+                })
+                .map(|(id, record)| (record.created_at, id.clone()))
+                .collect::<Vec<_>>();
+            pending.sort_by(|left, right| {
+                left.0
+                    .total_cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+            pending
+        };
+        let mut delivered = Vec::new();
+        for (_, id) in pending.drain(..) {
+            if self.deliver_durable_event(&id) {
+                delivered.push(id);
+            }
+        }
+        delivered
+    }
+
+    /// Persist the current resumable state of active children and cancel them for a gateway
+    /// shutdown/restart (upstream `interrupt_all(resumable=True)`).
+    pub fn mark_resumable_shutdown(&self) -> usize {
+        let now = self.clock.now();
+        let (count, records) = {
+            let mut state = lock(&self.state);
+            let mut records = Vec::new();
+            let mut count = 0;
+            for active in state.active.values_mut() {
+                if active.status == "stopping" && active.cancel.is_cancelled() {
+                    continue;
+                }
+                active.resumable = true;
+                active.first_stopped_at = Some(active.first_stopped_at.unwrap_or(now));
+                active.cancel.cancel();
+                active.accepting_steer = false;
+                active.status = "stopping".to_owned();
+                let record = Self::status_record(active, "interrupted", now, None, true);
+                records.push(record);
+                count += 1;
+            }
+            (count, records)
+        };
+        for record in records {
+            self.journal_record(record);
+        }
+        if count > 0 {
+            self.bump_changed();
+        }
+        count
+    }
+
+    /// Advance stale-runner detection by one deterministic pass (driven by an idle poller or
+    /// tests with a fake clock; no internal sleeps).
+    pub fn sweep_stalled(self: &Arc<Self>) -> StallSweepReport {
+        let now = self.clock.now();
+        let mut report = StallSweepReport::default();
+        let mut stalling_records = Vec::new();
+        let mut expired: Vec<(String, ActiveChild)> = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            for active in state.active.values_mut() {
+                if active.status == "stalling" {
+                    let expired_grace = active.stalled_at.is_some_and(|stalled_at| {
+                        now - stalled_at >= self.stall_config.grace_seconds
+                    });
+                    if expired_grace {
+                        expired.push((active.subagent_id.clone(), active.clone()));
+                    }
+                    continue;
+                }
+                if active.status != "running" {
+                    continue;
+                }
+                let token = active.activity.progress_token();
+                if token != active.progress_token {
+                    active.progress_token = token;
+                    active.last_progress_at = now;
+                }
+                let in_tool = active.activity.in_tool();
+                let quiet = (now - active.last_progress_at).max(0.0);
+                let limit = self.stall_config.limit_for(in_tool);
+                if quiet >= limit {
+                    active.status = "stalling".to_owned();
+                    active.stalled_at = Some(now);
+                    active.stall_context = Some(StallContext {
+                        quiet_seconds: quiet,
+                        threshold_seconds: limit,
+                        in_tool,
+                        grace_seconds: self.stall_config.grace_seconds,
+                    });
+                    active.cancel.cancel();
+                    report.newly_stalling.push(active.subagent_id.clone());
+                    stalling_records
+                        .push(Self::status_record(active, "stalling", now, None, false));
+                }
+            }
+        }
+        for record in stalling_records {
+            self.journal_record(record);
+        }
+        for (id, active) in expired {
+            let context = active.stall_context.clone().unwrap_or(StallContext {
+                quiet_seconds: 0.0,
+                threshold_seconds: self.stall_config.idle_seconds,
+                in_tool: false,
+                grace_seconds: self.stall_config.grace_seconds,
+            });
+            let mut entry = json!({
+                "task_index": active.task_index,
+                "status": "stalled",
+                "summary": null,
+                "error": format!(
+                    "{} (after {}s with no progress)",
+                    StallContext::error_text(&active.goal),
+                    context.quiet_seconds.round()
+                ),
+                "api_calls": 0,
+                "duration_seconds": round2((now - active.started_at).max(0.0)),
+                "exit_reason": "stalled",
+                "truncated": false,
+                "tokens": {"input": 0, "output": 0},
+                "tool_trace": [],
+                "cost_usd": 0.0,
+                "cost_status": "unknown",
+                "subagent_id": active.subagent_id,
+                "model": active.model,
+            });
+            if let Some(object) = entry.as_object_mut()
+                && let Some(meta) = context.meta().as_object()
+            {
+                for (key, value) in meta {
+                    object.insert(key.clone(), value.clone());
+                }
+                object.insert("stall_in_tool".to_owned(), json!(context.in_tool));
+            }
+            report.force_finalized.push(id.clone());
+            self.finish_child(&id, Ok(entry));
+        }
+        if !report.newly_stalling.is_empty() || !report.force_finalized.is_empty() {
+            self.bump_changed();
+        }
+        report
+    }
+
+    /// Advance the persisted-resumable auto-resume scheduler by one bounded pass.
+    pub fn auto_resume_tick(self: &Arc<Self>) -> AutoResumeReport {
+        let mut report = AutoResumeReport::default();
+        if !self.auto_resume.enabled || self.is_spawn_paused() {
+            return report;
+        }
+        let now = self.clock.now();
+        let Some(journal) = self.journal.as_ref() else {
+            return report;
+        };
+        let mut records: HashMap<String, SubagentStatusRecord> = HashMap::new();
+        for record in journal.list() {
+            let replace = records
+                .get(&record.subagent_id)
+                .is_none_or(|existing| record.updated_at >= existing.updated_at);
+            if replace {
+                records.insert(record.subagent_id.clone(), record);
+            }
+        }
+        let mut candidates: Vec<SubagentStatusRecord> = records
+            .into_values()
+            .filter(|record| {
+                record.resumable
+                    && record.resume.is_some()
+                    && matches!(
+                        record.status.as_str(),
+                        "running"
+                            | "interrupted"
+                            | "stalled"
+                            | "failed"
+                            | "error"
+                            | "timeout"
+                            | "stopping"
+                    )
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            left.updated_at
+                .total_cmp(&right.updated_at)
+                .then_with(|| left.subagent_id.cmp(&right.subagent_id))
+        });
+        let capacity = self.runner.limits().max_concurrent_children.max(1);
+        let mut started = 0usize;
+        for mut record in candidates {
+            if started >= capacity {
+                break;
+            }
+            {
+                let state = lock(&self.state);
+                if state.active.contains_key(&record.subagent_id) {
+                    continue;
+                }
+            }
+            let first_stopped_at = record.first_stopped_at.unwrap_or(now);
+            if let Some(reason) =
+                self.auto_resume
+                    .give_up_reason(record.auto_attempts, first_stopped_at, now)
+            {
+                record.resumable = false;
+                record.status = "failed".to_owned();
+                record.error = Some(format!("automatic resume {reason}"));
+                record.updated_at = now;
+                record.completed_at = Some(now);
+                self.journal_record(record.clone());
+                let event = self.gave_up_event(&record, &reason, now);
+                self.persist_and_deliver_completion(event);
+                report.gave_up.push(record.subagent_id);
+                continue;
+            }
+            let Some(parent) = record.parent_session_id.clone() else {
+                continue;
+            };
+            let options = BackgroundDispatchOptions {
+                resumable: true,
+                auto_attempts: record.auto_attempts.saturating_add(1),
+                first_stopped_at: Some(first_stopped_at),
+                ..BackgroundDispatchOptions::default()
+            };
+            match self.continue_subagent(
+                Some(&parent),
+                &record.subagent_id,
+                AUTO_RESUME_MESSAGE,
+                options,
+            ) {
+                Ok(_) => {
+                    started += 1;
+                    report.resumed.push(record.subagent_id.clone());
+                }
+                Err(error)
+                    if error.contains("still running")
+                        || error.contains("paused")
+                        || error.contains("capacity") => {}
+                Err(error) => {
+                    record.resumable = false;
+                    record.updated_at = now;
+                    record.error = Some(format!("automatic continue refused: {error}"));
+                    self.journal_record(record);
+                }
+            }
+        }
+        report
+    }
+
+    fn gave_up_event(&self, record: &SubagentStatusRecord, reason: &str, now: f64) -> Value {
+        let mut event = json!({
+            "type": "async_delegation",
+            "delegation_id": record.delegation_id,
+            "session_key": record.parent_session_id.clone().unwrap_or_default(),
+            "parent_session_id": record.parent_session_id,
+            "goal": record.goal,
+            "status": "failed",
+            "error": format!("automatic resume {reason}"),
+            "exit_reason": "error",
+            "subagent_id": record.subagent_id,
+            "task_index": record.task_index,
+            "dispatched_at": record.started_at,
+            "completed_at": now,
+            "auto_gave_up": reason,
+        });
+        redact_value(&mut event);
+        event
     }
 
     fn owns(state: &RegistryState, parent_session_id: Option<&str>, subagent_id: &str) -> bool {
@@ -1382,24 +2123,7 @@ impl BackgroundSubagentRegistry {
             });
             entries
                 .into_iter()
-                .map(|child| {
-                    json!({
-                        "subagent_id": child.subagent_id,
-                        "parent_id": Value::Null,
-                        "depth": child.depth,
-                        "goal": child.goal,
-                        "delegation_id": child.delegation_id,
-                        "model": child.model,
-                        "started_at": child.started_at,
-                        "status": child.status,
-                        "running_seconds": round1((now - child.started_at).max(0.0)),
-                        "accepting_steer": child.accepting_steer,
-                        "live_transcript": child.live_transcript.as_ref().map(LiveTranscriptWriter::path_string),
-                        "child_session_id": child.activity.child_session_id(),
-                        "tool_count": child.activity.tool_count(),
-                        "last_tool": child.activity.last_tool(),
-                    })
-                })
+                .map(|child| active_snapshot_json(child, now))
                 .collect()
         };
         let mut payload = Map::new();
@@ -1432,24 +2156,7 @@ impl BackgroundSubagentRegistry {
             active.sort_by(|left, right| left.started_at.total_cmp(&right.started_at));
             active
                 .into_iter()
-                .map(|child| {
-                    json!({
-                        "subagent_id": child.subagent_id,
-                        "parent_id": Value::Null,
-                        "depth": child.depth,
-                        "goal": child.goal,
-                        "delegation_id": child.delegation_id,
-                        "model": child.model,
-                        "started_at": child.started_at,
-                        "status": child.status,
-                        "running_seconds": round1((now - child.started_at).max(0.0)),
-                        "accepting_steer": child.accepting_steer,
-                        "live_transcript": child.live_transcript.as_ref().map(LiveTranscriptWriter::path_string),
-                        "child_session_id": child.activity.child_session_id(),
-                        "tool_count": child.activity.tool_count(),
-                        "last_tool": child.activity.last_tool(),
-                    })
-                })
+                .map(|child| active_snapshot_json(child, now))
                 .collect()
         };
         let recent: Vec<Value> = {
@@ -1514,21 +2221,14 @@ impl BackgroundSubagentRegistry {
         active
             .into_iter()
             .map(|child| {
-                json!({
-                    "subagent_id": child.subagent_id,
-                    "parent_id": Value::Null,
-                    "depth": child.depth,
-                    "goal": child.goal,
-                    "delegation_id": child.delegation_id,
-                    "model": child.model,
-                    "started_at": child.started_at,
-                    "status": child.status,
-                    "running_seconds": round1((now - child.started_at).max(0.0)),
-                    "tool_count": child.activity.tool_count(),
-                    "last_tool": child.activity.last_tool(),
-                    "owner_agent_session_id": child.parent_session_id,
-                    "child_session_id": child.activity.child_session_id(),
-                })
+                let mut value = active_snapshot_json(child, now);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "owner_agent_session_id".to_owned(),
+                        json!(child.parent_session_id),
+                    );
+                }
+                value
             })
             .collect()
     }
@@ -1845,6 +2545,12 @@ fn redact_entry(entry: &mut Value) {
                 | "cost_status"
                 | "schema_valid"
                 | "schema_retries"
+                | "stalled_after_quiet_seconds"
+                | "stall_threshold_seconds"
+                | "stall_phase"
+                | "stall_grace_seconds"
+                | "stall_in_tool"
+                | "auto_gave_up"
         ) {
             continue;
         }
@@ -1910,6 +2616,8 @@ fn redact_event(event: &mut Value) {
                 | "dispatched_at"
                 | "completed_at"
                 | "is_batch"
+                | "task_failure_notice"
+                | "n_tasks"
                 | "status"
                 | "results"
                 | "total_duration_seconds"
@@ -1925,6 +2633,12 @@ fn redact_event(event: &mut Value) {
                 | "schema_valid"
                 | "schema_retries"
                 | "live_transcript"
+                | "stalled_after_quiet_seconds"
+                | "stall_threshold_seconds"
+                | "stall_phase"
+                | "stall_grace_seconds"
+                | "stall_in_tool"
+                | "auto_gave_up"
         ) {
             continue;
         }

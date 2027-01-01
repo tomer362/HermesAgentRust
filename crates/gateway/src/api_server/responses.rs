@@ -37,8 +37,8 @@ use super::approval::RunGuard;
 use super::messages::{ChatTurn, Content, coerce_request_bool_default, normalize_multimodal};
 use super::{
     API_SERVER_PLATFORM, GatewayState, GatewayStreamTask, PreparedGatewayTurn, RequestedSession,
-    StreamSetup, TURN_TIMEOUT, api_error, auth_error, authorized, echo_session_key,
-    gateway_turn_error, idempotency_key_header, merge_usage, prepare_gateway_turn,
+    StreamSetup, TURN_TIMEOUT, TurnSurfaces, api_error, auth_error, authorized, echo_session_key,
+    gateway_turn_error, idempotency_key_header, merge_usage, prepare_gateway_turn_with_surfaces,
     session_key_header, validate_session_id,
 };
 use crate::api_server::idempotency::request_fingerprint_with_keys;
@@ -1108,7 +1108,7 @@ pub(super) async fn create(
             run_id: response_id.clone(),
             events,
         };
-        return match prepare_gateway_turn(
+        return match prepare_gateway_turn_with_surfaces(
             &state.profile_root,
             &state.processes,
             &state.reviews,
@@ -1118,6 +1118,10 @@ pub(super) async fn create(
             &turn,
             API_SERVER_PLATFORM,
             None,
+            TurnSurfaces {
+                subagents: Some(Arc::clone(&state.subagents)),
+                ..TurnSurfaces::default()
+            },
         )
         .await
         {
@@ -1187,7 +1191,7 @@ pub(super) async fn create(
             Err(error) => gateway_turn_error(&error),
         };
     }
-    let mut prepared = match prepare_gateway_turn(
+    let mut prepared = match prepare_gateway_turn_with_surfaces(
         &state.profile_root,
         &state.processes,
         &state.reviews,
@@ -1197,6 +1201,10 @@ pub(super) async fn create(
         &turn,
         API_SERVER_PLATFORM,
         None,
+        TurnSurfaces {
+            subagents: Some(Arc::clone(&state.subagents)),
+            ..TurnSurfaces::default()
+        },
     )
     .await
     {

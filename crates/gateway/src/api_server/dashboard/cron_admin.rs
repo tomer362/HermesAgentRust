@@ -998,7 +998,10 @@ fn output_doc_rows(root: &Path, canonical_id: &str, limit: i64) -> Vec<Value> {
                         .map(|duration| duration.as_secs_f64())
                 })
                 .unwrap_or(0.0);
-            let raw = fs::read_to_string(&path).unwrap_or_default();
+            let raw = fs::read_to_string(&path)
+                .ok()
+                .map(|text| text.trim_start_matches('\u{feff}').to_owned())
+                .unwrap_or_default();
             let preview = collapse_preview(&raw, 180);
             let preview_value = (!preview.is_empty()).then(|| preview.clone());
             Some(json!({
@@ -1101,44 +1104,294 @@ fn doc_matches_session(doc_ts: f64, sessions: &[Value]) -> bool {
     })
 }
 
+fn matching_session_index(at_ts: f64, sessions: &[Value]) -> Option<usize> {
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| {
+            let start = session
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .or_else(|| session.get("last_active").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            let end = session
+                .get("ended_at")
+                .and_then(Value::as_f64)
+                .or_else(|| session.get("last_active").and_then(Value::as_f64))
+                .unwrap_or(start);
+            start - 300.0 <= at_ts && at_ts <= end + 300.0
+        })
+        .min_by(|(_, left), (_, right)| {
+            let left_start = left
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let right_start = right
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            (left_start - at_ts)
+                .abs()
+                .total_cmp(&(right_start - at_ts).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn execution_status_title(status: &str, error: Option<&str>, fallback: &str) -> String {
+    let label = status.replace('_', " ").trim().to_ascii_uppercase();
+    if label.is_empty() || label == "UNKNOWN" {
+        return fallback.to_owned();
+    }
+    let reason = error.map(str::trim).filter(|reason| !reason.is_empty());
+    if matches!(label.as_str(), "FAILED" | "CANCELLED" | "MISSED")
+        && let Some(reason) = reason
+    {
+        return format!("{label} · {reason}");
+    }
+    format!("{label} · {fallback}")
+}
+
+fn is_terminal_cron_status(status: &str) -> bool {
+    matches!(
+        status,
+        "succeeded" | "completed" | "failed" | "cancelled" | "missed" | "unknown"
+    )
+}
+
+fn occurrence_epoch(occurrence: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(occurrence.trim())
+        .ok()
+        .map(|stamp| stamp.timestamp() as f64)
+}
+
+#[derive(Clone, Debug)]
+struct CronAttemptGroup {
+    job_id: String,
+    occurrence: String,
+    status: String,
+    claimed_at: Option<i64>,
+    reason: Option<String>,
+}
+
+impl CronAttemptGroup {
+    fn start_epoch(&self) -> f64 {
+        if self.status == "claimed" {
+            return self
+                .claimed_at
+                .map(|value| value as f64)
+                .or_else(|| occurrence_epoch(&self.occurrence))
+                .unwrap_or(0.0);
+        }
+        let occurrence = occurrence_epoch(&self.occurrence).unwrap_or(0.0);
+        if occurrence > 0.0 {
+            occurrence
+        } else {
+            self.claimed_at.map(|value| value as f64).unwrap_or(0.0)
+        }
+    }
+}
+
+fn merge_run_records(records: Vec<hermes_sqlite::CronRunRecord>) -> Vec<CronAttemptGroup> {
+    let mut groups: Vec<CronAttemptGroup> = Vec::new();
+    let mut positions: HashMap<(String, String), usize> = HashMap::new();
+    for record in records {
+        let key = (record.job_id.clone(), record.occurrence.clone());
+        if let Some(index) = positions.get(&key).copied() {
+            let group = &mut groups[index];
+            if group.claimed_at.is_none() && record.claimed_at.is_some() {
+                group.claimed_at = record.claimed_at;
+            }
+            if record.reason.is_some() {
+                group.reason = record.reason.clone();
+            }
+            if record.status != "claimed" && group.status == "claimed" {
+                group.status = record.status;
+            } else if record.status == "cancelled" {
+                group.status = "cancelled".to_owned();
+            }
+        } else {
+            positions.insert(key, groups.len());
+            groups.push(CronAttemptGroup {
+                job_id: record.job_id,
+                occurrence: record.occurrence,
+                status: record.status,
+                claimed_at: record.claimed_at,
+                reason: record.reason,
+            });
+        }
+    }
+    groups
+}
+
+fn metadata_run_row(
+    canonical_id: &str,
+    attempt_id: String,
+    started_at: f64,
+    title: String,
+    preview: Option<String>,
+) -> Value {
+    json!({
+        "id": attempt_id,
+        "job_id": canonical_id,
+        "title": title,
+        "preview": preview,
+        "source": "cron_ledger",
+        "started_at": started_at,
+        "last_active": started_at,
+        "ended_at": started_at,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "message_count": 0,
+        "tool_call_count": 0,
+        "model": null,
+        "cwd": null,
+        "archived": false,
+        "is_active": false,
+        "scheduler_owned": false,
+    })
+}
+
 fn run_history_rows(root: &Path, canonical_id: &str, limit: i64) -> Result<Vec<Value>, String> {
     let records = hermes_sqlite::cron_run_history(root, Some(canonical_id), limit as u32)
         .map_err(|error| error.to_string())?;
-    let sessions = session_run_rows(root, canonical_id, limit);
+    let mut sessions = session_run_rows(root, canonical_id, limit);
     let mut merged: Vec<Value> = sessions.clone();
+    let attempts = merge_run_records(records);
+    let mut represented_by_session: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    let mut represented: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    // Fold terminal ledger attempts into matching session rows first; a cancelled attempt
+    // labels its session title with the recorded stop reason.
+    for (index, attempt) in attempts.iter().enumerate() {
+        if !is_terminal_cron_status(&attempt.status) {
+            continue;
+        }
+        if let Some(session_index) = matching_session_index(attempt.start_epoch(), &sessions) {
+            represented_by_session.insert(index);
+            represented.insert(index);
+            if attempt.status == "cancelled"
+                && let Some(session) = sessions.get_mut(session_index)
+            {
+                let original = session
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let title = execution_status_title(
+                    "cancelled",
+                    attempt.reason.as_deref(),
+                    original.as_str(),
+                );
+                if let Some(object) = session.as_object_mut() {
+                    object.insert("title".to_owned(), json!(title));
+                }
+            }
+        }
+    }
+    // Rebuild the leading session rows with any rewritten titles.
+    let session_count = sessions.len();
+    merged[..session_count].clone_from_slice(&sessions[..session_count]);
+
+    let mut paired_attempts: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for doc in output_doc_rows(root, canonical_id, limit) {
         let doc_ts = doc.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
-        if !doc_matches_session(doc_ts, &sessions) {
+        if doc_matches_session(doc_ts, &sessions) {
+            continue;
+        }
+        let candidate = attempts
+            .iter()
+            .enumerate()
+            .filter(|(index, attempt)| {
+                is_terminal_cron_status(&attempt.status)
+                    && !paired_attempts.contains(index)
+                    && !represented.contains(index)
+                    && {
+                        let start = attempt.start_epoch();
+                        start - 0.5 <= doc_ts && doc_ts <= start + 300.0
+                    }
+            })
+            .min_by(|(_, left), (_, right)| {
+                (left.start_epoch() - doc_ts)
+                    .abs()
+                    .total_cmp(&(right.start_epoch() - doc_ts).abs())
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = candidate {
+            paired_attempts.insert(index);
+            represented.insert(index);
+            let attempt = &attempts[index];
+            if represented_by_session.contains(&index) {
+                continue;
+            }
+            let doc_title = doc
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Script-only run")
+                .to_owned();
+            let mut row = doc;
+            if let Some(object) = row.as_object_mut() {
+                object.insert(
+                    "title".to_owned(),
+                    json!(execution_status_title(
+                        &attempt.status,
+                        attempt.reason.as_deref(),
+                        &doc_title
+                    )),
+                );
+            }
+            merged.push(row);
+        } else {
             merged.push(doc);
         }
     }
-    for record in records {
-        // A claim/outcome represented by a session run row (same job, close timestamp) is
-        // folded into that richer session row rather than listed twice.
-        if let Some(claimed_at) = record.claimed_at
-            && sessions.iter().any(|session| {
-                let started = session
-                    .get("started_at")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                (started - claimed_at as f64).abs() <= 300.0
-            })
-        {
+
+    for (index, attempt) in attempts.iter().enumerate() {
+        let started_at = attempt.start_epoch();
+        if is_terminal_cron_status(&attempt.status) {
+            if represented.contains(&index) {
+                continue;
+            }
+            let preview = attempt
+                .reason
+                .clone()
+                .filter(|reason| !reason.trim().is_empty());
+            merged.push(metadata_run_row(
+                canonical_id,
+                format!("cron_output:{canonical_id}:exec:{index}"),
+                started_at,
+                execution_status_title(
+                    &attempt.status,
+                    attempt.reason.as_deref(),
+                    "Script-only run",
+                ),
+                preview,
+            ));
+            continue;
+        }
+        // A live claim stays claim-shaped; once a session represents it, the session wins.
+        if represented.contains(&index) {
             continue;
         }
         merged.push(json!({
-            "id": format!("cron_run:{}:{}", record.job_id, record.occurrence),
-            "job_id": record.job_id,
-            "occurrence": record.occurrence,
-            "status": record.status,
-            "claimed_at": record.claimed_at,
-            "started_at": record.claimed_at.map(|value| value as f64),
-            "reason": record.reason,
+            "id": format!("cron_run:{}:{}", attempt.job_id, attempt.occurrence),
+            "job_id": attempt.job_id,
+            "occurrence": attempt.occurrence,
+            "status": attempt.status,
+            "claimed_at": attempt.claimed_at,
+            "started_at": started_at,
+            "reason": attempt.reason,
+            "source": "cron",
+            "scheduler_owned": attempt.status == "claimed",
         }));
     }
     merged.sort_by(|left, right| row_sort_timestamp(right).total_cmp(&row_sort_timestamp(left)));
     merged.truncate(limit.max(0) as usize);
     Ok(merged)
+}
+
+fn has_live_claim(root: &Path, job_id: &str) -> bool {
+    hermes_sqlite::cron_claim_exists(root, job_id).unwrap_or(false)
 }
 
 /// `GET /api/cron/jobs?profile=all`.
@@ -1368,8 +1621,6 @@ async fn job_action(
             })?,
             "resume" => api_cron_resume(&root, &canonical_id)
                 .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?,
-            "trigger" => api_cron_trigger(&root, &canonical_id, None)
-                .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?,
             "delete" => {
                 let removed = api_cron_remove(&root, &canonical_id)
                     .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
@@ -1406,13 +1657,81 @@ pub(super) async fn resume_job(
     job_action(state, job_id, query.get("profile").cloned(), "resume").await
 }
 
-/// `POST /api/cron/jobs/{job_id}/trigger`.
+/// `POST /api/cron/jobs/{job_id}/trigger` — queue a manual run. Paused/disabled jobs are
+/// resumed before queueing (upstream trigger force flag) and a job with a durable in-flight
+/// claim answers 409 instead of double-queueing.
 pub(super) async fn trigger_job(
     State(state): State<GatewayState>,
     AxumPath(job_id): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    job_action(state, job_id, query.get("profile").cloned(), "trigger").await
+    let candidates = match candidates_with_hint(&state, query.get("profile").map(String::as_str)) {
+        Ok(candidates) => candidates,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+        let Some((profile, root, job)) = resolve_job(&candidates, &job_id)
+            .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?
+        else {
+            return Err(error_response(StatusCode::NOT_FOUND, "Job not found"));
+        };
+        let canonical_id = job
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(&job_id)
+            .to_owned();
+        if has_live_claim(&root, &canonical_id) {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "Job is already running or was claimed by another scheduler",
+            ));
+        }
+        let state_name = job.get("state").and_then(Value::as_str).unwrap_or("");
+        if state_name == "completed" {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "Job is finished and has no scheduled runs left",
+            ));
+        }
+        let enabled = job.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if (!enabled || state_name == "paused")
+            && let Err(error) = api_cron_resume(&root, &canonical_id)
+        {
+            let lower = error.to_lowercase();
+            let status = if lower.contains("finished") || lower.contains("no scheduled runs") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return Err(error_response(status, error));
+        }
+        api_cron_trigger(&root, &canonical_id, None)
+            .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+        match api_cron_get(&root, &canonical_id)
+            .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?
+        {
+            Some(updated) => Ok(annotate_job(updated, &profile, &root)),
+            None => {
+                // A one-shot may remove itself after exhausting repeat=1; keep the response
+                // shape without inventing an outcome the store no longer holds.
+                let mut fallback = job;
+                if let Some(object) = fallback.as_object_mut() {
+                    object.insert("enabled".to_owned(), json!(false));
+                    object.insert("state".to_owned(), json!("completed"));
+                }
+                Ok(annotate_job(fallback, &profile, &root))
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(job)) => Json(job).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to trigger cron job",
+        ),
+    }
 }
 
 /// `DELETE /api/cron/jobs/{job_id}`.
