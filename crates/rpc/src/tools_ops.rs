@@ -132,7 +132,16 @@ pub(crate) async fn show(
     let raw = tokio::task::spawn_blocking(move || read_config(&root_for_task).unwrap_or_default())
         .await
         .map_err(|error| RpcError::new(5000, error.to_string()))?;
-    let enabled_names = enabled_toolsets_for_raw(&raw, &platform);
+    let mut enabled_names = enabled_toolsets_for_raw(&raw, &platform);
+    let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(&raw);
+    let has_onboarding_record = !session_id.is_empty()
+        && hermes_tools::setup_beat::load_record(&root, &session_id).is_some();
+    enabled_names = hermes_tools::toolset_scope::apply_session_toolset_folds(
+        enabled_names,
+        &platform,
+        &disabled,
+        has_onboarding_record,
+    );
     let toolsets = resolve_toolsets(&enabled_names);
     let definitions = tokio::task::spawn_blocking(move || {
         let workspace =

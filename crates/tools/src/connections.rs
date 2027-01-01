@@ -8,11 +8,13 @@
 //! and MCP `install`/`enable`/`authorize` over the profile's existing `mcp_servers:` config and
 //! `mcp-tokens/` store.
 //!
-//! Gaps: the remote hosted connector gateway client and portal account APIs are not ported (the
-//! default [`NoHostedConnectors`] fails closed with upstream's "not available in this session"
-//! error); MCP `install` reads manifests from `HERMES_OPTIONAL_MCPS`/checkout `optional-mcps/`
-//! and refuses git-bootstrap entries, interactive OAuth authorization and the blocking live card
-//! watcher are not ported (a desktop backend answers a single bounded card round-trip).
+//! A concrete portal/gateway client lives in [`crate::hosted_connectors::PortalHostedConnectors`];
+//! the default [`NoHostedConnectors`] still fails closed with upstream's "not available in this
+//! session" error. Desktop connect/reconnect cards receive the minted links and state snapshots,
+//! poll the per-account status route through an injectable watcher, and never return links to the
+//! model. Gaps remaining: MCP `install` reads manifests from `HERMES_OPTIONAL_MCPS`/checkout
+//! `optional-mcps/` and refuses git-bootstrap entries, interactive OAuth authorization and live
+//! tool registration are not ported (a desktop backend answers a single bounded card round-trip).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -49,6 +51,7 @@ pub const ALIAS_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,31}$";
 const TARGET_FIELDS: [&str; 4] = ["name", "mcp", "alias", "to"];
 const OFF_DESKTOP_NOTE: &str = "The connector card shows only in the Hermes desktop app. Tell the user to connect apps from the desktop app or the portal.";
 const CONNECT_NOTE: &str = "Show each connect_url to the user; they open it in a browser to authorize. Ask them to tell you when they are done, then check with action 'status'. Do not call connect again for the same app.";
+const CARD_NOTE: &str = "Settled once. connected → use the app now; skipped → the user chose Not now, do not connect it or route around it; not_connected → ask the user what to do, never re-mint on your own. A later request from the USER for that same app is not a re-ask — run it. If you named an account, tell the user its name and that they can rename it.";
 const STATUS_HINT: &str = "connected=false means calls to that connector will return CONNECTION_REQUIRED. Use action 'connect' to start an authorization. 'accounts' lists each account by its name (alias) and the vendor's label; address an unnamed account by its label. A retired account was replaced by a reconnect and is kept only for the record.";
 const MCP_NOTE: &str = "Settled once; do not re-ask on your own for any target the user skipped or that timed out, but a later request from the USER for that same app is not a re-ask — run it. Enabled servers' tools are discovered by the MCP runtime and named under tools_listing. A target with discovery_error is configured but its tools are unavailable.";
 
@@ -81,6 +84,19 @@ pub trait HostedConnectors: Send + Sync {
 
     fn rename(&self, _connector: &str, _alias: &str, _to: &str) -> Result<Value, String> {
         Err("the hosted connector gateway is not available in this port".to_owned())
+    }
+
+    /// Portal account inventory (`GET /api/v1/connectors/accounts`). The default has no portal
+    /// and fails closed; `status` treats a failure as "accounts unavailable" and still lists
+    /// the connectors.
+    fn list_accounts(&self) -> Result<Vec<Value>, String> {
+        Err("the hosted connector portal is not available in this port".to_owned())
+    }
+
+    /// One account row (`GET /v1/connectors/accounts/{id}`), `None` when the gateway no longer
+    /// knows it. Used by the desktop card watcher and reconnect repair polling.
+    fn account_status(&self, _connection_id: &str) -> Result<Option<Value>, String> {
+        Ok(None)
     }
 }
 
@@ -338,10 +354,39 @@ fn validate_accounts(action: &str, managed: &[HostedTarget]) -> Option<String> {
         .find_map(|alias| bad_alias("alias", alias))
 }
 
+pub type WatchSleep = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Bounded per-account polling knobs for the desktop card watcher. The defaults poll once per
+/// second for at most ten ticks; tests inject a no-op sleeper and a scripted client.
+#[derive(Clone)]
+pub struct ConnectionWatch {
+    pub attempts: usize,
+    pub sleep: WatchSleep,
+}
+
+impl Default for ConnectionWatch {
+    fn default() -> Self {
+        Self {
+            attempts: 10,
+            sleep: Arc::new(|_| std::thread::sleep(std::time::Duration::from_secs(1))),
+        }
+    }
+}
+
+impl std::fmt::Debug for ConnectionWatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectionWatch")
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct ConnectionsTool {
     pub profile: std::path::PathBuf,
     pub backend: Arc<dyn DesktopBackend>,
     pub hosted: Arc<dyn HostedConnectors>,
+    pub watch: ConnectionWatch,
 }
 
 impl ConnectionsTool {
@@ -350,6 +395,7 @@ impl ConnectionsTool {
             profile: profile.to_owned(),
             backend: Arc::new(NoDesktop),
             hosted: Arc::new(NoHostedConnectors),
+            watch: ConnectionWatch::default(),
         }
     }
 
@@ -358,6 +404,7 @@ impl ConnectionsTool {
             profile: self.profile.clone(),
             backend,
             hosted: Arc::clone(&self.hosted),
+            watch: self.watch.clone(),
         }
     }
 
@@ -366,6 +413,17 @@ impl ConnectionsTool {
             profile: self.profile.clone(),
             backend: Arc::clone(&self.backend),
             hosted,
+            watch: self.watch.clone(),
+        }
+    }
+
+    /// Inject the watcher budget and sleeper (tests use a zero-attempt or no-op sleeper).
+    pub fn with_watch(&self, watch: ConnectionWatch) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            backend: Arc::clone(&self.backend),
+            hosted: Arc::clone(&self.hosted),
+            watch,
         }
     }
 
@@ -447,7 +505,7 @@ impl ConnectionsTool {
                 );
             }
         }
-        let filtered: Vec<Value> = if targets.is_empty() {
+        let mut filtered: Vec<Value> = if targets.is_empty() {
             items
         } else {
             let wanted: HashSet<&str> = targets.iter().map(|target| target.name.as_str()).collect();
@@ -460,6 +518,49 @@ impl ConnectionsTool {
                 })
                 .collect()
         };
+        if let Ok(rows) = self.hosted.list_accounts() {
+            let mut by_slug: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for row in rows {
+                let Some(connector) = row.get("connector").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut entry = Map::new();
+                entry.insert(
+                    "alias".to_owned(),
+                    row.get("alias").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "label".to_owned(),
+                    row.get("label").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "status".to_owned(),
+                    row.get("status").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "active".to_owned(),
+                    row.get("active").cloned().unwrap_or(Value::Null),
+                );
+                if row.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    entry.insert("retired".to_owned(), json!(true));
+                }
+                by_slug
+                    .entry(connector.to_ascii_lowercase())
+                    .or_default()
+                    .push(Value::Object(entry));
+            }
+            for item in &mut filtered {
+                if let Some(slug) = item.get("connector").and_then(Value::as_str) {
+                    let accounts = by_slug
+                        .get(&slug.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert("accounts".to_owned(), Value::Array(accounts));
+                    }
+                }
+            }
+        }
         let mut result = json!({"connectors": filtered, "hint": STATUS_HINT});
         if !unknown.is_empty() {
             result["unknown"] = Value::Object(unknown);
@@ -606,23 +707,234 @@ impl ConnectionsTool {
             }
             result_targets.push(entry);
         }
+        let desktop = self.backend.available();
+        let mut note = if desktop {
+            CARD_NOTE.to_owned()
+        } else {
+            let mut note = CONNECT_NOTE.to_owned();
+            if targets.iter().any(|target| target.alias.is_some()) {
+                note.push_str(
+                    " You named this account: tell the user its name and that they can rename it.",
+                );
+            }
+            note
+        };
+        if !desktop {
+            let initiated = result_targets
+                .iter()
+                .any(|entry| entry["state"] == json!("initiated"));
+            return json!({
+                "op_id": op_id,
+                "targets": result_targets,
+                "status": if initiated { "initiated" } else { "settled" },
+                "settled_by": "all_resolved",
+                "note": note,
+            })
+            .to_string();
+        }
+
+        // Desktop card path: links live on the card payload only. The watcher polls each minted
+        // account's own status route, then the model result carries outcomes without links.
+        let mut card_targets = Vec::new();
+        for entry in &result_targets {
+            let mut snapshot = entry.clone();
+            if let Some(object) = snapshot.as_object_mut() {
+                let resolved = matches!(
+                    object.get("state").and_then(Value::as_str),
+                    Some("connected" | "failed" | "expired" | "not_connected" | "skipped")
+                );
+                object.insert("resolved".to_owned(), json!(resolved));
+            }
+            card_targets.push(snapshot);
+        }
+        let payload = json!({
+            "op_id": op_id,
+            "seq": 1,
+            "action": action,
+            "targets": card_targets,
+        });
+        let reply = match self.backend.connection_card(payload) {
+            Ok(reply) => reply,
+            Err(error) => {
+                return tool_error(format!("Failed to show the connectors card: {error}"));
+            }
+        };
+        let mut timed_out = false;
+        match &reply {
+            None => {
+                timed_out = true;
+                for entry in &mut result_targets {
+                    if entry["state"] == json!("initiated") {
+                        entry["state"] = json!("not_connected");
+                    }
+                }
+            }
+            Some(answer) => {
+                if answer.get("settled_by").and_then(Value::as_str) == Some("deadline") {
+                    timed_out = true;
+                }
+                if let Some(answered) = answer.get("targets").and_then(Value::as_array) {
+                    for reply_row in answered {
+                        let Some(name) = reply_row
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_lowercase)
+                        else {
+                            continue;
+                        };
+                        let status = reply_row
+                            .get("state")
+                            .or_else(|| reply_row.get("status"))
+                            .and_then(Value::as_str)
+                            .map(str::to_lowercase);
+                        let Some(entry) = result_targets.iter_mut().find(|entry| {
+                            entry
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|candidate| candidate.to_lowercase() == name)
+                        }) else {
+                            continue;
+                        };
+                        if let Some(
+                            "skipped" | "not_connected" | "failed" | "expired" | "connected",
+                        ) = status.as_deref()
+                        {
+                            entry["state"] = json!(status.as_deref().unwrap());
+                        }
+                        if let Some(detail) = reply_row
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            entry["detail"] = json!(detail);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(answer) = reply.as_ref()
+            && let Some(said) = answer
+                .get("said")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|said| !said.is_empty())
+        {
+            note.push_str(&format!(" The user said: {said}."));
+        }
+        let watched = if reply.is_some() {
+            self.watch_targets(&mut result_targets)
+        } else {
+            false
+        };
+        if watched
+            && result_targets
+                .iter()
+                .any(|entry| entry["state"] == json!("initiated"))
+        {
+            timed_out = true;
+            for entry in &mut result_targets {
+                if entry["state"] == json!("initiated") {
+                    entry["state"] = json!("not_connected");
+                }
+            }
+        }
         let initiated = result_targets
             .iter()
             .any(|entry| entry["state"] == json!("initiated"));
-        let mut note = CONNECT_NOTE.to_owned();
-        if targets.iter().any(|target| target.alias.is_some()) {
-            note.push_str(
-                " You named this account: tell the user its name and that they can rename it.",
-            );
+        for entry in &mut result_targets {
+            if let Some(object) = entry.as_object_mut() {
+                object.remove("connect_url");
+                object.remove("connection_id");
+            }
         }
-        json!({
+        let mut result = json!({
             "op_id": op_id,
             "targets": result_targets,
             "status": if initiated { "initiated" } else { "settled" },
-            "settled_by": "all_resolved",
+            "settled_by": if timed_out { "deadline" } else { "all_resolved" },
             "note": note,
-        })
-        .to_string()
+        });
+        if timed_out {
+            result["timed_out"] = json!(true);
+        }
+        result.to_string()
+    }
+
+    /// Poll each initiated target's account row up to the watcher budget, one read per target per
+    /// tick. Returns true when at least one target was actually polled and the budget ran out.
+    fn watch_targets(&self, entries: &mut [Value]) -> bool {
+        let watchable = |entry: &Value| {
+            entry["state"] == json!("initiated")
+                && entry
+                    .get("connection_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+        };
+        if self.watch.attempts == 0 || !entries.iter().any(watchable) {
+            return false;
+        }
+        for attempt in 0..self.watch.attempts {
+            let mut live = false;
+            for entry in entries.iter_mut() {
+                if !watchable(entry) {
+                    continue;
+                }
+                let Some(connection_id) = entry
+                    .get("connection_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                match self.hosted.account_status(&connection_id) {
+                    Ok(Some(row)) => {
+                        let status = row
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let reason = row
+                            .get("statusReason")
+                            .or_else(|| row.get("status_reason"))
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty());
+                        match status.as_str() {
+                            "active" => {
+                                entry["state"] = json!("connected");
+                                if let Some(reason) = reason {
+                                    entry["detail"] = json!(reason);
+                                }
+                            }
+                            "failed" | "revoked" | "inactive" => {
+                                entry["state"] = json!("failed");
+                                if let Some(reason) = reason {
+                                    entry["detail"] = json!(reason);
+                                }
+                            }
+                            "expired" => {
+                                entry["state"] = json!("expired");
+                                if let Some(reason) = reason {
+                                    entry["detail"] = json!(reason);
+                                }
+                            }
+                            _ => {
+                                live = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        live = true;
+                    }
+                }
+            }
+            if !live {
+                return false;
+            }
+            if attempt + 1 < self.watch.attempts {
+                (self.watch.sleep)(1);
+            }
+        }
+        true
     }
 
     fn mcp_action(&self, action: &str, names: &[String], arguments: &Value) -> String {
@@ -912,7 +1224,7 @@ fn enable_mcp_server(profile: &Path, name: &str) -> Result<(), String> {
     .map_err(|error| format!("failed to enable MCP server '{name}': {error}"))
 }
 
-fn unknown_slug(name: &str, known: &[String]) -> String {
+pub(crate) fn unknown_slug(name: &str, known: &[String]) -> String {
     let close: Vec<&str> = known
         .iter()
         .map(String::as_str)
