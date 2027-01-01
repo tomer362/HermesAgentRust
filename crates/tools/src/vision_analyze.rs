@@ -21,6 +21,7 @@ use crate::command_runner::{CommandRunner, ProcessCommandRunner};
 use crate::image_codec::{self, CropOffset, ScaleInfo};
 use crate::media::{self, MediaKind, pretty, timeout_secs};
 use crate::video_probe::{self, MAX_EXTRACTED_FRAMES};
+use crate::vision_history::{self, VisionHistoryBudget};
 
 pub const VISION_TOOL: &str = "vision_analyze";
 pub const VIDEO_TOOL: &str = "video_analyze";
@@ -53,6 +54,10 @@ pub struct VisionAnalyze {
     command_runner: Arc<dyn CommandRunner>,
     session_id: Option<String>,
     sleeper: Arc<dyn media::MediaSleeper>,
+    history_budget: Arc<dyn VisionHistoryBudget>,
+    native_attach: Option<bool>,
+    native_turn_images: Vec<String>,
+    delegated_child: Option<bool>,
 }
 
 impl VisionAnalyze {
@@ -62,6 +67,10 @@ impl VisionAnalyze {
             command_runner: Arc::new(ProcessCommandRunner),
             session_id: None,
             sleeper: Arc::new(media::TokioSleeper),
+            history_budget: Arc::new(vision_history::GlobalVisionHistory),
+            native_attach: None,
+            native_turn_images: Vec::new(),
+            delegated_child: None,
         }
     }
 
@@ -71,6 +80,10 @@ impl VisionAnalyze {
             command_runner: runner,
             session_id: self.session_id.clone(),
             sleeper: Arc::clone(&self.sleeper),
+            history_budget: Arc::clone(&self.history_budget),
+            native_attach: self.native_attach,
+            native_turn_images: self.native_turn_images.clone(),
+            delegated_child: self.delegated_child,
         }
     }
 
@@ -81,12 +94,40 @@ impl VisionAnalyze {
             command_runner: Arc::clone(&self.command_runner),
             session_id: self.session_id.clone(),
             sleeper,
+            history_budget: Arc::clone(&self.history_budget),
+            native_attach: self.native_attach,
+            native_turn_images: self.native_turn_images.clone(),
+            delegated_child: self.delegated_child,
         }
     }
 
     /// Bind the asking session so vision calls record auxiliary usage under `vision`.
     pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
         self.session_id = session_id;
+        self
+    }
+
+    /// Inject the per-session vision embed budget store (fresh state for deterministic tests).
+    pub fn with_history_budget(mut self, budget: Arc<dyn VisionHistoryBudget>) -> Self {
+        self.history_budget = budget;
+        self
+    }
+
+    /// Force the native multimodal tool-result attach fast path on/off instead of config routing.
+    pub fn with_native_attach(mut self, native_attach: bool) -> Self {
+        self.native_attach = Some(native_attach);
+        self
+    }
+
+    /// Images already attached natively to the active user turn (duplicate-refusal scope).
+    pub fn with_native_turn_images(mut self, images: Vec<String>) -> Self {
+        self.native_turn_images = images;
+        self
+    }
+
+    /// Override delegated-subagent detection (default: `HERMES_DELEGATED_CHILD_CONTEXT` env).
+    pub fn with_delegated_child(mut self, delegated: bool) -> Self {
+        self.delegated_child = Some(delegated);
         self
     }
 
@@ -212,6 +253,11 @@ impl VisionAnalyze {
                 ])
             }
         };
+        if self.native_attach_enabled() {
+            return self
+                .invoke_vision_native(source, question, region_values)
+                .await;
+        }
         let prompt = format!(
             "Fully describe and explain everything about this image, then answer the following question:\n\n{question}"
         );
@@ -581,6 +627,225 @@ impl VisionAnalyze {
             "success": true,
             "analysis": analysis,
             "media": media_info
+        }))
+    }
+
+    fn native_attach_enabled(&self) -> bool {
+        if let Some(value) = self.native_attach {
+            return value;
+        }
+        let source = media::config_source(&self.profile);
+        let policy = match hermes_config::media::image_input_policy(&source) {
+            Ok(policy) => policy,
+            Err(_) => return false,
+        };
+        match policy.mode.as_str() {
+            "native" => true,
+            "text" => false,
+            _ => {
+                let config = media::media_config(&self.profile);
+                let vision = &config.vision;
+                let explicit_aux = !matches!(
+                    vision.provider.trim().to_ascii_lowercase().as_str(),
+                    "" | "auto"
+                ) || !vision.model.trim().is_empty()
+                    || !vision.base_url.trim().is_empty();
+                if explicit_aux {
+                    return false;
+                }
+                let (Some(provider), Some(model)) = (policy.main_provider, policy.main_model)
+                else {
+                    return false;
+                };
+                if !hermes_providers::provider_data::supports_vision_tool_messages(&provider) {
+                    return false;
+                }
+                hermes_providers::capabilities::model_capabilities(&provider, &model)
+                    .and_then(|capabilities| capabilities.supports_vision)
+                    == Some(true)
+            }
+        }
+    }
+
+    fn delegated_child(&self) -> bool {
+        if let Some(value) = self.delegated_child {
+            return value;
+        }
+        [
+            "HERMES_DELEGATED_CHILD_CONTEXT",
+            "HERMES_DELEGATED_CHILD_PROCESS_CONTEXT",
+        ]
+        .iter()
+        .any(|name| {
+            media::profile_env(&self.profile, name).is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "no" | "off"
+                )
+            })
+        })
+    }
+
+    async fn invoke_vision_native(
+        &self,
+        source: &str,
+        question: &str,
+        region_values: Option<[i64; 4]>,
+    ) -> String {
+        if source.trim().is_empty() {
+            return media::tool_error("image_url is required", Some(false));
+        }
+        if let Some(duplicate) = vision_history::native_turn_duplicate(
+            source,
+            region_values.as_ref(),
+            &self.native_turn_images,
+        ) {
+            return duplicate;
+        }
+        let config = media::media_config(&self.profile);
+        let session = self
+            .session_id
+            .clone()
+            .or_else(|| media::profile_env(&self.profile, "HERMES_SESSION_ID"))
+            .unwrap_or_default();
+        let cap = vision_history::resolve_repeat_cap(
+            config.vision_section.max_calls_per_image,
+            self.delegated_child(),
+        );
+        let mut reserved = false;
+        if cap > 0 {
+            match self.history_budget.reserve(&session, source, cap) {
+                Ok(()) => reserved = true,
+                Err(count) => return vision_history::repeat_refusal_json(count, cap),
+            }
+        }
+        match self
+            .prepare_native_vision(source, question, region_values, &config)
+            .await
+        {
+            Ok(envelope) => {
+                if !reserved {
+                    self.history_budget.record(&session, source);
+                }
+                pretty(&envelope)
+            }
+            Err(error) => {
+                if reserved {
+                    self.history_budget.release(&session, source);
+                }
+                media::tool_error(&error, Some(false))
+            }
+        }
+    }
+
+    async fn prepare_native_vision(
+        &self,
+        source: &str,
+        question: &str,
+        region_values: Option<[i64; 4]>,
+        config: &hermes_config::media::MediaConfig,
+    ) -> Result<Value, String> {
+        let resolved = media::resolve_media_with_sleeper(
+            &self.profile,
+            source,
+            MediaKind::Image,
+            self.download_timeout(config.vision.download_timeout_secs),
+            self.sleeper.as_ref(),
+        )
+        .await?;
+        let original_size = resolved.bytes.len();
+        let mut bytes = resolved.bytes;
+        let mut mime = resolved.mime;
+        match mime.as_str() {
+            "image/bmp" | "image/x-icon" => {
+                if let Ok((image, _)) = image_codec::decode_image(&bytes)
+                    && let Ok(png) = image_codec::encode_png(&image)
+                {
+                    bytes = png;
+                    mime = "image/png".to_owned();
+                }
+            }
+            "image/heic" | "image/avif" | "image/tiff" | "image/svg+xml" => {
+                return Err(unsupported_image_format_guidance(&mime));
+            }
+            _ => {}
+        }
+        let mut crop_offset: Option<CropOffset> = None;
+        if let Some([x1, y1, x2, y2]) = region_values {
+            let (image, _) = image_codec::decode_image(&bytes).map_err(|_| {
+                "region cropping requires a decodable PNG or BMP image in this port; convert the image to PNG and retry, or omit the region parameter.".to_owned()
+            })?;
+            let clamped_x = x1.clamp(0, image.width() as i64) as u32;
+            let clamped_y = y1.clamp(0, image.height() as i64) as u32;
+            let clamped_x2 = x2.clamp(0, image.width() as i64) as u32;
+            let clamped_y2 = y2.clamp(0, image.height() as i64) as u32;
+            let cropped = image
+                .crop(x1, y1, x2, y2)
+                .map_err(|error| format!("Error analyzing image: {error}"))?;
+            bytes = image_codec::encode_png(&cropped)
+                .map_err(|error| format!("Failed to crop region: {error}"))?;
+            mime = "image/png".to_owned();
+            crop_offset = Some(CropOffset {
+                x: clamped_x,
+                y: clamped_y,
+                width: clamped_x2.saturating_sub(clamped_x),
+                height: clamped_y2.saturating_sub(clamped_y),
+            });
+        }
+        let mut scale_info: Option<ScaleInfo> = None;
+        let mut data = media::data_url(&bytes, &mime);
+        let embed_target =
+            vision_history::resolve_embed_target_bytes(config.vision_section.embed_target_bytes);
+        let over_dims = image_codec::decode_image(&bytes).is_ok_and(|(image, _)| {
+            image.width().max(image.height()) > vision_history::EMBED_MAX_DIMENSION
+        });
+        if (data.len() > embed_target || over_dims)
+            && let Ok((resized, resized_mime, scale)) = image_codec::resize_for_vision(
+                &bytes,
+                &mime,
+                embed_target,
+                Some(vision_history::EMBED_MAX_DIMENSION),
+            )
+            && scale.is_some()
+        {
+            bytes = resized;
+            mime = resized_mime;
+            scale_info = scale;
+            data = media::data_url(&bytes, &mime);
+        }
+        if data.len() > MAX_BASE64_BYTES {
+            return Err(format!(
+                "Image too large for vision API: base64 payload is {:.1} MB (limit 20 MB) even after resizing. Run `hermes pm repair` to restore Pillow for auto-resize, or compress the image manually.",
+                data.len() as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        let scale_note = image_codec::build_scale_note(scale_info.as_ref(), crop_offset.as_ref());
+        let mut text_part = String::from(
+            "Image loaded into your context — you can see it natively now. Use your built-in vision to answer the user.",
+        );
+        if !question.trim().is_empty() {
+            text_part.push_str(&format!("\n\nQuestion: {}", question.trim()));
+        }
+        if let Some(note) = &scale_note {
+            text_part.push_str(&format!("\n\nNote: {note}"));
+        }
+        let summary = format!(
+            "Image attached natively for the main model ({:.1} KB). Answer using built-in vision.",
+            original_size as f64 / 1024.0
+        );
+        let meta_url: String = source.chars().take(200).collect();
+        Ok(json!({
+            "_multimodal": true,
+            "content": [
+                {"type": "text", "text": text_part},
+                {"type": "image_url", "image_url": {"url": data}}
+            ],
+            "text_summary": summary,
+            "meta": {
+                "image_url": meta_url,
+                "size_bytes": original_size,
+                "native_vision": true
+            }
         }))
     }
 
