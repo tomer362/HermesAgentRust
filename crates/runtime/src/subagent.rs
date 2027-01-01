@@ -7,16 +7,33 @@
 //! route and persisting lineage) sit behind [`SubagentHost`] and are implemented by the
 //! tools crate so the CLI and gateway share one host.
 
+mod auto_resume;
 mod background;
+mod delivery;
 mod live_log;
+mod stall;
 
+pub use auto_resume::{
+    AUTO_RESUME_MESSAGE, AutoResumePolicy, AutoResumeReport, DEFAULT_DEADLINE_MINUTES,
+    MAX_AUTO_ATTEMPTS,
+};
 pub use background::{
     BackgroundChildActivity, BackgroundDispatchOptions, BackgroundResumeSpec, BackgroundRunRequest,
     BackgroundSubagentRegistry, BackgroundSubagentRunner, CompletionDelivery, HostBackgroundRunner,
     NoticeLifecycleDelivery, RecordingDelivery, SPAWN_PAUSED_ERROR, SubagentJournal,
     SubagentStatusRecord,
 };
+pub use delivery::{
+    DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS,
+    DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELIVERY_DELIVERED,
+    DELIVERY_DROPPED, DELIVERY_PENDING, DeliveryOutcome, SubagentCompletionRecord,
+    is_interim_delegation_event,
+};
 pub use live_log::{LiveTranscriptWriter, live_transcript_root, read_tail_path};
+pub use stall::{
+    STALE_IDLE_SECONDS, STALE_IN_TOOL_SECONDS, STALL_GRACE_SECONDS, StallConfig, StallContext,
+    StallSweepReport,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -154,6 +171,21 @@ pub trait SubagentHost: Send + Sync {
     fn set_parent_session_id(&self, _session_id: &str) {}
     /// Update the parent owner/session key used for background-process handoff targets.
     fn set_process_parent(&self, _parent_owner: &str, _parent_session_key: &str) {}
+    /// Routing key for background-delegation completion events (gateway route key or session id).
+    fn background_session_key(&self) -> Option<String> {
+        self.parent_session_id()
+    }
+    /// Whether children of this host may dispatch background delegation (set by hosts that
+    /// install a registry; used by nested orchestrators).
+    fn set_background_enabled(&self, _enabled: bool) {}
+    fn background_enabled(&self) -> bool {
+        false
+    }
+    /// Optional isolated-worktree result payload (and teardown), keyed by subagent id.
+    fn child_worktree_report(&self, _subagent_id: &str) -> Value {
+        Value::Object(Default::default())
+    }
+    fn release_child_worktree(&self, _subagent_id: &str) {}
     /// Background-process accounting attached to a finished child result before teardown.
     fn child_process_report(&self, _subagent_id: &str) -> Value {
         Value::Object(Default::default())
@@ -543,8 +575,18 @@ async fn run_one_task(
             map.insert(key.clone(), value.clone());
         }
     }
+    // Drop the child agent before finalizing the worktree: its workspace handle keeps the
+    // directory open, which prevents `git worktree remove` on Windows while the handle is live.
     drop(agent);
+    if let Some(report) = host.child_worktree_report(&subagent_id).as_object()
+        && let Some(map) = entry.as_object_mut()
+    {
+        for (key, value) in report {
+            map.insert(key.clone(), value.clone());
+        }
+    }
     host.release_child_processes(&subagent_id);
+    host.release_child_worktree(&subagent_id);
     entry
 }
 
@@ -573,6 +615,9 @@ async fn run_child_turn(
             match event {
                 TurnEvent::Usage { counts } => {
                     usage = usage.merge(counts);
+                    if let Some(activity) = activity {
+                        activity.touch();
+                    }
                 }
                 TurnEvent::ToolStarted { name, .. } => {
                     if let Some(activity) = activity {
@@ -583,14 +628,24 @@ async fn run_child_turn(
                     }
                 }
                 TurnEvent::Text { delta } => {
+                    if let Some(activity) = activity {
+                        activity.touch();
+                    }
                     if let Some(transcript) = transcript {
                         transcript.add_stream_delta(&delta);
                     }
                 }
-                TurnEvent::Reasoning { .. } => {}
-                TurnEvent::ToolFinished { .. }
-                | TurnEvent::ToolBlocked { .. }
-                | TurnEvent::Committed { .. } => {}
+                TurnEvent::Reasoning { .. } => {
+                    if let Some(activity) = activity {
+                        activity.touch();
+                    }
+                }
+                TurnEvent::ToolFinished { .. } | TurnEvent::ToolBlocked { .. } => {
+                    if let Some(activity) = activity {
+                        activity.tool_finished();
+                    }
+                }
+                TurnEvent::Committed { .. } => {}
             }
         }
         usage

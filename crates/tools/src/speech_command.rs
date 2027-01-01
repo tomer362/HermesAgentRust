@@ -15,6 +15,7 @@ use hermes_config::media::{CommandProviderConfig, SttConfig};
 
 use crate::command_runner::{CommandError, CommandRunner, child_env};
 use crate::media;
+use crate::speech_audio::SttAudioProcessor;
 
 pub const DEFAULT_COMMAND_TTS_TIMEOUT_SECONDS: f64 = 120.0;
 pub const DEFAULT_COMMAND_TTS_OUTPUT_FORMAT: &str = "mp3";
@@ -341,6 +342,7 @@ pub async fn synthesize_command_tts(
 #[allow(clippy::too_many_arguments)]
 pub async fn transcribe_command_stt(
     runner: &dyn CommandRunner,
+    audio_processor: &dyn SttAudioProcessor,
     profile: &Path,
     provider_name: &str,
     config: &CommandProviderConfig,
@@ -370,6 +372,25 @@ pub async fn transcribe_command_stt(
         .or_else(|| config.model.clone())
         .unwrap_or_default();
     let temp = tempfile::tempdir().map_err(|error| format!("command tempdir failed: {error}"))?;
+    let normalized_input;
+    let input_path = if config.normalize {
+        match audio_processor
+            .transcode_to_m4a(runner, profile, input_path, temp.path())
+            .await
+        {
+            Ok(converted) => {
+                normalized_input = converted;
+                normalized_input.as_path()
+            }
+            Err(error) => {
+                return Err(format!(
+                    "stt.providers.{provider_name}.normalize: true but the audio could not be normalized for the command provider: {error}"
+                ));
+            }
+        }
+    } else {
+        input_path
+    };
     let output_path = temp.path().join(format!("transcript.{output_format}"));
     let mut placeholders: BTreeMap<&str, String> = BTreeMap::new();
     placeholders.insert("input_path", input_path.display().to_string());

@@ -107,7 +107,13 @@ pub fn read_identity_text(root: &Path, file: &str) -> Result<Option<String>> {
     );
     let content =
         String::from_utf8(bytes).with_context(|| format!("profile {file} is not valid UTF-8"))?;
-    Ok(Some(content))
+    // Upstream reads with `encoding="utf-8-sig"`: a leading UTF-8 BOM is framing, not content.
+    Ok(Some(
+        content
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&content)
+            .to_owned(),
+    ))
 }
 
 /// Atomically replace `SOUL.md` or `AGENTS.md`, preserving an existing file's mode
@@ -540,4 +546,18 @@ fn write_config(root: &Path, lines: &[String]) -> Result<()> {
         .map_err(|error| error.error)
         .context("replace profile config")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_text_strips_utf8_bom_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(SOUL_FILE), b"\xef\xbb\xbfYou are worker.").unwrap();
+        let content = read_identity_text(root, SOUL_FILE).unwrap().unwrap();
+        assert_eq!(content, "You are worker.");
+    }
 }

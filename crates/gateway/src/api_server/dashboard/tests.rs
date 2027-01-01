@@ -75,6 +75,7 @@ pub(super) fn test_state(
         responses: Arc::new(SqliteResponseStore::open(root.to_path_buf()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
+        subagents: Arc::new(super::super::GatewaySubagents::new(root)),
         reviews: Arc::default(),
         memory_sessions: Arc::default(),
         dashboard,

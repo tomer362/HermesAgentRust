@@ -27,6 +27,9 @@ use hermes_providers::ChatModel;
 use hermes_providers::prompt_cache_lifecycle::ClockStore as _;
 use hermes_providers::{ApiMode, auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
+use hermes_runtime::subagent::{
+    AutoResumePolicy, BackgroundSubagentRegistry, BackgroundSubagentRunner, HostBackgroundRunner,
+};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn, run_turn_steered,
@@ -282,6 +285,48 @@ fn iso_now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Shared background-delegation registry + host runner for one gateway profile.
+pub(crate) struct GatewaySubagents {
+    registry: Arc<BackgroundSubagentRegistry>,
+    runner: Arc<HostBackgroundRunner>,
+}
+
+impl GatewaySubagents {
+    pub(crate) fn new(profile_root: &Path) -> Self {
+        let policy = profiles::read_config(profile_root)
+            .ok()
+            .and_then(|source| {
+                hermes_config::delegation::DelegationConfig::parse_for_profile(
+                    profile_root,
+                    &source,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        let runner = Arc::new(HostBackgroundRunner::unbound());
+        let registry = Arc::new(
+            BackgroundSubagentRegistry::new(
+                Arc::clone(&runner) as Arc<dyn BackgroundSubagentRunner>,
+                Arc::new(hermes_runtime::clock::SystemClock),
+                profile_root.to_path_buf(),
+            )
+            .with_journal(Arc::new(hermes_sqlite::SqliteSubagentJournal::new(
+                profile_root.to_path_buf(),
+            )))
+            .with_auto_resume_policy(AutoResumePolicy {
+                enabled: policy.auto_resume,
+                deadline_seconds: policy.auto_resume_deadline_minutes * 60.0,
+                ..AutoResumePolicy::default()
+            }),
+        );
+        Self { registry, runner }
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<BackgroundSubagentRegistry> {
+        &self.registry
+    }
+}
+
 #[derive(Clone)]
 struct GatewayState {
     api_key: Arc<str>,
@@ -310,6 +355,8 @@ struct GatewayState {
     /// Terminal background processes, alive across requests and scoped per session. Killed on
     /// shutdown (and when the last state clone drops).
     processes: Arc<hermes_tools::terminal::background::Registry>,
+    /// Shared background-subagent registry (`delegate_task(background=true)` + RPC/HTTP controls).
+    subagents: Arc<GatewaySubagents>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
     /// Per-session external memory-provider managers parked across turns.
@@ -351,6 +398,7 @@ impl GatewayState {
             &profile_root,
         ));
         processes.set_async_notifications(true);
+        let subagents = Arc::new(GatewaySubagents::new(&profile_root));
         if profile_root.join("sessions.sqlite3").exists() {
             let _ = hermes_sqlite::begin_runtime_epoch(
                 &profile_root,
@@ -390,6 +438,7 @@ impl GatewayState {
             ),
             response_locks: Arc::default(),
             processes,
+            subagents,
             reviews: Arc::default(),
             memory_sessions,
             dashboard,
@@ -889,7 +938,7 @@ async fn chat_completions(
             run_id: completion_id.clone(),
             events,
         };
-        return match prepare_gateway_turn(
+        return match prepare_gateway_turn_with_surfaces(
             &state.profile_root,
             &state.processes,
             &state.reviews,
@@ -899,6 +948,10 @@ async fn chat_completions(
             &turn,
             API_SERVER_PLATFORM,
             None,
+            TurnSurfaces {
+                subagents: Some(Arc::clone(&state.subagents)),
+                ..TurnSurfaces::default()
+            },
         )
         .await
         {
@@ -932,19 +985,25 @@ async fn chat_completions(
     let processes = Arc::clone(&state.processes);
     let reviews = Arc::clone(&state.reviews);
     let memory = state.memory_turn_context();
+    let subagents = Arc::clone(&state.subagents);
     let owned_turn = turn.clone();
     let compute = async move {
         let _slot = slot;
-        let (session_id, answer, usage, reasoning) = run_gateway_turn_with_route(
-            &root,
-            &processes,
-            &reviews,
-            memory,
-            &owned_turn,
-            session_id,
-            None,
-        )
-        .await?;
+        let (session_id, answer, usage, _served_model, reasoning) =
+            run_gateway_turn_with_route_surfaces(
+                &root,
+                &processes,
+                &reviews,
+                memory,
+                &owned_turn,
+                session_id,
+                None,
+                TurnSurfaces {
+                    subagents: Some(subagents),
+                    ..TurnSurfaces::default()
+                },
+            )
+            .await?;
         Ok(CompletedTurn {
             session_id,
             answer,
@@ -1344,6 +1403,8 @@ struct TurnSurfaces {
     process_session_key: Option<String>,
     /// Shared profile plugin/shell-hook runtime for messaging turns (loaded once per runner).
     plugin_runtime: Option<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
+    /// Shared background-subagent registry for `background=true` delegation and notice draining.
+    subagents: Option<Arc<GatewaySubagents>>,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1643,33 +1704,6 @@ pub(crate) struct TurnRoute {
     pub reasoning: Option<hermes_config::model::ReasoningConfig>,
     /// Per-request service tier (`model_options.service_tier` / `fast`).
     pub service_tier: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn prepare_gateway_turn(
-    profile_root: &Path,
-    processes: &hermes_tools::terminal::background::Registry,
-    reviews: &GatewayReviews,
-    memory: MemoryTurnContext,
-    requested_session: RequestedSession,
-    stream: Option<StreamSetup>,
-    turn: &ChatTurn,
-    platform: &str,
-    turn_route: Option<&TurnRoute>,
-) -> Result<PreparedGatewayTurn> {
-    prepare_gateway_turn_with_surfaces(
-        profile_root,
-        processes,
-        reviews,
-        memory,
-        requested_session,
-        stream,
-        turn,
-        platform,
-        turn_route,
-        TurnSurfaces::default(),
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1991,29 +2025,36 @@ async fn prepare_gateway_turn_with_surfaces(
         .as_ref()
         .map(|route| route.key.clone())
         .filter(|key| !key.is_empty());
-    let gateway_host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
-        hermes_tools::delegation::DelegationHostOptions {
-            profile: profile_root.to_path_buf(),
-            workspace_root: tools.workspace_root().map(PathBuf::from),
-            workspace_state: profile_root.to_path_buf(),
-            toolsets: tools.selected_toolsets(),
-            mcp_tools: tools.mcp_tools(),
-            depth: 0,
-            parent_session_id: Some(session_id.clone()),
-            parent_model: model_name.clone(),
-            parent_provider: provider_name.clone(),
-            parent_base_url: base_url.clone(),
-            parent_mode: mode,
-            parent_api_key: host_api_key.clone(),
-            fixture: None,
-            compaction: Some(compaction.clone()),
-            approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
-            process_registry: Some(process_view.clone()),
-        },
-    ));
+    let gateway_host: std::sync::Arc<dyn hermes_runtime::subagent::SubagentHost> =
+        std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
+            hermes_tools::delegation::DelegationHostOptions {
+                profile: profile_root.to_path_buf(),
+                workspace_root: tools.workspace_root().map(PathBuf::from),
+                workspace_state: profile_root.to_path_buf(),
+                toolsets: tools.selected_toolsets(),
+                mcp_tools: tools.mcp_tools(),
+                depth: 0,
+                parent_session_id: Some(session_id.clone()),
+                parent_model: model_name.clone(),
+                parent_provider: provider_name.clone(),
+                parent_base_url: base_url.clone(),
+                parent_mode: mode,
+                parent_api_key: host_api_key.clone(),
+                fixture: None,
+                compaction: Some(compaction.clone()),
+                approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
+                process_registry: Some(process_view.clone()),
+            },
+        ));
+    if let Some(subagents) = surfaces.subagents.as_ref() {
+        subagents.runner.set_host(Arc::clone(&gateway_host));
+    }
     let mut tools = tools
         .with_process_registry(process_view)
-        .with_delegation_host(gateway_host);
+        .with_delegation_host(Arc::clone(&gateway_host));
+    if let Some(subagents) = surfaces.subagents.as_ref() {
+        tools = tools.with_subagent_registry(Arc::clone(subagents.registry()));
+    }
     if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
         profile_root,
         &tools_source,
@@ -2277,11 +2318,29 @@ async fn prepare_gateway_turn_with_surfaces(
         Some(platform),
         notifier,
     ));
-    let pending_notices = processes
+    let mut pending_notices: Vec<String> = processes
         .drain_for_turn(&process_session_key, false)
         .into_iter()
         .map(|(_, text)| text)
         .collect();
+    if let Some(subagents) = surfaces.subagents.as_ref() {
+        pending_notices.extend(
+            subagents
+                .registry()
+                .drain_session_notices(&session_id)
+                .into_iter()
+                .map(|(_, text)| text),
+        );
+        if process_session_key != session_id {
+            pending_notices.extend(
+                subagents
+                    .registry()
+                    .drain_session_notices(&process_session_key)
+                    .into_iter()
+                    .map(|(_, text)| text),
+            );
+        }
+    }
     Ok(PreparedGatewayTurn {
         session_id: session.id().to_string(),
         session: ClientHistory {
@@ -2314,30 +2373,6 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
     };
     let trimmed = combined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-async fn run_gateway_turn_with_route(
-    profile_root: &Path,
-    processes: &hermes_tools::terminal::background::Registry,
-    reviews: &GatewayReviews,
-    memory: MemoryTurnContext,
-    turn: &ChatTurn,
-    requested_session: RequestedSession,
-    turn_route: Option<&TurnRoute>,
-) -> Result<(String, String, TokenUsage, String)> {
-    let (session_id, answer, usage, _served_model, reasoning) =
-        run_gateway_turn_with_route_surfaces(
-            profile_root,
-            processes,
-            reviews,
-            memory,
-            turn,
-            requested_session,
-            turn_route,
-            TurnSurfaces::default(),
-        )
-        .await?;
-    Ok((session_id, answer, usage, reasoning))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2435,6 +2470,8 @@ const INTERRUPTED_TOOL_NOTE: &str =
 pub struct AgentTurnRunner {
     profile_root: PathBuf,
     processes: Arc<hermes_tools::terminal::background::Registry>,
+    /// Shared background-subagent registry for messaging turns (`background=true` delegation).
+    subagents: Arc<GatewaySubagents>,
     reviews: Arc<GatewayReviews>,
     memory_sessions: Arc<memory_sessions::ApiServerMemorySessions>,
     memory_registry: hermes_tools::memory_provider::MemoryProviderRegistry,
@@ -2450,9 +2487,11 @@ impl AgentTurnRunner {
         let memory_sessions = Arc::new(memory_sessions::ApiServerMemorySessions::from_profile(
             &profile_root,
         ));
+        let subagents = Arc::new(GatewaySubagents::new(&profile_root));
         Self {
             profile_root,
             processes: Arc::new(processes),
+            subagents,
             reviews: Arc::default(),
             memory_sessions,
             memory_registry: Default::default(),
@@ -2569,6 +2608,7 @@ impl AgentTurnRunner {
             bot_mode: Some(Arc::clone(&self.bot_mode)),
             process_session_key: Some(process_session_key),
             plugin_runtime: Some(self.hook_runtime().await),
+            subagents: Some(Arc::clone(&self.subagents)),
         };
         let turn_route = request.model_override.as_ref().map(|override_| TurnRoute {
             model: override_.model.clone(),
@@ -2636,16 +2676,27 @@ impl crate::router::TurnRunner for AgentTurnRunner {
     }
 
     fn drain_turn_notifications(&self, session_key: &str) -> Vec<String> {
-        self.processes
+        let mut texts: Vec<String> = self
+            .processes
             .drain_for_turn(session_key, false)
             .into_iter()
             .map(|(_, text)| text)
-            .collect()
+            .collect();
+        texts.extend(
+            self.subagents
+                .registry()
+                .drain_session_notices(session_key)
+                .into_iter()
+                .map(|(_, text)| text),
+        );
+        texts
     }
 
     fn tick_background(&self) {
         self.processes.refresh_detached();
         self.processes.heartbeat_tick();
+        self.subagents.registry().sweep_stalled();
+        self.subagents.registry().auto_resume_tick();
     }
 
     async fn invoke_hook(&self, name: &str, payload: serde_json::Value) -> Vec<serde_json::Value> {
@@ -3494,6 +3545,7 @@ mod tests {
             bot_mode: None,
             process_session_key: None,
             plugin_runtime: None,
+            subagents: None,
         };
         let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
         assert!(tools.has_tool("clarify"));
@@ -3866,5 +3918,65 @@ def register(ctx):
         if let Some(host) = prepared._plugin_host {
             host.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_prepare_turn_installs_shared_background_subagent_registry() {
+        use hermes_runtime::ToolDispatcher as _;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  provider: custom\n  base_url: http://127.0.0.1:1/v1\n  default: test-model\nplatform_toolsets:\n  api_server: [delegation]\n",
+        )
+        .unwrap();
+        let processes = hermes_tools::terminal::background::Registry::for_profile(&root);
+        let reviews = super::GatewayReviews::default();
+        let memory = super::MemoryTurnContext {
+            sessions: None,
+            registry: None,
+        };
+        let turn = super::messages::ChatTurn {
+            system_prompt: None,
+            history: Vec::new(),
+            user_message: "hello".to_owned(),
+            first_user: "hello".to_owned(),
+        };
+        let subagents = Arc::new(super::GatewaySubagents::new(&root));
+        let prepared = super::prepare_gateway_turn_with_surfaces(
+            &root,
+            &processes,
+            &reviews,
+            memory,
+            super::RequestedSession::Implicit(hermes_contracts::SessionId::new_interactive()),
+            None,
+            &turn,
+            "api_server",
+            None,
+            super::TurnSurfaces {
+                subagents: Some(subagents),
+                ..super::TurnSurfaces::default()
+            },
+        )
+        .await
+        .expect("prepare gateway turn");
+        let listed = prepared
+            .tools
+            .inner
+            .invoke(
+                &hermes_contracts::ToolCall {
+                    id: "list-bg".to_owned(),
+                    name: "delegate_task".to_owned(),
+                    arguments: serde_json::json!({"action": "list"}),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(value["action"], serde_json::json!("list"));
+        assert_eq!(value["count"], serde_json::json!(0));
+        assert!(value.get("error").is_none(), "{listed}");
     }
 }
