@@ -1506,6 +1506,20 @@ fn gateway_tools(
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    // Credential-gated core defaults: x_search lights up when xAI credentials resolve, and
+    // connections when connectors are enabled with a Nous gateway bearer.
+    if enabled("x_search")
+        && !toolsets.contains(&Toolset::X_SEARCH)
+        && hermes_tools::x_search::XSearch::credentials_present(profile_root)
+    {
+        toolsets.push(Toolset::X_SEARCH);
+    }
+    if enabled("connections")
+        && !toolsets.contains(&Toolset::CONNECTIONS)
+        && hermes_tools::hosted_connectors::connections_available(profile_root)
+    {
+        toolsets.push(Toolset::CONNECTIONS);
+    }
     if explicitly("search") {
         toolsets.push(Toolset::SEARCH);
     }
@@ -1542,6 +1556,18 @@ fn gateway_tools(
             toolsets.push(Toolset::CODE_EXECUTION);
         }
     }
+    // Session-source surface folding and platform-gated toolset drops (desktop/TUI client
+    // toolsets, onboarding/catalog only on desktop sessions).
+    let names: Vec<String> = toolsets
+        .iter()
+        .map(|toolset| toolset.name().to_owned())
+        .collect();
+    let names =
+        hermes_tools::toolset_scope::apply_session_toolset_folds(names, platform, &disabled, false);
+    toolsets = names
+        .into_iter()
+        .filter_map(|name| Toolset::from_name(&name))
+        .collect();
     if let Some(names) = &selected {
         let names: Vec<String> = names
             .iter()
@@ -1552,6 +1578,9 @@ fn gateway_tools(
     }
     let mut tools = Tools::new(false, &toolsets, workspace, profile_root)
         .with_project_cwd(surfaces.project_cwd.clone())
+        .with_hosted_connectors(Arc::new(
+            hermes_tools::hosted_connectors::PortalHostedConnectors::from_profile(profile_root),
+        ))
         .on_unattended_platform();
     if let Some(capture) = surfaces.secret_capture.clone() {
         tools = tools.with_skill_secret_capture(capture);

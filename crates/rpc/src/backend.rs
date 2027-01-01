@@ -32,7 +32,6 @@ use hermes_runtime::{
 };
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
-use hermes_tools::dispatcher::platform_default_toolsets;
 use hermes_tools::edit_approval::{EditApprovalPolicy, EditProposal};
 use hermes_tools::terminal::background::Registry as ProcessRegistry;
 use hermes_tools::workspace::Workspace;
@@ -1162,8 +1161,12 @@ impl ProfileBackend {
             let _ = session.set_title(title.to_owned()).await;
         }
 
-        let mut toolsets = platform_default_toolsets(&raw_config, &self.platform)
-            .context("resolve platform toolsets")?;
+        let mut toolsets = hermes_tools::dispatcher::platform_default_toolsets_for_profile(
+            Some(&root),
+            &raw_config,
+            &self.platform,
+        )
+        .context("resolve platform toolsets")?;
         let selected = hermes_config::toolsets::platform_toolsets(&raw_config, &self.platform)
             .context("read platform toolsets")?;
         let disabled = hermes_tools::toolset_scope::DisabledToolsets::load(&raw_config);
@@ -1176,6 +1179,28 @@ impl ProfileBackend {
                     })
                 })
         };
+        // Session-source folding: desktop/TUI client surface toolsets, onboarding-chat fold-in
+        // when the session has a run record, and platform-gated drops for non-desktop sessions.
+        let session_source = if request.source.trim().is_empty() {
+            self.platform.as_str()
+        } else {
+            request.source.trim()
+        };
+        let has_onboarding_record =
+            hermes_tools::setup_beat::load_record(&root, request.session_id.as_str()).is_some();
+        let folded = hermes_tools::toolset_scope::apply_session_toolset_folds(
+            toolsets
+                .iter()
+                .map(|toolset| toolset.name().to_owned())
+                .collect(),
+            session_source,
+            &disabled,
+            has_onboarding_record,
+        );
+        toolsets = folded
+            .into_iter()
+            .filter_map(|name| Toolset::from_name(&name))
+            .collect();
         let wants_workspace = enabled("file") || enabled("terminal") || enabled("code_execution");
         let workspace = wants_workspace
             .then(|| Workspace::open(Path::new(&request.cwd), &root).ok())
@@ -1211,7 +1236,10 @@ impl ProfileBackend {
         let project_cwd = (!request.cwd.trim().is_empty()).then(|| PathBuf::from(&request.cwd));
         let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_project_cwd(project_cwd)
-            .with_mcp_tools(mcp.tools);
+            .with_mcp_tools(mcp.tools)
+            .with_hosted_connectors(Arc::new(
+                hermes_tools::hosted_connectors::PortalHostedConnectors::from_profile(&root),
+            ));
         if let Some(prompt) = request.prompts.as_ref() {
             tools =
                 tools.with_skill_secret_capture(prompt_secret_capture(&root, Arc::clone(prompt)));
