@@ -134,6 +134,29 @@ pub fn cron_run_history(
     Ok(records)
 }
 
+/// Whether *job_id* currently holds a durable in-flight claim in the profile's
+/// `sessions.sqlite3` (`cron_claims`). Missing stores/tables answer false.
+pub fn cron_claim_exists(root: &Path, job_id: &str) -> Result<bool, AdapterError> {
+    let db_path = root.join("sessions.sqlite3");
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let connection: Connection = crate::connect_existing(&db_path)?;
+    let has_table = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cron_claims')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cron_claims WHERE job_id = ?1)",
+        [job_id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 /// Cancel one job's outstanding durable claim, recording a terminal `cancelled` outcome and the
 /// operator reason (`SqliteCronClaims::cancel`, upstream `cron.cancellation.cancel_run`). Returns
 /// the fenced claim token when a claim was released; never creates the store or claim tables.

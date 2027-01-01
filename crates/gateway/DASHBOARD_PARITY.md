@@ -317,7 +317,10 @@ with `include_str!`; CI needs no Node toolchain.
   `GET/PUT/DELETE /api/cron/jobs/{job_id}`, `GET /api/cron/jobs/{job_id}/runs`,
   `POST /api/cron/jobs/{job_id}/{pause,resume,trigger,cancel}`, `GET
   /api/cron/delivery-targets`, `GET /api/cron/blueprints` and `POST
-  /api/cron/blueprints/instantiate`. `GET /api/cron/jobs` defaults to
+  /api/cron/blueprints/instantiate`; slice 6 adds paused-trigger resume, live-claim 409
+  conflict refusal and occurrence-reconciled run history (ledger outcomes/cancellation
+  reasons folded into cron sessions, output docs paired with attempts, metadata rows for
+  terminal attempts). `GET /api/cron/jobs` defaults to
   `profile=all` and aggregates/dedupes across local profiles (default wins);
   item routes honor an explicit profile hint and locate the owning profile,
   annotating rows with `profile`/`profile_name`/`hermes_home`/
@@ -381,7 +384,7 @@ with `include_str!`; CI needs no Node toolchain.
   without retargeting the running listener; `PATCH /api/profiles/{name}` renames
   a named profile (stops its gateway, retargets active, refuses collisions and
   the served profile) or sets `display_name` for `default`; `GET/PUT /api/profiles/{name}/soul`
-  reads/writes SOUL.md atomically (preserving mode); `PUT /api/profiles/{name}/description`
+  reads/writes SOUL.md atomically (preserving mode, stripping a UTF-8 BOM on read); `PUT /api/profiles/{name}/description`
   writes user-authored metadata; `POST /api/profiles/{name}/export`,
   `POST /api/profiles/import` and `GET /api/profiles/{name}/desktop-overlay`
   round-trip portable archives (credential exclusion + scrub, staged safe
@@ -485,8 +488,12 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   allowlisted image CDNs (`fal.*`, `storage.googleapis.com`) through an injectable
   `MediaProxyFetcher` seam with redirect allowlist and 25 MiB cap. No SSH workspace,
   Docker/session sandbox translation, live-SQLite 409 admission, browser-credential
-  ticket generations or multi-range responses; see
-  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md`.
+  ticket generations or multi-range responses; slice 6 adds session-bound `/api/fs/*`
+  relative paths, read-data-url ETag/`304` validators, single-range `/api/fs/download`,
+  managed text charset headers, expanded credential-store denylist + symlink-chain/NT-namespace
+  write guards, `*.fal.run` media-proxy allowlisting and clipboard-upload deleted-profile
+  cleanup; see `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE4_PARITY.md` and
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`.
 
 ## Explicit gaps / bounded behavior
 
@@ -686,7 +693,8 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   Slice 5 ports `/fonts/`, `/fonts-terminal/` and `/ds-assets/` static serving (configured
   web-dist roots, containment + MIME allowlist), active-user-theme bootstrap CSS injection into
   the embedded page, and SPA/API fallback routing; see
-  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`.
+  `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`. Slice 6 deepens the
+  files/fs/cron/profile surface; see `docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`.
 - **Other web routers**: the bounded admin-routers slice ports machine-level UI
   preferences, shared-metrics consent, delegation routing, desktop-plugin
   root/list/read/reconcile, safe host-local `/api/fs/*` routes and clipboard image upload,
@@ -784,4 +792,8 @@ streaming audio WebSockets) in `docs/parity/DASHBOARD_RUNTIME_DEPTH2_PARITY.md`,
 remaining-routers slice 5 (static web assets + theme bootstrap + SPA/API fallback, cron live
 cancellation + output-doc/session run reconciliation, memory/model/custom-endpoint profile
 scoping, built-in media model catalogs, profile describe-auto seam + export extra files) in
-`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`.
+`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE5_PARITY.md`, and slice 6 (session-bound fs
+paths, read-data-url ETag 304, fs download ranges, credential-store/link-chain/namespace
+write guards, media-proxy `*.fal.run`, cron trigger force/live-claim 409 + ledger/doc/session
+run reconciliation, profile SOUL BOM stripping) in
+`docs/parity/DASHBOARD_REMAINING_ROUTERS_SLICE6_PARITY.md`.
