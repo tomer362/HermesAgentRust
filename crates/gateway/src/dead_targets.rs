@@ -235,6 +235,28 @@ impl DeadTargetRegistry {
     }
 }
 
+/// Record one send outcome against the registry: a success clears a prior dead flag; a whole-chat
+/// `forbidden`/chat-level `not_found` error marks the target dead (upstream `record_send_outcome`).
+pub fn record_send_outcome(
+    registry: &DeadTargetRegistry,
+    platform: &str,
+    chat_id: &str,
+    error: Option<&str>,
+) {
+    if error.is_none() {
+        registry.clear(platform, Some(chat_id));
+        return;
+    }
+    let detail = error.unwrap_or_default();
+    if let Some(kind) = crate::delivery::classify_dead_error(detail) {
+        registry.mark_dead(
+            platform,
+            Some(chat_id),
+            &format!("{kind}: {}", detail.chars().take(120).collect::<String>()),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

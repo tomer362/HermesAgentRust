@@ -1405,6 +1405,10 @@ struct TurnSurfaces {
     plugin_runtime: Option<Arc<hermes_tools::plugins::ProfileHookRuntime>>,
     /// Shared background-subagent registry for `background=true` delegation and notice draining.
     subagents: Option<Arc<GatewaySubagents>>,
+    /// Session/workspace working directory pinned for project-local skill discovery.
+    project_cwd: Option<PathBuf>,
+    /// Interactive secret-prompt callback; headless surfaces leave this `None` (fail closed).
+    secret_capture: Option<hermes_tools::skills_readiness::SecretCapture>,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1508,10 +1512,14 @@ fn gateway_tools(
     // other toolsets stay available.
     let terminal = explicitly("terminal");
     let code_execution = explicitly("code_execution");
+    let workspace_dir = surfaces
+        .project_cwd
+        .clone()
+        .or_else(|| env::current_dir().ok());
     let workspace = if enabled("file") || terminal || code_execution {
-        env::current_dir()
-            .ok()
-            .and_then(|dir| Workspace::open(&dir, profile_root).ok())
+        workspace_dir
+            .as_deref()
+            .and_then(|dir| Workspace::open(dir, profile_root).ok())
     } else {
         None
     };
@@ -1534,7 +1542,13 @@ fn gateway_tools(
             .collect();
         warn_ignored_toolsets(platform, &ignored_toolsets(&names, &toolsets, source));
     }
-    Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
+    let mut tools = Tools::new(false, &toolsets, workspace, profile_root)
+        .with_project_cwd(surfaces.project_cwd.clone())
+        .on_unattended_platform();
+    if let Some(capture) = surfaces.secret_capture.clone() {
+        tools = tools.with_skill_secret_capture(capture);
+    }
+    Ok(tools)
 }
 
 /// Configured names that add nothing to a gateway turn, each with the reason.
@@ -1720,6 +1734,18 @@ async fn prepare_gateway_turn_with_surfaces(
     surfaces: TurnSurfaces,
 ) -> Result<PreparedGatewayTurn> {
     let mut surfaces = surfaces;
+    if surfaces.project_cwd.is_none() {
+        let requested_id = match &requested_session {
+            RequestedSession::Explicit(id)
+            | RequestedSession::Implicit(id)
+            | RequestedSession::Named(id) => id.as_str(),
+        };
+        if let Ok(Some(cwd)) = hermes_sqlite::session_stored_cwd(profile_root, requested_id)
+            && !cwd.trim().is_empty()
+        {
+            surfaces.project_cwd = Some(PathBuf::from(cwd));
+        }
+    }
     let streaming = stream.is_some();
     let approval_timeout = if streaming || surfaces.approval.is_some() {
         Some(hermes_tools::write_file::prompt_timeout(profile_root.to_path_buf()).await)
@@ -2609,6 +2635,7 @@ impl AgentTurnRunner {
             process_session_key: Some(process_session_key),
             plugin_runtime: Some(self.hook_runtime().await),
             subagents: Some(Arc::clone(&self.subagents)),
+            ..TurnSurfaces::default()
         };
         let turn_route = request.model_override.as_ref().map(|override_| TurnRoute {
             model: override_.model.clone(),
@@ -3546,6 +3573,7 @@ mod tests {
             process_session_key: None,
             plugin_runtime: None,
             subagents: None,
+            ..TurnSurfaces::default()
         };
         let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
         assert!(tools.has_tool("clarify"));
@@ -3978,5 +4006,56 @@ def register(ctx):
         assert_eq!(value["action"], serde_json::json!("list"));
         assert_eq!(value["count"], serde_json::json!(0));
         assert!(value.get("error").is_none(), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn gateway_tools_pin_project_cwd_and_expose_project_skill_body() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let repo = temporary.path().join("repo");
+        std::fs::create_dir_all(profile.join("skills")).unwrap();
+        std::fs::write(profile.join("config.yaml"), "{}\n").unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".hermes/skills/demo")).unwrap();
+        std::fs::write(
+            repo.join(".hermes/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: repo demo\n---\n# Demo\nProject body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!(
+                "skills:\n  trusted_project_dirs:\n    - {}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let surfaces = TurnSurfaces {
+            project_cwd: Some(repo.clone()),
+            ..TurnSurfaces::default()
+        };
+        let tools = super::gateway_tools(&profile, "", "api_server", &surfaces).unwrap();
+        assert_eq!(tools.project_cwd(), Some(repo.as_path()));
+        let rendered = hermes_runtime::ToolDispatcher::invoke(
+            &tools,
+            &hermes_contracts::ToolCall {
+                id: "view".to_owned(),
+                name: "skill_view".to_owned(),
+                arguments: serde_json::json!({"name": "demo"}),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert!(
+            parsed["content"]
+                .as_str()
+                .unwrap()
+                .contains("Project body."),
+            "{rendered}"
+        );
+        // Headless surfaces keep the secret capture unset (fail closed).
+        assert!(tools.skill_secret_capture().is_none());
     }
 }

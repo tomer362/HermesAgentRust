@@ -4,12 +4,12 @@
 //! Every network call goes through [`GuardedClient`] (SSRF/policy checks on each hop, credential
 //! containment); no real network is used by tests, which inject a fake or loopback client.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -1922,11 +1922,20 @@ impl SkillsShSource {
 
 // ── ClawHub ──────────────────────────────────────────────────────────────────────────────────
 
+/// Default wall-clock budget for an interactive ClawHub full-catalog walk (`max_items > 0`).
+/// The offline index builder (`max_items == 0`) walks unbounded so the catalog cache stays complete.
+pub const CLAWHUB_CATALOG_WALK_BUDGET: Duration = Duration::from_secs(12);
+/// Default worker cap for ClawHub owner enrichment (`ClawHubSource::enrich_owners`).
+pub const CLAWHUB_OWNER_ENRICH_WORKERS: usize = 30;
+
 pub struct ClawHubSource {
     client: HubClient,
     base_url: String,
     cache: Option<IndexCache>,
     sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    now: Arc<dyn Fn() -> f64 + Send + Sync>,
+    catalog_budget: Duration,
+    owner_workers: usize,
 }
 
 fn stable_cache_hash(text: &str) -> String {
@@ -2012,6 +2021,14 @@ impl ClawHubSource {
             base_url: base_url.trim_end_matches('/').to_owned(),
             cache: None,
             sleep: Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            now: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs_f64())
+                    .unwrap_or(0.0)
+            }),
+            catalog_budget: CLAWHUB_CATALOG_WALK_BUDGET,
+            owner_workers: CLAWHUB_OWNER_ENRICH_WORKERS,
         }
     }
 
@@ -2026,6 +2043,36 @@ impl ClawHubSource {
     pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
         self.sleep = Arc::new(sleep);
         self
+    }
+
+    /// Replace the wall-clock source (epoch seconds) used by catalog-budget and owner-enrichment
+    /// deadlines (tests inject a deterministic fake clock).
+    #[must_use]
+    pub fn with_now(mut self, now: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
+        self
+    }
+
+    /// Override the interactive full-catalog walk budget (default 12s).
+    #[must_use]
+    pub fn with_catalog_budget(mut self, budget: Duration) -> Self {
+        self.catalog_budget = budget;
+        self
+    }
+
+    /// Override the owner-enrichment worker cap (default 30; clamped to at least 1).
+    #[must_use]
+    pub fn with_owner_workers(mut self, workers: usize) -> Self {
+        self.owner_workers = workers.max(1);
+        self
+    }
+
+    fn now_secs(&self) -> f64 {
+        (self.now)()
+    }
+
+    fn budget_expired(&self, deadline: Option<f64>) -> bool {
+        deadline.is_some_and(|deadline| self.now_secs() >= deadline)
     }
 
     fn sleep_for(&self, delay: Duration) {
@@ -2508,14 +2555,14 @@ impl ClawHubSource {
         None
     }
 
-    /// Best-effort owner enrichment for listing rows missing `extra.owner`. Aborts after 50
-    /// consecutive failed lookups (systemic outage) and honors an optional wall-clock budget;
-    /// partial results are kept in place. Returns the number of rows enriched.
+    /// Best-effort owner enrichment for listing rows missing `extra.owner`. Bounded worker pool
+    /// (`owner_workers`, default 30) with at most `workers` lookups in flight; aborts dispatching
+    /// after 50 consecutive failed lookups (systemic outage) and honors an optional wall-clock
+    /// budget (no new lookup starts after the deadline, an in-flight result that arrives past it
+    /// is dropped). Partial results are kept in place. Returns the number of rows enriched.
     pub fn enrich_owners(&self, skills: &mut [SkillMeta], budget: Option<Duration>) -> usize {
-        let deadline = budget.map(|limit| Instant::now() + limit);
-        let mut enriched = 0usize;
-        let mut consecutive_failures = 0usize;
-        for meta in skills.iter_mut() {
+        let mut queue: VecDeque<(usize, String)> = VecDeque::new();
+        for (index, meta) in skills.iter().enumerate() {
             if meta.source != "clawhub"
                 || meta
                     .extra
@@ -2525,26 +2572,96 @@ impl ClawHubSource {
             {
                 continue;
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
+            if let Some((slug, _)) = Self::parse_identifier(&meta.identifier) {
+                queue.push_back((index, slug));
             }
-            let Some((slug, _)) = Self::parse_identifier(&meta.identifier) else {
-                continue;
-            };
-            match self.fetch_owner_handle(&slug) {
-                Some(handle) => {
-                    consecutive_failures = 0;
-                    meta.extra.insert("owner".into(), json!(handle));
-                    enriched += 1;
-                }
-                None => {
-                    consecutive_failures += 1;
-                    if consecutive_failures >= 50 {
+        }
+        if queue.is_empty() {
+            return 0;
+        }
+        let deadline = budget.map(|limit| self.now_secs() + limit.as_secs_f64());
+        if self.budget_expired(deadline) {
+            return 0;
+        }
+        let workers = self.owner_workers.clamp(1, queue.len());
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, usize, Option<String>)>();
+        let mut enriched = 0usize;
+        let mut consecutive_failures = 0usize;
+        std::thread::scope(|scope| {
+            let mut task_senders = Vec::with_capacity(workers);
+            for slot in 0..workers {
+                let (task_tx, task_rx) = std::sync::mpsc::channel::<(usize, String)>();
+                task_senders.push(task_tx);
+                let result_tx = result_tx.clone();
+                scope.spawn(move || {
+                    while let Ok((index, slug)) = task_rx.recv() {
+                        let handle = self.fetch_owner_handle(&slug);
+                        if result_tx.send((slot, index, handle)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(result_tx);
+            let mut busy = vec![false; workers];
+            let mut in_flight = 0usize;
+            let mut fill = |busy: &mut [bool], in_flight: &mut usize| {
+                while *in_flight < workers {
+                    if self.budget_expired(deadline) {
+                        break;
+                    }
+                    let Some(slot) = busy.iter().position(|occupied| !occupied) else {
+                        break;
+                    };
+                    let Some(task) = queue.pop_front() else {
+                        break;
+                    };
+                    if task_senders[slot].send(task).is_ok() {
+                        busy[slot] = true;
+                        *in_flight += 1;
+                    } else {
                         break;
                     }
                 }
+            };
+            fill(&mut busy, &mut in_flight);
+            drop(fill);
+            while in_flight > 0 {
+                let Ok((slot, index, handle)) = result_rx.recv() else {
+                    break;
+                };
+                busy[slot] = false;
+                in_flight -= 1;
+                if self.budget_expired(deadline) {
+                    break;
+                }
+                match handle {
+                    Some(handle) => {
+                        consecutive_failures = 0;
+                        skills[index].extra.insert("owner".into(), json!(handle));
+                        enriched += 1;
+                    }
+                    None => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= 50 {
+                            break;
+                        }
+                    }
+                }
+                if queue.is_empty() {
+                    continue;
+                }
+                if let Some(slot) = busy.iter().position(|occupied| !occupied)
+                    && !self.budget_expired(deadline)
+                    && let Some(task) = queue.pop_front()
+                    && task_senders[slot].send(task).is_ok()
+                {
+                    busy[slot] = true;
+                    in_flight += 1;
+                }
             }
-        }
+            drop(task_senders);
+        });
         enriched
     }
 
@@ -2563,7 +2680,14 @@ impl ClawHubSource {
         } else {
             Duration::from_secs(2)
         };
+        // Interactive browse keeps a wall-clock budget so a cold catalog walk cannot block for
+        // minutes; the offline index builder (max_items == 0) walks to exhaustion instead.
+        let deadline = (max_items > 0).then(|| self.now_secs() + self.catalog_budget.as_secs_f64());
         for _ in 0..750 {
+            if self.budget_expired(deadline) {
+                partial = true;
+                break;
+            }
             let limit_text = "200".to_owned();
             let mut query: Vec<(&str, &str)> = vec![("limit", &limit_text)];
             if let Some(cursor) = cursor.as_deref() {

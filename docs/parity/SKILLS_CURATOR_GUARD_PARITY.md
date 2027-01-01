@@ -88,6 +88,38 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   list-modified and unified diff. `skills opt-in --sync` seeds from `HERMES_BUNDLED_SKILLS`
   when configured.
 
+### Depth slice 4 (background runner, backup durability, scanner context variants)
+
+- **Curator background execution seam** (`crates/tools/src/curator.rs`, `crates/cli/src/curator_cmd.rs`):
+  `run_curator_review` is split into deterministic `prepare_curator_run` (snapshot, transitions,
+  initial `.curator_state` with `run_count`) and `finish_curator_run` (LLM pass, report, final
+  summary); `run_curator_review_background(profile, options, runner, spawner)` hands the finish
+  closure to an injectable `CuratorBackgroundSpawner` (`ThreadCuratorSpawner` spawns one named
+  detached thread; tests capture and run it deterministically) and returns `background: true`
+  with `final_summary`/`report_dir` empty until the task completes. CLI `curator run --background`
+  prints upstream's "llm pass running in background — check `hermes curator status` later" and
+  `--background --synchronous` keeps the foreground path. Background runs leave the CLI
+  `post_curator_run` plugin hook unnotified (the foreground hook wiring is unchanged).
+- **Backup snapshot durability and cross-device moves** (`crates/tools/src/curator_backup.rs`):
+  snapshots fsync the archive, manifest, cron capture, snapshot directory and backups directory;
+  rollback syncs each extracted file and the restored skills directory. `move_path` wraps
+  `rename` with a cross-device (`EXDEV`/`ERROR_NOT_SAME_DEVICE`) copy-then-remove fallback
+  (recursive dirs/files, symlinks on Unix, destination cleanup on copy/source-removal failure)
+  and is used for rollback staging, unrestored staging retention, excluded-subtree carry-over
+  and unstaging; `move_path_with` is the injectable rename seam tested with forced EXDEV.
+- **Scanner rule context variants** (`crates/tools/src/skills_guard.rs`): `destructive_root_rm`
+  checks every operand of `rm -rf` (not only the first): exact temp/package-cache roots
+  (`/tmp`, `/var/tmp`, `/dev/shm`, `/run`, `/var/lib/apt/lists`,
+  `/var/cache/{apt,apk,yum,dnf}` with word/slash suffix), `..` parent escapes inside exempt roots
+  rejected, later bare `//` tokens skipped as comment openers while later operands still check,
+  first-operand `//` and `--no-preserve-root /` flagged; `exec_string` matches `exec("...")`
+  broadly and exempts only upper-case SQL statement keywords followed by a word boundary (code
+  strings and lower-case `pragma`/`PRAGMATIC` stay flagged, method `.exec` excluded as upstream);
+  `sudo_usage` tests cover `sudo.request`/`sudo.respond`/`sudo.expire` exemption versus bare
+  `sudo.`/active invocations. Provider-key read upgrades now derive the key set from built-in
+  provider profiles (`key_env` plus credential aliases) plus `HERMES_ANON_API_SECRET` and
+  `TOKENPLAN_API_KEY`, excluding user-owned `CLAUDE_CODE_OAUTH_TOKEN`.
+
 ## Gaps
 
 - Remote Skills Hub registries/adapters, URL installs, update checks, project-local trusted
@@ -101,22 +133,26 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
 - The production curator runner is bounded to 32 tool-call turns and three skill tools (no
   terminal), sends the review prompt as one user turn, and truncates only the stored final
   summary (240 chars) / tool results (64 KiB) while retaining full structured arguments for
-  classification and reports. Background threaded execution (`--background`) is still not
-  asynchronous and `--synchronous`/`--background` flags are accepted but run inline.
-  Backup snapshots use a pure-Rust ustar/flate2 writer/reader instead of Python `tarfile`
-  (directory fsync parity and cross-device move fallback are bounded); cron restore rewrites
-  only `skills`/`skill` fields.
+  classification and reports. `curator run --background` now hands the LLM/report phase to a
+  detached thread through `CuratorBackgroundSpawner`; the CLI process exiting ends a daemon
+  thread early (upstream parity), background runs skip the CLI `post_curator_run` plugin hook,
+  and the state/report updates land asynchronously. Backup snapshots use a pure-Rust
+  ustar/flate2 writer/reader instead of Python `tarfile`; snapshot directory/file fsync and
+  cross-device move fallback are wired, and cron restore rewrites only `skills`/`skill` fields.
 - Plugin shell hooks (`hooks:` config), plugin manifest `platforms` runtime gating and plugin
   lifecycle hook subscriptions in gateway/RPC turns remain bounded gaps (`default_platforms`
   and gateway/RPC plugin-host tool+skill loading are wired); `on_skill_lifecycle` forwarding is
   best-effort async and plugin skills stay read-only inside the plugin directory.
-- Scanner rules are a Rust-regex-compatible subset (no look-around): a few context-sensitive
-  upstream variants are simplified by hand (root-rm temp exemptions, SQL exec exemption,
-  sudo event names, provider-key read list is static). Secrets metadata is the static
-  credential/exfiltration finding subset rather than the external NVIDIA SkillEvaluator binary.
-  Python source decoding uses a bounded lexical cookie decoder (utf-7/latin-1/cp1252/utf-16)
-  instead of the full `tokenize` module; scan-baseline aliases/hardlinks are approximated by
-  whole-skill path scope rather than inode-level alias discovery.
+- Scanner rules are a Rust-regex-compatible subset (no look-around); root-rm temp exemptions,
+  SQL exec exemption, sudo dotted event names and provider-key read names (built-in profiles plus
+  extras) now follow upstream context variants. Remaining approximations: some
+  `deception_hide`/`forget_rules` contextual exemptions and `hermes_env_dotenv` balanced-argument
+  spans are hand-approximated; plugin-provider keys registered at runtime are not in the static
+  built-in profile scan set. Secrets metadata is the static credential/exfiltration finding
+  subset rather than the external NVIDIA SkillEvaluator binary. Python source decoding uses a
+  bounded lexical cookie decoder (utf-7/latin-1/cp1252/utf-16) instead of the full `tokenize`
+  module; scan-baseline aliases/hardlinks are approximated by whole-skill path scope rather than
+  inode-level alias discovery.
 - External skill roots are read through the same no-follow scanning and foreground
   mutations work in place; background review may improve but never delete them.
 
@@ -140,6 +176,9 @@ Pinned upstream: `NousResearch/hermes-agent@403e2102`.
   post_curator_run plugin hook; hub install/search/audit/uninstall/check/bundled sync/reset/
   external listing; follow-up remote/project/opt tests are listed in
   `SKILLS_REMOTE_PROJECT_PARITY.md`.
+- Slice-4 tests: `curator_depth.rs` background spawner/auto-transitions/report completion,
+  `curator_backup.rs` cross-device fallback/cleanup, `skills_guard.rs` root-rm/SQL-exec/sudo
+  event/provider-key list tests, `crates/cli/tests/skills_curator.rs` background flag output.
 - Added depth tests: `skills_usage.rs` archive collision/recursive restore/pin-by-dir-name,
   `skill_ledger.rs` complete-package fill from curator backup, `skills_sync.rs` category
   descriptions/orphan backup/manifest provenance and `skills_sync/ops.rs` external deferral plus

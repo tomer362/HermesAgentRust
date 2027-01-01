@@ -1466,9 +1466,27 @@ impl SlackPlatform {
         name
     }
 
-    async fn dm_target(&self, chat_id: &str, team_setting: Option<&str>) -> String {
-        if !chat_id.starts_with('U') && !chat_id.starts_with('W') {
-            return chat_id.to_owned();
+    /// Resolve `user_name:<handle>` (via paginated `users.list`, stable handle match only) or a
+    /// `user:`/bare `U...`/`W...` target to a Slack `D...` DM conversation id.
+    async fn resolve_dm_target(
+        &self,
+        chat_id: &str,
+        team_setting: Option<&str>,
+    ) -> Result<String, String> {
+        let user_id = if let Some(handle) = chat_id
+            .strip_prefix("user_name:")
+            .or_else(|| chat_id.trim().strip_prefix('@'))
+        {
+            self.resolve_user_id_by_name(handle, team_setting).await?
+        } else if let Some(user) = chat_id.strip_prefix("user:") {
+            user.trim().to_owned()
+        } else if chat_id.starts_with('U') || chat_id.starts_with('W') {
+            chat_id.trim().to_owned()
+        } else {
+            return Ok(chat_id.to_owned());
+        };
+        if user_id.is_empty() {
+            return Err("Slack user target is missing a user id".to_owned());
         }
         let team_id = team_setting
             .filter(|team| !team.is_empty())
@@ -1480,9 +1498,16 @@ impl SlackPlatform {
                     .get(chat_id)
                     .cloned()
             })
+            .or_else(|| {
+                self.channel_teams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&user_id)
+                    .cloned()
+            })
             .or_else(|| self.bot_team_id())
             .unwrap_or_default();
-        let cache_key = format!("{team_id}:{chat_id}");
+        let cache_key = format!("{team_id}:{user_id}");
         if let Some(hit) = self
             .dm_cache
             .lock()
@@ -1490,26 +1515,27 @@ impl SlackPlatform {
             .get(&cache_key)
             .cloned()
         {
-            return hit;
+            return Ok(hit);
         }
         let token = self.token_for_team(Some(&team_id));
         match self
             .call_api(
                 "conversations.open",
                 &token,
-                &json!({"users": chat_id}),
+                &json!({"users": user_id}),
                 Duration::from_secs(15),
             )
             .await
         {
             Ok(payload) => {
-                if let Some(dm_id) = payload
+                let dm_id = payload
                     .get("channel")
                     .and_then(|channel| channel.get("id"))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                {
-                    {
+                    .map(str::to_owned);
+                match dm_id {
+                    Some(dm_id) => {
                         let mut cache = self
                             .dm_cache
                             .lock()
@@ -1517,19 +1543,126 @@ impl SlackPlatform {
                         if cache.len() >= CACHE_MAX && !cache.contains_key(&cache_key) {
                             cache.clear();
                         }
-                        cache.insert(cache_key, dm_id.to_owned());
+                        cache.insert(cache_key, dm_id.clone());
+                        Ok(dm_id)
                     }
-                    return dm_id.to_owned();
+                    None => {
+                        Err("Slack conversations.open did not return a DM channel ID".to_owned())
+                    }
                 }
             }
             Err(error) => {
-                eprintln!(
-                    "[slack] conversations.open failed for user target {chat_id}: {}",
-                    redact(&error.to_string(), &self.secrets())
-                );
+                let code = error
+                    .code
+                    .clone()
+                    .unwrap_or_else(|| redact(&error.to_string(), &self.secrets()));
+                Err(format!(
+                    "Slack conversations.open error: {code}. Check bot permissions (im:write)."
+                ))
             }
         }
-        chat_id.to_owned()
+    }
+
+    /// Resolve a Slack username (`@handle` / `user_name:<handle>`) to a user id through paginated
+    /// `users.list`. Only the stable handle (`member.name`) matches; display/real names are
+    /// mutable and non-unique. Missing or ambiguous handles are errors.
+    async fn resolve_user_id_by_name(
+        &self,
+        handle: &str,
+        team_setting: Option<&str>,
+    ) -> Result<String, String> {
+        let display = handle.trim().trim_start_matches('@').to_owned();
+        let query = display.to_ascii_lowercase();
+        if query.is_empty() {
+            return Err(
+                "Could not resolve Slack user '@'. Use a Slack user ID instead.".to_owned(),
+            );
+        }
+        let token = self.token_for_team(team_setting);
+        let mut matches: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..20 {
+            let mut body = json!({"limit": 200});
+            if let Some(cursor) = &cursor {
+                body["cursor"] = Value::String(cursor.clone());
+            }
+            let payload = match self
+                .call_api("users.list", &token, &body, Duration::from_secs(15))
+                .await
+            {
+                Ok(payload) => payload,
+                Err(error) => {
+                    let code = error
+                        .code
+                        .clone()
+                        .unwrap_or_else(|| redact(&error.to_string(), &self.secrets()));
+                    return Err(format!("Slack users.list error: {code}"));
+                }
+            };
+            for member in payload
+                .get("members")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if member
+                    .get("deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || member
+                        .get("is_bot")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let name = member
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| name.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name != query {
+                    continue;
+                }
+                if let Some(id) = member
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    && !matches.iter().any(|existing| existing == id)
+                {
+                    matches.push(id.to_owned());
+                }
+            }
+            cursor = payload
+                .get("response_metadata")
+                .and_then(|metadata| metadata.get("next_cursor"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|cursor| !cursor.is_empty());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if matches.is_empty() {
+            return Err(format!("Could not resolve Slack user '@{display}'."));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "Slack user '@{display}' matched multiple Slack users. Use a Slack user ID instead."
+            ));
+        }
+        Ok(matches.remove(0))
+    }
+
+    async fn dm_target(&self, chat_id: &str, team_setting: Option<&str>) -> String {
+        match self.resolve_dm_target(chat_id, team_setting).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                eprintln!("[slack] {}", redact(&error, &self.secrets()));
+                chat_id.to_owned()
+            }
+        }
     }
 
     async fn fetch_thread_parent(
@@ -5805,6 +5938,41 @@ impl Platform for SlackPlatform {
         PlatformId::new("slack")
     }
 
+    async fn list_channels(&self) -> Option<Vec<crate::channel_directory::ChannelEntry>> {
+        struct SlackDirectoryApiAdapter<'a>(&'a SlackPlatform);
+        #[async_trait]
+        impl crate::channel_directory::slack::SlackDirectoryApi for SlackDirectoryApiAdapter<'_> {
+            async fn post(&self, method: &str, token: &str, body: &Value) -> Result<Value, String> {
+                self.0
+                    .call_api(method, token, body, Duration::from_secs(30))
+                    .await
+                    .map_err(|error| redact(&error.to_string(), &self.0.secrets()))
+            }
+        }
+        let workspaces = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut team_tokens: Vec<(String, String)> = workspaces
+            .into_iter()
+            .map(|(team_id, workspace)| (team_id, workspace.token))
+            .collect();
+        team_tokens.sort_by(|left, right| left.0.cmp(&right.0));
+        if team_tokens.is_empty() {
+            return None;
+        }
+        let adapter = SlackDirectoryApiAdapter(self);
+        Some(
+            crate::channel_directory::slack::slack_directory_from_platform(
+                &adapter,
+                &team_tokens,
+                self.profile.as_deref(),
+            )
+            .await,
+        )
+    }
+
     fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
         *self
             .clarify_registry
@@ -6037,7 +6205,13 @@ impl Platform for SlackPlatform {
         }
         let team_id = self.metadata_team_id_for_chat(metadata, chat_id);
         self.remember_channel_team(chat_id, &team_id);
-        let chat_id = self.dm_target(chat_id, Some(&team_id)).await;
+        let chat_id = match self.resolve_dm_target(chat_id, Some(&team_id)).await {
+            Ok(chat_id) => chat_id,
+            Err(error) => {
+                eprintln!("[slack] Send failed: {}", redact(&error, &self.secrets()));
+                return SendResult::failed(error, SendErrorKind::Unknown);
+            }
+        };
         self.remember_channel_team(&chat_id, &team_id);
         let thread_ts = Self::resolve_thread_ts(reply_to, metadata);
         if content.trim().is_empty() {
@@ -6364,6 +6538,7 @@ pub fn entry() -> PlatformEntry {
         },
     )
     .with_authz(authz_names())
+    .with_target_syntax(crate::target_syntax::parse_slack)
 }
 
 #[cfg(test)]

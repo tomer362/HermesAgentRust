@@ -192,7 +192,8 @@ pub use session_import::{
     read_python_session, read_python_sessions,
 };
 pub use session_mirror::{
-    append_mirror_message, find_origin_session, find_session_for_origin, session_mirror_messages,
+    append_mirror_message, find_origin_session, find_session_for_origin,
+    list_gateway_session_origins, session_mirror_messages,
 };
 pub use session_projection::{
     project_message_for_display, project_messages_for_display, timeline_prompt_preview,
@@ -204,7 +205,7 @@ pub use session_resources::{
     fork_session_api, get_session_api, list_sessions_api, merge_session_model_config,
     patch_session_api, record_gateway_session_identity, reopen_session, sanitize_title,
     session_by_title, session_history_messages, session_messages_api, session_model_config,
-    session_tombstoned, set_session_lock_api,
+    session_stored_cwd, session_tombstoned, set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,

@@ -825,3 +825,35 @@ fn curator_purge_respects_ttl_lists_dry_run_and_records_rollbackable_ledger_entr
             .contains("Step one.")
     );
 }
+
+#[test]
+fn curator_run_background_reports_async_and_synchronous_flag_overrides() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_skill(&profile, "demo", "demo");
+
+    let background = cli(&state, &["curator", "run", "--background"]);
+    assert!(
+        background.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&background.stderr)
+    );
+    let text = stdout(&background);
+    assert!(
+        text.contains("curator: llm pass running in background"),
+        "{text}"
+    );
+    assert!(text.contains("auto: checked="), "{text}");
+    assert!(!text.contains("curator: report written to"), "{text}");
+
+    let synchronous = cli(&state, &["curator", "run", "--background", "--synchronous"]);
+    assert!(
+        synchronous.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&synchronous.stderr)
+    );
+    let text = stdout(&synchronous);
+    assert!(!text.contains("running in background"), "{text}");
+    assert!(text.contains("curator: report written to"), "{text}");
+}

@@ -291,6 +291,22 @@ pub fn is_project_root_trusted(profile: &Path, config: &Value, root: &Path) -> b
         .any(|trusted| resolve_existing(trusted.clone()) == root)
 }
 
+fn effective_project_start(start: Option<&Path>) -> Option<PathBuf> {
+    match start {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::env::var_os("TERMINAL_CWD")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok()),
+    }
+}
+
+/// Project root for an explicit working directory (or the ambient `TERMINAL_CWD`/process cwd).
+pub fn find_project_root_in(start: Option<&Path>) -> Option<PathBuf> {
+    let start = effective_project_start(start)?;
+    find_project_root_from(&start)
+}
+
 /// Trusted project-local skill directories under the project containing `start`
 /// (`<root>/.hermes/skills` and `<root>/.agents/skills`), excluding the profile's own skills dir.
 pub fn project_skill_dirs_for(
@@ -301,18 +317,7 @@ pub fn project_skill_dirs_for(
     if !project_discovery(config) {
         return Vec::new();
     }
-    let start = match start {
-        Some(path) => path.to_path_buf(),
-        None => match std::env::var_os("TERMINAL_CWD")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-        {
-            Some(path) => path,
-            None => return Vec::new(),
-        },
-    };
-    let Some(root) = find_project_root_from(&start) else {
+    let Some(root) = find_project_root_in(start) else {
         return Vec::new();
     };
     if !is_project_root_trusted(profile, config, &root) {
@@ -357,12 +362,17 @@ fn count_skill_mds(dir: &Path, count: &mut usize) {
     }
 }
 
-/// `(root, skill_count)` when the current project ships repo-local skills but is not trusted.
-pub fn untrusted_project_skills_root(profile: &Path, config: &Value) -> Option<(PathBuf, usize)> {
+/// `(root, skill_count)` when the project containing `cwd` (or the ambient cwd) ships
+/// repo-local skills but is not trusted.
+pub fn untrusted_project_skills_root_for(
+    profile: &Path,
+    config: &Value,
+    cwd: Option<&Path>,
+) -> Option<(PathBuf, usize)> {
     if !project_discovery(config) {
         return None;
     }
-    let root = find_project_root()?;
+    let root = find_project_root_in(cwd)?;
     if is_project_root_trusted(profile, config, &root) {
         return None;
     }
@@ -374,6 +384,44 @@ pub fn untrusted_project_skills_root(profile: &Path, config: &Value) -> Option<(
         }
     }
     (count > 0).then_some((root, count))
+}
+
+/// `(root, skill_count)` when the current project ships repo-local skills but is not trusted.
+pub fn untrusted_project_skills_root(profile: &Path, config: &Value) -> Option<(PathBuf, usize)> {
+    untrusted_project_skills_root_for(profile, config, None)
+}
+
+/// Upstream CLI banner / slash-command notice: trusted project skills loaded count, else the
+/// untrusted-project notice when repo-local skills are present but not trusted.
+pub fn project_skills_notice_for(
+    profile: &Path,
+    config: &Value,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let dirs = project_skill_dirs_for(profile, config, cwd);
+    let mut loaded = 0;
+    for dir in &dirs {
+        count_skill_mds(dir, &mut loaded);
+    }
+    if loaded > 0 {
+        return Some(format!("◆ {loaded} project skill(s) loaded from this repo"));
+    }
+    let (root, count) = untrusted_project_skills_root_for(profile, config, cwd)?;
+    Some(format!(
+        "◆ {count} project skill(s) found in {} but not loaded — run `hermes skills trust` to enable them.",
+        root.display()
+    ))
+}
+
+/// Convenience wrapper using the ambient project working directory.
+pub fn project_skills_notice(profile: &Path, config: &Value) -> Option<String> {
+    project_skills_notice_for(profile, config, None)
+}
+
+/// Read the profile's skills config and compute the banner/slash notice for `cwd`.
+pub fn project_skills_notice_for_profile(profile: &Path, cwd: Option<&Path>) -> Option<String> {
+    let config = read_skills_config(profile);
+    project_skills_notice_for(profile, &config, cwd)
 }
 
 /// Every skill search root in precedence order: trusted project-local roots, local profile
@@ -595,5 +643,44 @@ mod tests {
             find_project_root_from(&worktree).unwrap(),
             resolve_existing(worktree)
         );
+    }
+
+    #[test]
+    fn project_skill_notices_use_explicit_cwd_and_trust_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(profile.join("skills")).unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let skill = repo.join(".hermes/skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# Demo\n").unwrap();
+        let untrusted = json!({"skills": {}});
+        assert_eq!(
+            untrusted_project_skills_root_for(&profile, &untrusted, Some(&nested)),
+            Some((resolve_existing(repo.clone()), 1))
+        );
+        let notice = project_skills_notice_for(&profile, &untrusted, Some(&nested)).unwrap();
+        assert!(
+            notice.contains("1 project skill(s) found in")
+                && notice.contains("hermes skills trust"),
+            "{notice}"
+        );
+        assert!(project_skills_notice_for(&profile, &untrusted, Some(temp.path())).is_none());
+        let trusted = json!({"skills": {
+            "trusted_project_dirs": [repo.display().to_string()],
+        }});
+        assert!(untrusted_project_skills_root_for(&profile, &trusted, Some(&nested)).is_none());
+        assert_eq!(
+            project_skills_notice_for(&profile, &trusted, Some(&nested)).as_deref(),
+            Some("◆ 1 project skill(s) loaded from this repo")
+        );
+        let disabled = json!({"skills": {
+            "project_discovery": false,
+            "trusted_project_dirs": [repo.display().to_string()],
+        }});
+        assert!(project_skills_notice_for(&profile, &disabled, Some(&nested)).is_none());
     }
 }

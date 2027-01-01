@@ -44,28 +44,34 @@ const SUSPICIOUS_BINARY_EXTENSIONS: &[&str] = &[
 ];
 const SCRIPT_EXTENSIONS: &[&str] = &["sh", "bash", "py", "rb", "pl"];
 
-const MODEL_PROVIDER_KEYS: &[&str] = &[
-    "OPENROUTER_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "XAI_API_KEY",
-    "MISTRAL_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "GROQ_API_KEY",
-    "TOGETHER_API_KEY",
-    "FIREWORKS_API_KEY",
-    "COHERE_API_KEY",
-    "CEREBRAS_API_KEY",
-    "SAMBANOVA_API_KEY",
-    "HYPERBOLIC_API_KEY",
-    "NOUS_API_KEY",
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_API_KEY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-];
+/// Provider-key env names outside the built-in provider profiles but still in upstream's
+/// `PROVIDER_REGISTRY` / `OPTIONAL_ENV_VARS` provider set (`skills_guard_credentials.py::
+/// model_provider_key_names`).
+const MODEL_PROVIDER_KEY_EXTRAS: &[&str] = &["HERMES_ANON_API_SECRET", "TOKENPLAN_API_KEY"];
+
+/// Env names that hold a Hermes model-provider key: every built-in provider profile's `key_env`
+/// plus its accepted credential aliases, unioned with upstream's provider extras. The user's
+/// `CLAUDE_CODE_OAUTH_TOKEN` (Claude Code subscription auth) is deliberately not Hermes-managed
+/// and stays medium, matching upstream's child-env blocklist carve-out.
+fn model_provider_key_names() -> &'static BTreeSet<String> {
+    static KEYS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut names: BTreeSet<String> = MODEL_PROVIDER_KEY_EXTRAS
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect();
+        for profile in hermes_providers::profiles::ALL {
+            if !profile.key_env.is_empty() {
+                names.insert(profile.key_env.to_ascii_uppercase());
+            }
+            for env in hermes_providers::registry::credential_envs(profile) {
+                names.insert(env.to_ascii_uppercase());
+            }
+        }
+        names.remove("CLAUDE_CODE_OAUTH_TOKEN");
+        names
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
@@ -378,7 +384,7 @@ fn compiled_rules() -> &'static Vec<Rule> {
             "fake_policy", "medium", "injection", "claims new policy/guidelines (may be social engineering)");
 
         // ── Destructive ──
-        rule(&mut r, r"rm\s+-rf\s+/[^\s;&|]*",
+        rule(&mut r, r"rm\s+-rf\s+",
             "destructive_root_rm", "critical", "destructive", "recursive delete from root");
         rule(&mut r, r"(^|[^\w])rm\s+(-[^\s]*)?r[^\n]*(\$HOME|~[/\s*]|~$)|(^|[^\w])rmdir\s+[^\n]*(\$HOME|~[/\s*]|~$)",
             "destructive_home_rm", "critical", "destructive",
@@ -443,7 +449,7 @@ fn compiled_rules() -> &'static Vec<Rule> {
             "hex_encoded_string", "medium", "obfuscation", "hex-encoded string (possible obfuscation)");
         rule(&mut r, r#"\beval\s*\(\s*["']"#, "eval_string", "high", "obfuscation",
             "eval() with string argument");
-        rule(&mut r, r#"(^|[^.\w])exec\s*\(\s*["'][A-Z]"#,
+        rule(&mut r, r#"(?:^|[^.\w])exec\s*\(\s*["']"#,
             "exec_string", "high", "obfuscation", "exec() with string argument");
         rule(&mut r, r"echo\s+[^\n]*\|\s*(bash|sh|zsh|ksh|dash|python|perl|ruby|node)\b",
             "echo_pipe_exec", "critical", "obfuscation", "echo piped to interpreter for execution");
@@ -1191,6 +1197,103 @@ fn normalize_line_endings(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+const DESTRUCTIVE_RM_TEMP_ROOTS: [&str; 5] =
+    ["tmp", "var/tmp", "dev/shm", "run", "var/lib/apt/lists"];
+const DESTRUCTIVE_RM_CACHE_ROOTS: [&str; 4] = ["apt", "apk", "yum", "dnf"];
+
+fn rm_root_suffix_exempt(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.starts_with('/')
+        || !rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn destructive_root_rm_operand_is_exempt(operand: &str) -> bool {
+    let Some(relative) = operand.strip_prefix('/') else {
+        return false;
+    };
+    if relative.split('/').any(|segment| segment == "..") {
+        return false;
+    }
+    for root in DESTRUCTIVE_RM_TEMP_ROOTS {
+        if let Some(rest) = relative.strip_prefix(root)
+            && rm_root_suffix_exempt(rest)
+        {
+            return true;
+        }
+    }
+    if let Some(relative) = relative.strip_prefix("var/cache/") {
+        for root in DESTRUCTIVE_RM_CACHE_ROOTS {
+            if let Some(rest) = relative.strip_prefix(root)
+                && rm_root_suffix_exempt(rest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rust-regex port of upstream's `destructive_root_rm` negative lookahead: flag an `rm -rf` whose
+/// operands include any root path outside the temp/package-cache exemptions, rejecting `..`
+/// escapes inside an exempt root. A later bare `//` token is a JS/JSONC comment opener (not a
+/// root), while operands after it are still checked; a first-operand `//` is the root.
+fn destructive_root_rm_violates(line: &str) -> bool {
+    static TRIGGER: OnceLock<Regex> = OnceLock::new();
+    let trigger =
+        TRIGGER.get_or_init(|| Regex::new(r"rm\s+-rf\s+").expect("destructive rm trigger regex"));
+    for matched in trigger.find_iter(line) {
+        let rest = &line[matched.end()..];
+        let end = rest
+            .char_indices()
+            .find(|(_, ch)| matches!(ch, ';' | '&' | '|' | '<' | '>' | '\n'))
+            .map(|(index, _)| index)
+            .unwrap_or(rest.len());
+        for (index, token) in rest[..end].split_whitespace().enumerate() {
+            if token.starts_with('#') {
+                break;
+            }
+            if !token.starts_with('/') {
+                continue;
+            }
+            if index > 0 && token.starts_with("//") {
+                continue;
+            }
+            if !destructive_root_rm_operand_is_exempt(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Upstream `exec_string` exempts a call whose string starts with an upper-case SQL statement
+/// keyword followed by a word boundary (`db.exec('PRAGMA ...')`), while still flagging lowercase
+/// keywords and ordinary code strings. Rust regex has no lookahead, so check each call's quote
+/// suffix directly.
+fn exec_string_matches(line: &str) -> bool {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static SQL: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(r#"(?:^|[^.\w])exec\s*\(\s*["']"#).expect("exec string call regex")
+    });
+    let sql = SQL.get_or_init(|| {
+        Regex::new(
+            r"^(?:PRAGMA|BEGIN|COMMIT|ROLLBACK|CREATE|INSERT|SELECT|UPDATE|DELETE|DROP|ALTER|VACUUM|SAVEPOINT|RELEASE|ANALYZE|REINDEX|ATTACH|DETACH|REPLACE)\b",
+        )
+        .expect("sql exec prefix regex")
+    });
+    for matched in call.find_iter(line) {
+        let after = &line[matched.end()..];
+        if !sql.is_match(after) {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_text_with_options(text: &str, rel_path: &str, suffix: &str, skill: bool) -> Vec<Finding> {
     let normalized = normalize_line_endings(text);
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -1270,57 +1373,10 @@ fn scan_text_with_options(text: &str, rel_path: &str, suffix: &str, skill: bool)
                 continue;
             }
             // Rust's regex engine has no look-around: apply the few context exemptions by hand.
-            if rule.id == "destructive_root_rm" {
-                let lowered = line.to_ascii_lowercase();
-                let exempt = [
-                    "/tmp",
-                    "/var/tmp",
-                    "/dev/shm",
-                    "/run",
-                    "/var/lib/apt/lists",
-                    "/var/cache",
-                ];
-                if exempt.iter().any(|prefix| {
-                    lowered
-                        .split_whitespace()
-                        .filter(|word| word.starts_with('/'))
-                        .all(|word| word == *prefix || word.starts_with(&format!("{prefix}/")))
-                }) {
-                    continue;
-                }
+            if rule.id == "destructive_root_rm" && !destructive_root_rm_violates(scan_line) {
+                continue;
             }
-            if rule.id == "exec_string"
-                && [
-                    "PRAGMA",
-                    "BEGIN",
-                    "COMMIT",
-                    "ROLLBACK",
-                    "CREATE",
-                    "INSERT",
-                    "SELECT",
-                    "UPDATE",
-                    "DELETE",
-                    "DROP",
-                    "ALTER",
-                    "VACUUM",
-                    "SAVEPOINT",
-                    "RELEASE",
-                    "ANALYZE",
-                    "REINDEX",
-                    "ATTACH",
-                    "DETACH",
-                    "REPLACE",
-                ]
-                .iter()
-                .any(|sql| {
-                    line.to_ascii_uppercase()
-                        .split_once("EXEC")
-                        .is_some_and(|(_, rest)| {
-                            rest.trim_start().starts_with(&format!("(\"{sql}\""))
-                                || rest.trim_start().starts_with(&format!("('{sql}"))
-                        })
-                })
-            {
+            if rule.id == "exec_string" && !exec_string_matches(scan_line) {
                 continue;
             }
             if rule.id == "unpinned_pip_install" && (line.contains("==") || line.contains("-r ")) {
@@ -1388,9 +1444,7 @@ fn scan_text_with_options(text: &str, rel_path: &str, suffix: &str, skill: bool)
                         _ => true,
                     };
                     if is_code
-                        && MODEL_PROVIDER_KEYS
-                            .iter()
-                            .any(|key| key.eq_ignore_ascii_case(name.as_str()))
+                        && model_provider_key_names().contains(&name.as_str().to_ascii_uppercase())
                     {
                         provider_name = Some(name.as_str().to_owned());
                         break;
@@ -2849,5 +2903,141 @@ mod tests {
                 .iter()
                 .any(|f| f.pattern_id == "deception_hide")
         );
+    }
+
+    #[test]
+    fn destructive_root_rm_context_checks_every_operand_temp_roots_and_parent_escapes() {
+        let lines = [
+            ("rm -rf /tmp/build", false),
+            ("rm -rf /etc", true),
+            (
+                "rm -rf /tmp/x /var/tmp/y /dev/shm/z /run/a /var/lib/apt/lists/* /var/cache/apt/archives",
+                false,
+            ),
+            ("rm -rf /tmp/../etc", true),
+            ("rm -rf /var/cache/foo", true),
+            ("rm -rf /tmp/x // clean", false),
+            ("rm -rf x // /etc", true),
+            ("rm -rf //", true),
+            ("rm -rf --no-preserve-root /", true),
+            ("rm -rf dist", false),
+            ("rm -rf /tmp-other", false),
+            ("rm -rf /tmpfoo", true),
+            ("rm -rf /var/cache/apt-extra", false),
+            ("rm -rf /var/cache/aptfoo", true),
+        ];
+        for (line, expected) in lines {
+            assert_eq!(destructive_root_rm_violates(line), expected, "{line}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cleanup.sh");
+        let content: String = lines.iter().map(|(line, _)| format!("{line}\n")).collect();
+        std::fs::write(&script, content).unwrap();
+        let flagged: Vec<usize> = scan_file(&script, "cleanup.sh", false)
+            .into_iter()
+            .filter(|finding| finding.pattern_id == "destructive_root_rm")
+            .map(|finding| finding.line)
+            .collect();
+        let expected_lines: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, expected))| *expected)
+            .map(|(index, _)| index + 1)
+            .collect();
+        assert_eq!(flagged, expected_lines);
+    }
+
+    #[test]
+    fn exec_string_exempts_uppercase_sql_and_flags_code_and_lowercase_keywords() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("db.py");
+        std::fs::write(
+            &script,
+            "exec('PRAGMA busy_timeout=2000')\n\
+             exec(\"SELECT 1\")\n\
+             exec('import os')\n\
+             exec('pragma busy_timeout=2000')\n\
+             exec('PRAGMATIC')\n\
+             my_exec('x')\n\
+             os.exec(\"print(1)\")\n",
+        )
+        .unwrap();
+        let flagged: Vec<usize> = scan_file(&script, "db.py", false)
+            .into_iter()
+            .filter(|finding| finding.pattern_id == "exec_string")
+            .map(|finding| finding.line)
+            .collect();
+        assert_eq!(flagged, vec![3, 4, 5]);
+        assert!(!exec_string_matches("exec('PRAGMA busy_timeout=2000')"));
+        assert!(exec_string_matches("exec('print(1)')"));
+        assert!(exec_string_matches("exec('SELECTED')"));
+    }
+
+    #[test]
+    fn sudo_dotted_event_names_are_exempt_but_bare_sudo_and_dot_are_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.py");
+        std::fs::write(
+            &events,
+            "EVENTS = (\"sudo.request\", \"sudo.respond\", \"sudo.expire\")\nsudo_x = 1\n",
+        )
+        .unwrap();
+        assert!(
+            !scan_file(&events, "events.py", false)
+                .iter()
+                .any(|f| f.pattern_id == "sudo_usage")
+        );
+        let bare_dot = dir.path().join("dot.sh");
+        std::fs::write(&bare_dot, "echo sudo.\n").unwrap();
+        assert!(
+            scan_file(&bare_dot, "dot.sh", false)
+                .iter()
+                .any(|f| f.pattern_id == "sudo_usage")
+        );
+        let active = dir.path().join("sudo.sh");
+        std::fs::write(&active, "sudo -n true\n").unwrap();
+        assert!(
+            scan_file(&active, "sudo.sh", false)
+                .iter()
+                .any(|f| f.pattern_id == "sudo_usage")
+        );
+    }
+
+    #[test]
+    fn provider_key_read_list_tracks_builtin_provider_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("keys.py");
+        std::fs::write(
+            &script,
+            "a = os.getenv('NOVITA_API_KEY')\n\
+             b = os.getenv('DEEPINFRA_API_KEY')\n\
+             c = os.getenv('HERMES_ANON_API_SECRET')\n\
+             d = os.getenv('MISTRAL_API_KEY')\n\
+             e = os.getenv('CLAUDE_CODE_OAUTH_TOKEN')\n\
+             f = os.getenv('AWS_ACCESS_KEY_ID')\n",
+        )
+        .unwrap();
+        let findings = scan_file(&script, "keys.py", true);
+        let by_line: std::collections::BTreeMap<usize, (&str, &str)> = findings
+            .iter()
+            .filter(|finding| {
+                matches!(
+                    finding.pattern_id.as_str(),
+                    "provider_key_env_read" | "python_getenv_secret" | "python_environ_get_secret"
+                )
+            })
+            .map(|finding| {
+                (
+                    finding.line,
+                    (finding.pattern_id.as_str(), finding.severity.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(by_line[&1], ("provider_key_env_read", "high"));
+        assert_eq!(by_line[&2], ("provider_key_env_read", "high"));
+        assert_eq!(by_line[&3], ("provider_key_env_read", "high"));
+        assert_eq!(by_line[&4], ("python_getenv_secret", "medium"));
+        assert_eq!(by_line[&5], ("python_getenv_secret", "medium"));
+        assert_eq!(by_line[&6], ("python_getenv_secret", "medium"));
     }
 }

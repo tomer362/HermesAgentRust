@@ -1026,6 +1026,13 @@ impl Repl {
                             {
                                 say(self.json, &format!("  Error: {error:#}"));
                             }
+                            if let Some(notice) =
+                                hermes_config::skills::project_skills_notice_for_profile(
+                                    &self.root, None,
+                                )
+                            {
+                                say(self.json, &format!("  {notice}"));
+                            }
                         }
                         Some("inspect") | Some("show") => {
                             let Some(identifier) = words.get(1) else {

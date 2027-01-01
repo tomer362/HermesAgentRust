@@ -2752,6 +2752,12 @@ impl Platform for TelegramPlatform {
         }
     }
 
+    fn configured_channels(&self) -> Vec<crate::channel_directory::ChannelEntry> {
+        crate::channel_directory::telegram_configured_channels(
+            self.config.as_ref().map(|config| &config.extra),
+        )
+    }
+
     async fn connect(&self) -> Result<bool> {
         let me = self
             .call("getMe", &json!({}), Duration::from_secs(30))
@@ -3244,6 +3250,7 @@ pub fn entry() -> PlatformEntry {
         },
     )
     .with_authz(authz_names())
+    .with_target_syntax(crate::target_syntax::parse_telegram)
 }
 
 fn result_message_id(message: Value) -> Option<String> {

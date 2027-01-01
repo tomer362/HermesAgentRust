@@ -1153,15 +1153,17 @@ partial-delivery semantics, preserving existing adapter transports and tests.
 
 ## Remaining gaps
 
-- `hermes send --list` lists configured platform adapters and home targets; channel-directory
-  discovery/alias resolution (`#channel` names, Slack username lookup, plugin target parsers) and
-  plugin standalone senders for out-of-process delivery are not ported.
-- CLI send does not mirror sent text into the target gateway session or implement cron
-  `send_message` duplicate-target skip; mentions are only forwarded by the WhatsApp bridge.
+- Channel-directory discovery/alias resolution, plugin target parsers/validators and standalone
+  sender seams, Slack username lookup, CLI session mirroring, cron duplicate-target skip, router
+  markdown-image batching and router/webhook dead-target short-circuiting are implemented in the
+  slice below; standalone out-of-process senders still require a registered Rust `PlatformEntry`
+  (no Python plugin discovery/loading in the CLI), Slack/Discord live channel enumeration runs only
+  after adapters connect, and directory refresh is a 300 s process-local loop.
+- CLI send mirrors sent text/media summaries into the target session with `role = "assistant"` using
+  origin lookup (no `user_id` disambiguation beyond the existing origin probes); mentions are only
+  forwarded by the WhatsApp bridge.
 - Partial-overflow annotation covers adapter chunk loops listed above and the shared outbound
   helper; Slack streaming continuation and multi-image batch helpers are not annotated internally.
-- Dead-target short-circuiting is wired to delivery routing/cron cron-messenger sends; direct
-  router final replies and webhook cross-platform response sends do not consult the registry.
 - Webhook durable session-authority admission ledger/per-run receipt finalization, full platform
   multiplexed webhook listeners, and the upstream plugin reload outbound-webhook bookkeeping
   remain open as before; bot-loop guard live config hot-reload and the full platform error
@@ -1251,3 +1253,141 @@ album, approval/clarify or authz contracts.
   at startup; hosts configure `platforms.telegram.extra.command_menu.commands`, pass
   `with_command_menu`, or call `set_command_menu`, and inject `with_inline_catalog` when a full
   uncapped catalog is desired.
+
+---
+
+# Channel directory, target resolution and outbound reply delivery depth slice 4
+
+Bounded messaging-core slice modelled on upstream `gateway/channel_directory.py`,
+`gateway/outbound/{targets,send,senders}.py`, `gateway/mirror.py`,
+`gateway/platforms/base.py::extract_images` and `gateway/dead_targets.py`, preserving existing
+adapters, CLI output shapes, delivery ledgers and tests.
+
+## Implemented
+
+### Channel directory (`crates/gateway/src/channel_directory.rs`, `channel_directory/slack.rs`)
+- `ChannelEntry`/`ChannelDirectory` with upstream JSON shape (`id`, `name`, `type`, optional
+  `thread_id`, `guild`), UTF-8 BOM-tolerant loading, tolerant malformed-entry parsing, and
+  `<profile>/channel_directory.json` atomic temp+rename persistence (failed writes keep the
+  previous cache).
+- Discovery: adapter `Platform::list_channels` hook (Simplex delegates its existing contact/group
+  listing, Slack enumerates `users.conversations` per authenticated workspace with cursor
+  pagination capped at 20 pages and raw-ID resolution through `conversations.info` + `users.info`
+  once per base conversation), session-origin discovery (`sessions.sqlite3` gateway metadata via
+  new `hermes_sqlite::list_gateway_session_origins`, fallback `sessions.json`, thread-qualified
+  ids/names, skipped for `local`/`api_server`/`webhook`), and `Platform::configured_channels`
+  hook (Telegram `extra.dm_topics`/`extra.group_topics` with thread ids and name-clash chat-id
+  qualification; added configured entries qualify colliding labels like upstream).
+- User-maintained `<profile>/channel_aliases.json` overlay re-applied on every read and build,
+  including placeholder entries for aliases whose id has not been discovered yet (`@g.us` → group,
+  otherwise dm).
+- Resolution helper (`resolve_channel_name_in`): exact case-sensitive id, exact normalized name or
+  display label (`#` stripped, case-insensitive), Discord `Guild/channel`, and unambiguous prefix;
+  `lookup_channel_type_in`; `format_directory_for_display` with Discord guild grouping/sorted
+  channels, DMs last, empty-platform hint and footer. `merge_list_targets` merges directory entries
+  into CLI `--list` behind configured home targets (deduped by id).
+- Gateway `serve` spawns a 300 s refresh loop over its adapter handles (first refresh at startup).
+
+### Target resolution and plugin seams (`crates/gateway/src/target_syntax.rs`,
+`messaging/outbound.rs`, `registry.rs`)
+- `PlatformEntry` hooks: `target_parser` / `target_validator` (plain-function builders included)
+  and `standalone_sender` (`StandaloneSender` async trait + `StandaloneSendRequest` carrying config,
+  profile root, chat/thread, cleaned text, media descriptors, mentions, notify/job id).
+- Built-in target syntax parsers wired on registry entries: Slack (channel/thread, user id,
+  `<@U...>` mention, `@handle`), Telegram numeric chat/topic, positive-chat named topic and
+  `@username`; Discord snowflake chat/thread; Matrix `!room:$event`; Email address; WhatsApp JID;
+  Buzz UUID; Signal `group:`; ntfy non-empty.
+- `resolve_send_target`: parser first (panic/`Err` → `Target parser failed for platform ...`,
+  empty chat → invalid-result diagnostic, `NotExplicit` skips generic rules, validator has final
+  say with custom detail), then generic explicit rules (E.164 phone platforms, numeric ids, Matrix
+  `!`/`@`, XMPP `@`, `user:`/`user_name:`), then channel-directory resolution; unresolved plugin
+  parser errors are strict, `pass_unresolved_references` passes built-in/parser-less-plugin raw refs
+  through (cron fallback), with upstream actionable hints.
+- `resolve_target_for_send` (home channels + directory-aware target resolution) used by CLI send.
+- `send_via_standalone` extracts `MEDIA:`, validates mentions, calls the entry's standalone sender
+  and maps result/error/media-dropped/live-home note into `OutboundSendResult`; CLI falls back to
+  it when a registered platform entry has a standalone sender and no live adapter.
+
+### Slack username lookup (`crates/gateway/src/slack.rs`)
+- `resolve_dm_target` / `resolve_user_id_by_name`: `user_name:@handle`, bare `@handle`,
+  `user:U...` and bare `U...`/`W...` resolve to a cached `D...` conversation through paginated
+  `users.list` (stable `member.name` only, deleted/bot members ignored, missing/ambiguous handles
+  refused with upstream wording) and `conversations.open` (15 s timeout, `im:write` hint on API
+  errors). `send` returns the resolution failure instead of posting to a pseudo-id; existing
+  `dm_target` callers keep a logged fallback.
+- `Platform::list_channels` uses the authenticated workspace tokens, merges session history DMs and
+  resolves raw-ID names.
+
+### Outbound reply images and dead-target short-circuiting (`router.rs`, `messaging.rs`,
+`dead_targets.rs`, `serve.rs`, `webhook.rs`)
+- `extract_images` ports upstream markdown `![alt](url)` and `<img src="...">` extraction with image
+  URL marker filtering (`.png/.jpg/.jpeg/.gif/.webp`, fal.media/fal-cdn/replicate.delivery), removes
+  only extracted tags (non-image links survive), collapses blank lines and trims. `router::send`
+  delivers extracted images through `Platform::send_multiple_images` (with thread metadata) and
+  sends residual text through the normal chunked path.
+- `DeadTargetRegistry` shared by router, gateway messenger and cron/webhook delivery:
+  `record_send_outcome` marks whole-chat `forbidden`/chat-level `not_found` and clears on success.
+  Router direct replies, `GatewayMessenger::send_agent_message`, `send_notification` and
+  `send_outbound` short-circuit known-dead chats with `target previously confirmed unreachable`;
+  `serve::run` attaches the profile registry to both router and messenger (covering webhook
+  cross-platform sends and `deliver_only`).
+
+### CLI send / cron skip / session mirroring (`messaging/outbound.rs`,
+`crates/cli/src/send_cmd.rs`)
+- `maybe_skip_cron_duplicate_send`: matches `HERMES_CRON_AUTO_DELIVER_{PLATFORM,CHAT_ID,THREAD_ID}`
+  (thread-aware), returns upstream `success/skipped/reason/target/note` JSON with reason
+  `cron_auto_delivery_duplicate_target`; wired into CLI send before adapter/standalone dispatch.
+- `mirror_sent_message` + `describe_media_for_mirror`: successful CLI sends append the cleaned text
+  or media summary (`[Sent image attachment]`, `[Sent voice message]`, `[Sent N media attachments]`)
+  as an assistant-role row to the target chat's active session via `mirror_to_session` and set
+  `"mirrored": true` in the JSON result. `OutboundSendResult` JSON adds `mirrored`, `reason`,
+  `target` and boolean `skipped`.
+- `hermes send --list` merges directory entries + aliases with configured home targets; CLI send
+  resolves `#channel`/friendly names through the directory.
+
+## Tests
+- `channel_directory`: missing directory, alias placeholders/read/build overlay, resolution table
+  (id/name/hashtag/case/guild/prefix/type), display formatting, adapter normalization + persistence,
+  session + configured-channel merge/clash qualification, Telegram topic config parsing, SQLite
+  gateway-origin discovery, CLI list merge.
+- `channel_directory::slack`: pagination/dedupe, session merge with raw-name resolution and
+  per-base `conversations.info`/`users.info` dedupe, parser-less team fallback.
+- `target_syntax`: all built-in parser forms/normalization.
+- `outbound`: image extraction truth table, mirror media summaries and real SQLite session mirror,
+  cron duplicate-target skip matrix, plugin parser/validator authority/failures/pass-through,
+  built-in parser + directory resolution, standalone sender request/outcome mapping.
+- Slack loopback fake API: `users.list` pagination and stable-handle resolution, DM cache,
+  missing/ambiguous/deleted/bot-only handle refusal, workspace channel enumeration via
+  `list_channels` before/after connect.
+- Router tests: markdown/HTML image turn reply delivered via `send_multiple_images` with residual
+  text; dead-target reply short-circuit + self-heal.
+- Messaging tests: direct messenger dead-target short-circuit, forbidden failure marks dead, clear
+  self-heals.
+- Webhook loopback: `deliver_only` route short-circuits a registered dead target (non-200, platform
+  untouched).
+- CLI `send_cli`: directory entry/alias merged into `--list` and `telegram:#alerts` resolves to the
+  directory chat/thread; successful send mirrors into a seeded SQLite session and reports
+  `mirrored: true`.
+
+## Remaining gaps
+- Channel directory: Discord/Telegram live channel enumeration hooks are still minimal (Telegram
+  contributes configured topics and session origins only; Discord relies on session origins until
+  an adapter guild/channel listing hook is added); plugin platform directory enumeration is not
+  loaded from Python plugins; the 300 s refresh loop is process-local and not configurable; load
+  tolerates malformed entries but not a corrupt alias file diagnostic (silently empty).
+- Target resolution/standalone senders: Rust CLI still has no Python plugin discovery, so plugin
+  parsers/validators/standalone senders only apply to entries registered by embedders; standalone
+  sender media batching/caption splitting/force-document policy flags beyond the request fields
+  are not ported; `hermes send --list` does not format the unfiltered view through
+  `format_directory_for_display` (keeps the existing per-platform line renderer).
+- Slack user resolution only searches the default/current workspace token (no cross-workspace
+  username disambiguation) and ignores `team_setting` for `user_name` API calls beyond the token
+  selection; media/approval call paths still fall back to the unresolved pseudo-id on error.
+- Router markdown images are extracted on every send path (not only turn replies); streamed reply
+  post-stream image rescan and MEDIA + image single-batch merging are not ported.
+- Dead-target registry remains process-local hot state with best-effort file persistence; webhook
+  `deliver_only` failure still returns generic 502, and error-kind classification remains the
+  shared heuristic.
+- CLI mirroring does not resolve Slack `user_name`/`user:` targets to DM conversation ids before
+  mirroring (mirrors the configured pseudo-target if it is the resolved target), and cron/agent
+  `send_message` tool callers beyond CLI are not present in this port beyond messenger helpers.

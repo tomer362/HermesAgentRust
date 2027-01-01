@@ -237,6 +237,10 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   successful deliveries and terminal 3xx/4xx failures delete their durable row, while transport
   failures, 5xx and retryable 408/425/429 keep the row for the next process's restart restore
   drain (`outcome_is_terminal`).
+- **Direct webhook/router dead-target short-circuiting**: the profile `DeadTargetRegistry` is now
+  attached to the live router and gateway messenger in `serve`, so webhook cross-platform
+  `deliver_only`/response sends and direct router replies skip targets confirmed unreachable and
+  self-heal/mark whole-chat failures (`docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`, depth slice 4).
 
 ## Remaining gaps
 
