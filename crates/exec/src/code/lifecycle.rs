@@ -2657,9 +2657,12 @@ mod tests {
             ("/work/deep.sh", "sh -c 'bash /work/mid.sh'\n"),
             ("/work/mid.sh", "hermes gateway restart\n"),
         ]);
-        let reader = |path: &Path| match scripts.get(path.to_string_lossy().as_ref()) {
-            Some(text) => ScriptRead::Text((*text).to_owned()),
-            None => ScriptRead::Missing,
+        let reader = |path: &Path| {
+            let key = path.to_string_lossy().replace('\\', "/");
+            match scripts.get(key.as_str()) {
+                Some(text) => ScriptRead::Text((*text).to_owned()),
+                None => ScriptRead::Missing,
+            }
         };
         let limits = LifecycleScanLimits::default();
         let cwd = Some(Path::new("/work"));
@@ -2695,13 +2698,16 @@ mod tests {
             ("/work/bigline.sh", "echo "),
             ("/work/bin.sh", ""),
         ]);
-        let reader = |path: &Path| match path.to_string_lossy().as_ref() {
-            "/work/bin.sh" => ScriptRead::Unscannable("binary file".to_owned()),
-            "/work/bigline.sh" => ScriptRead::Text("x".repeat(128)),
-            key => match scripts.get(key) {
-                Some(text) => ScriptRead::Text((*text).to_owned()),
-                None => ScriptRead::Missing,
-            },
+        let reader = |path: &Path| {
+            let key = path.to_string_lossy().replace('\\', "/");
+            match key.as_str() {
+                "/work/bin.sh" => ScriptRead::Unscannable("binary file".to_owned()),
+                "/work/bigline.sh" => ScriptRead::Text("x".repeat(128)),
+                other => match scripts.get(other) {
+                    Some(text) => ScriptRead::Text((*text).to_owned()),
+                    None => ScriptRead::Missing,
+                },
+            }
         };
         let cwd = Some(Path::new("/work"));
         let path_limits = LifecycleScanLimits {

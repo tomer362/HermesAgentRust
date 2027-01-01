@@ -625,6 +625,9 @@ async fn rpc_drains_completion_notices_at_admission_and_after_turns() {
     let second = wire.wait_completion().await;
     assert_eq!(second["status"], json!("complete"));
     assert_eq!(second["text"], json!("reply-1"));
+    // Let the post-turn loop observe no pending turns and go idle before injecting a notice
+    // that should be drained at the next admission.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     {
         let texts = runner.texts.lock().unwrap();
         assert_eq!(texts.len(), 2, "{texts:?}");
