@@ -310,16 +310,16 @@ impl TerminalConfig {
             if let Some(number) = field(section, "daemon_term_grace_seconds")
                 .and_then(scalar)
                 .and_then(number_f64)
-                && number >= 0.0
+                && number.is_finite()
             {
-                config.daemon_term_grace_seconds = number;
+                config.daemon_term_grace_seconds = number.max(0.0);
             }
             if let Some(number) = field(section, "oneshot_completion_wait_seconds")
                 .and_then(scalar)
                 .and_then(number_f64)
-                && number >= 0.0
+                && number.is_finite()
             {
-                config.oneshot_completion_wait_seconds = number;
+                config.oneshot_completion_wait_seconds = number.max(0.0);
             }
             if let Some(number) = field(section, "sync_back_max_bytes")
                 .and_then(scalar)
