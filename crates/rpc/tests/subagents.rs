@@ -23,6 +23,7 @@ struct Wire {
     reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     next_id: u64,
+    pending: VecDeque<Value>,
 }
 
 impl Wire {
@@ -37,6 +38,7 @@ impl Wire {
             reader: BufReader::new(client_read),
             writer: client_write,
             next_id: 1,
+            pending: VecDeque::new(),
         };
         let ready = wire.read_frame().await;
         assert_eq!(ready["params"]["type"], "gateway.ready");
@@ -58,10 +60,12 @@ impl Wire {
             .unwrap();
         self.writer.flush().await.unwrap();
         loop {
-            let frame = self.read_frame().await;
+            let frame = self.read_transport_frame().await;
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
                 return frame;
             }
+            // Preserve event frames that raced ahead of the response so later waits see them.
+            self.pending.push_back(frame);
         }
     }
 
@@ -80,6 +84,13 @@ impl Wire {
     }
 
     async fn read_frame(&mut self) -> Value {
+        if let Some(frame) = self.pending.pop_front() {
+            return frame;
+        }
+        self.read_transport_frame().await
+    }
+
+    async fn read_transport_frame(&mut self) -> Value {
         loop {
             let mut line = String::new();
             let read =
