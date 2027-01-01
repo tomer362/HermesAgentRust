@@ -17,9 +17,14 @@ use hermes_runtime::batch_runner::{
     ToolsetSampler,
 };
 use hermes_runtime::clock::SystemClock;
+use hermes_runtime::eval_ab::{AbRunner, FixtureArmClient, render_ab_report};
 use hermes_runtime::eval_harness::{
     CompactionReport, grade_readtool_task, grade_session_search_task, render_compaction_report,
     summarize_session_search, verify_shared_gateway_receipt,
+};
+use hermes_runtime::eval_readtool::{
+    CommandFifoCreator, FifoCreator, SkipFifoCreator, build_hostile_workspace_with,
+    render_readtool_label_report,
 };
 use hermes_runtime::trajectory_compressor::{
     AggregateMetrics, ApproxTokenizer, CompressionConfig, Sleeper, Summarizer, SummaryOutput,
@@ -79,6 +84,9 @@ pub enum EvalAction {
         /// JSON object/array mapping prompt_index to a PromptExecution result.
         #[arg(long, alias = "results_fixture")]
         results_fixture: PathBuf,
+        /// Deterministic toolset-sampling RNG seed (defaults to the process RNG).
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// Summarize session_search schema A/B JSONL results.
     SessionSearchReport { files: Vec<PathBuf> },
@@ -106,6 +114,46 @@ pub enum EvalAction {
         expected_sha: String,
         #[arg(long, value_parser = ["linux", "macos", "windows"])]
         expected_os: String,
+    },
+    /// Render per-model read-tool eval label comparison tables (evals/readtool/report.py).
+    ReadtoolReport {
+        #[arg(long)]
+        results_dir: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        labels: Vec<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Build the deterministic hostile read-tool workspace fixture.
+    ReadtoolWorkspace {
+        dest: PathBuf,
+        /// Skip FIFO creation (cross-platform deterministic fixture output).
+        #[arg(long)]
+        skip_fifo: bool,
+    },
+    /// Run one toolperf A/B arm through an offline fixture client.
+    AbRun {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        arm: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value_t = 1)]
+        reps: usize,
+        /// Comma-separated task ids (default: all nine tasks).
+        #[arg(long)]
+        only: Option<String>,
+        /// JSON object mapping task_id/run_id to {stdout, exit_code, wall_s, atof, files}.
+        #[arg(long)]
+        fixture: PathBuf,
+    },
+    /// Render the toolperf A/B report table from a results root.
+    AbReport {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        models: Vec<String>,
     },
 }
 
@@ -146,7 +194,19 @@ impl PromptExecutor for FixtureExecutor {
     }
 }
 
-struct DistributionsSampler;
+struct DistributionsSampler {
+    rng: Option<std::sync::Mutex<toolset_distributions::SystemRng>>,
+}
+
+impl DistributionsSampler {
+    fn new(seed: Option<u64>) -> Self {
+        Self {
+            rng: seed.map(|seed| {
+                std::sync::Mutex::new(toolset_distributions::SystemRng::from_seed(seed))
+            }),
+        }
+    }
+}
 
 impl ToolsetSampler for DistributionsSampler {
     fn validate_distribution(&self, name: &str) -> bool {
@@ -159,7 +219,15 @@ impl ToolsetSampler for DistributionsSampler {
             .collect()
     }
     fn sample(&self, name: &str) -> std::result::Result<Vec<String>, String> {
-        toolset_distributions::sample_toolsets_from_distribution(name)
+        match &self.rng {
+            Some(rng) => {
+                let mut rng = rng
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                toolset_distributions::sample_toolsets_from_distribution_with(name, &mut *rng)
+            }
+            None => toolset_distributions::sample_toolsets_from_distribution(name),
+        }
     }
 }
 
@@ -631,6 +699,7 @@ pub fn batch_run(
     max_samples: Option<usize>,
     output_dir: Option<PathBuf>,
     results_fixture: PathBuf,
+    seed: Option<u64>,
 ) -> Result<i32> {
     let Some(batch_size) = batch_size.filter(|size| *size >= 1) else {
         println!("❌ Error: --batch_size must be a positive integer");
@@ -652,7 +721,7 @@ pub fn batch_run(
         }
     };
     let executor: Arc<dyn PromptExecutor> = Arc::new(FixtureExecutor { results: fixture });
-    let sampler: Arc<dyn ToolsetSampler> = Arc::new(DistributionsSampler);
+    let sampler: Arc<dyn ToolsetSampler> = Arc::new(DistributionsSampler::new(seed));
     let redactor = Arc::new(ClosureRedactor(|value: &serde_json::Value| {
         let mut value = value.clone();
         hermes_tools::session_export::redact_value(&mut value);
@@ -679,6 +748,9 @@ pub fn batch_run(
         verbose,
         max_samples,
         base_url: None,
+        api_key: hermes_runtime::batch_runner::BatchApiKey::None,
+        platform: "batch".to_owned(),
+        terminal_env: "local".to_owned(),
     };
     let mut runner = match BatchRunner::new(
         &dataset_file,
@@ -804,5 +876,109 @@ pub fn verify_gateway_receipt(
             eprintln!("FAIL: {error}");
             Ok(1)
         }
+    }
+}
+
+pub fn readtool_report(results_dir: &Path, labels: &[String], model: Option<&str>) -> Result<i32> {
+    match render_readtool_label_report(results_dir, labels, model) {
+        Ok(text) => {
+            print!("{text}");
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+pub fn readtool_workspace(dest: &Path, skip_fifo: bool) -> Result<i32> {
+    let fifo: &dyn FifoCreator = if skip_fifo {
+        &SkipFifoCreator
+    } else {
+        &CommandFifoCreator
+    };
+    match build_hostile_workspace_with(dest, fifo) {
+        Ok(root) => {
+            println!("{}", root.display());
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+pub fn ab_run(
+    root: &Path,
+    arm: &str,
+    model: &str,
+    reps: usize,
+    only: Option<&str>,
+    fixture_path: &Path,
+) -> Result<i32> {
+    let text = fs::read_to_string(fixture_path)
+        .with_context(|| format!("read fixture {}", fixture_path.display()))?;
+    let fixture: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    let only_names: Option<Vec<String>> = only.map(|names| {
+        names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let runner = AbRunner::new(root.to_path_buf(), root.join("home"));
+    let client = FixtureArmClient::new(fixture);
+    match runner.run_arm(arm, model, reps, only_names.as_deref(), &client) {
+        Ok(summary) => {
+            println!(
+                "recorded {} run(s), skipped {} completed, {} infra-crash(es)",
+                summary.recorded, summary.skipped_done, summary.infra_skipped
+            );
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+pub fn ab_report(root: &Path, models: &[String]) -> Result<i32> {
+    match render_ab_report(root, models) {
+        Ok(text) => {
+            print!("{text}");
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_toolset_sampler_is_reproducible_across_instances() {
+        let first = DistributionsSampler::new(Some(42));
+        let second = DistributionsSampler::new(Some(42));
+        assert!(first.validate_distribution("balanced"));
+        assert!(!first.validate_distribution("definitely-not-a-distribution"));
+        for _ in 0..20 {
+            assert_eq!(
+                first.sample("terminal_tasks").unwrap(),
+                second.sample("terminal_tasks").unwrap()
+            );
+        }
+        // Seeded and unseeded samplers both return valid toolset lists within the distribution.
+        let unseeded = DistributionsSampler::new(None);
+        let sampled = unseeded.sample("default").unwrap();
+        assert!(sampled.contains(&"terminal".to_owned()));
+        assert!(sampled.contains(&"web".to_owned()));
     }
 }
