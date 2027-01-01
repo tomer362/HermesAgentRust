@@ -802,6 +802,61 @@ fn live_browser_probe_checks_configured_or_overridden_cdp_endpoint() {
 }
 
 #[test]
+fn live_browser_probe_harvests_devtools_active_port_when_no_endpoint_is_configured() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                use std::io::Read as _;
+                let Ok(count) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body =
+                format!("{{\"webSocketDebuggerUrl\":\"ws://{address}/devtools/browser/test\"}}");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::Write as _;
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let snapshot = profile.join("browser-profile/chrome");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(
+        snapshot.join("DevToolsActivePort"),
+        format!("{}\n/devtools/browser/test\n", address.port()),
+    )
+    .unwrap();
+    let output = cli(&state, &["doctor", "--live"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "✓ Browser (CDP discovery HTTP 200 — DevToolsActivePort via real-profile snapshot chrome)"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Live probe failed: Browser"), "{text}");
+}
+
+#[test]
 fn doctor_reports_advisories_and_oauth_logins() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

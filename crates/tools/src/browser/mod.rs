@@ -9,9 +9,11 @@
 //! (`harness`), the real-profile launch/close/export-signins lifecycle
 //! (`real_profile_lifecycle`), session-layer real-profile launch with fresh-browser fallback
 //! (`session_launch`), real-profile saved-login metadata + autofill resolution
-//! (`real_profile` / `real_profile_logins`) and online-backup snapshots. Upstream's packaged
-//! browser auto-install, general consent-off fresh Chromium auto-launch, hybrid local sidecar
-//! routing, Browser Use Python daemon and OAuth/keychain vaults remain unported.
+//! (`real_profile` / `real_profile_logins`) and online-backup snapshots. Lightpanda help probing
+//! and orphan reaping live in `lightpanda`; cloud session connect retries, hybrid local sidecar
+//! routing and doctor DevToolsActivePort harvesting are wired through the session layer. Upstream's
+//! packaged browser auto-install, general consent-off fresh Chromium auto-launch, `/browser connect`
+//! local debug launch, Browser Use Python daemon and OAuth/keychain vaults remain unported.
 
 pub mod cdp;
 pub mod cloud;
@@ -19,6 +21,7 @@ pub mod frames;
 pub mod harness;
 pub mod holders;
 pub mod launch;
+pub mod lightpanda;
 pub mod overrides;
 pub mod policy;
 pub mod real_profile;
@@ -48,6 +51,7 @@ use crate::browser::harness::{
 use crate::browser::policy::PolicyContext;
 use crate::browser::vault::{
     UnavailableVaultPrompts, VaultPromptSurface, handle_vault_with_runtime_and_prompts,
+    human_lease_discarded_value, human_lease_refusal_value,
 };
 use crate::redact::redact_sensitive_text;
 
@@ -310,6 +314,11 @@ impl Runtime {
             .await?
             .ok_or_else(no_endpoint_error)
     }
+}
+
+struct ResolvedSessionEndpoint {
+    url: String,
+    cloud: bool,
 }
 
 fn no_endpoint_error() -> String {
@@ -633,10 +642,12 @@ impl Browser {
         &self,
         runtime: &Runtime,
         task_id: Option<&str>,
-    ) -> Result<(String, Option<String>), String> {
+    ) -> Result<ResolvedSessionEndpoint, String> {
         let raw = configured_cdp_url(&runtime.profile).unwrap_or_default();
         if !raw.trim().is_empty() {
-            return resolve_endpoint(&raw).await.map(|url| (url, None));
+            return resolve_endpoint(&raw)
+                .await
+                .map(|url| ResolvedSessionEndpoint { url, cloud: false });
         }
         let key = task_id
             .map(str::trim)
@@ -650,10 +661,10 @@ impl Browser {
             .get(&key)
             .cloned()
         {
-            return Ok((url, None));
+            return Ok(ResolvedSessionEndpoint { url, cloud: false });
         }
         if let Some(url) = runtime.cloud_endpoint(Some(&key)).await? {
-            return Ok((url, None));
+            return Ok(ResolvedSessionEndpoint { url, cloud: true });
         }
         if !runtime.settings.use_real_profile {
             return Err(no_endpoint_error());
@@ -668,7 +679,7 @@ impl Browser {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(key.clone(), url.clone());
-            return Ok((url, None));
+            return Ok(ResolvedSessionEndpoint { url, cloud: false });
         }
         match self
             .session_launcher
@@ -681,7 +692,7 @@ impl Browser {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = Some(launch.cdp_url.clone());
                 let url = self.remember_local_launch(&key, launch, None);
-                Ok((url, None))
+                Ok(ResolvedSessionEndpoint { url, cloud: false })
             }
             Ok(None) => Err(no_endpoint_error()),
             Err(real_error) => {
@@ -693,7 +704,7 @@ impl Browser {
                 {
                     Ok(launch) => {
                         let url = self.remember_local_launch(&key, launch, Some(note.clone()));
-                        Ok((url, Some(note)))
+                        Ok(ResolvedSessionEndpoint { url, cloud: false })
                     }
                     Err(fresh_error) => Err(format!(
                         "{real_error} Fresh browser fallback also failed: {fresh_error}"
@@ -701,6 +712,49 @@ impl Browser {
                 }
             }
         }
+    }
+
+    /// Hybrid local sidecar (`<key>::local`): a fresh browser that never loads the user's real
+    /// profile, used when a cloud provider is configured but the call carries a private/LAN URL
+    /// (`browser.auto_local_for_private_urls`). Reuses the sidecar launch across calls.
+    async fn resolve_sidecar_endpoint(
+        &self,
+        runtime: &Runtime,
+        key: &str,
+    ) -> Result<String, String> {
+        let sidecar_key = format!("{key}::local");
+        if let Some(url) = self
+            .local_endpoints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&sidecar_key)
+            .cloned()
+        {
+            return Ok(url);
+        }
+        let launch = self
+            .session_launcher
+            .launch_fresh(&runtime.profile, &runtime.settings, &sidecar_key)
+            .await?;
+        Ok(self.remember_local_launch(&sidecar_key, launch, None))
+    }
+
+    /// Retire a cached cloud session and provision a fresh one after its endpoint stops
+    /// accepting connections (closed session or rotated signed URL).
+    async fn refresh_cloud_endpoint(
+        &self,
+        runtime: &Runtime,
+        task_id: &str,
+    ) -> Result<Option<String>, String> {
+        let profile = runtime.profile.clone();
+        let task = task_id.to_owned();
+        let api = Arc::clone(&self.cloud_api);
+        let lifecycle = Arc::clone(&self.cloud_lifecycle);
+        let refreshed =
+            tokio::task::spawn_blocking(move || lifecycle.refresh(&profile, &task, api.as_ref()))
+                .await
+                .map_err(|error| format!("cloud browser session refresh task failed: {error}"))?;
+        Ok(refreshed?.map(|session| session.cdp_url))
     }
 
     fn take_session_note(&self, key: &str) -> Option<String> {
@@ -995,15 +1049,51 @@ impl Browser {
                 json!({}),
             );
         }
+        let mut runtime = runtime;
+        let task_key = if session.is_empty() {
+            "browser".to_owned()
+        } else {
+            session.clone()
+        };
+        let hybrid_sidecar = configured_cdp_url(&runtime.profile)
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+            && runtime.settings.auto_local_for_private_urls
+            && cloud::provider_configured(&runtime.profile)
+            && {
+                let mut private = false;
+                for literal in policy::url_literals(code, false) {
+                    if policy::url_is_private(&literal).await {
+                        private = true;
+                        break;
+                    }
+                }
+                private
+            };
+        if hybrid_sidecar {
+            // The hybrid sidecar is local: private targets are allowed there (metadata still
+            // blocked by the unconditional floor).
+            runtime.policy.allow_private = true;
+        }
         if let Some(blocked) = policy::check_text_literals(code, &runtime.policy, true).await {
             return error_json(&blocked, json!({}));
         }
-        let endpoint = match self
-            .resolve_session_endpoint(&runtime, (!session.is_empty()).then_some(session.as_str()))
-            .await
-        {
-            Ok((endpoint, _note)) => endpoint,
-            Err(error) => return error_json(&error, json!({})),
+        let resolved = if hybrid_sidecar {
+            match self.resolve_sidecar_endpoint(&runtime, &task_key).await {
+                Ok(url) => ResolvedSessionEndpoint { url, cloud: false },
+                Err(error) => return error_json(&error, json!({})),
+            }
+        } else {
+            match self
+                .resolve_session_endpoint(
+                    &runtime,
+                    (!session.is_empty()).then_some(session.as_str()),
+                )
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => return error_json(&error, json!({})),
+            }
         };
         let timeout = clamp_timeout(
             arguments
@@ -1013,9 +1103,53 @@ impl Browser {
             300.0,
         )
         .min(Duration::from_secs(300));
+        let mut endpoint = resolved.url;
         let client = match CdpClient::connect(&endpoint, timeout.min(Duration::from_secs(30))).await
         {
             Ok(client) => client,
+            Err(error) if resolved.cloud => {
+                match self.refresh_cloud_endpoint(&runtime, &task_key).await {
+                    Ok(Some(refreshed)) => {
+                        endpoint = refreshed;
+                        match CdpClient::connect(&endpoint, timeout.min(Duration::from_secs(30)))
+                            .await
+                        {
+                            Ok(client) => client,
+                            Err(refreshed_error) => {
+                                return error_json(
+                                    &format!(
+                                        "Could not connect to CDP endpoint {}: {}",
+                                        redact_cdp_url(&endpoint),
+                                        redact_cdp_url(&refreshed_error)
+                                    ),
+                                    json!({"cloud_session_refreshed": true}),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        return error_json(
+                            &format!(
+                                "Could not connect to CDP endpoint {}: {}",
+                                redact_cdp_url(&endpoint),
+                                redact_cdp_url(&error)
+                            ),
+                            json!({}),
+                        );
+                    }
+                    Err(refresh_error) => {
+                        return error_json(
+                            &format!(
+                                "Could not connect to CDP endpoint {}: {}; cloud session refresh failed: {}",
+                                redact_cdp_url(&endpoint),
+                                redact_cdp_url(&error),
+                                redact_cdp_url(&refresh_error)
+                            ),
+                            json!({"cloud_session_refresh_failed": true}),
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 return error_json(
                     &format!(
@@ -1915,6 +2049,26 @@ impl Browser {
     }
 
     pub async fn browser_vault(&self, arguments: &Value) -> String {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fenced = matches!(action, "fill" | "save_login" | "enter_code");
+        if !fenced {
+            return self.browser_vault_unfenced(arguments).await;
+        }
+        let admitted_epoch = match self.vault_prompts.human_lease() {
+            Ok(()) => self.vault_prompts.human_lease_epoch(),
+            Err(error) => return human_lease_refusal_value(&error).to_string(),
+        };
+        let result = self.browser_vault_unfenced(arguments).await;
+        if self.vault_prompts.human_lease_epoch() != admitted_epoch {
+            return human_lease_discarded_value().to_string();
+        }
+        result
+    }
+
+    async fn browser_vault_unfenced(&self, arguments: &Value) -> String {
         let runtime = self.runtime();
         let target = arguments
             .get("target")
@@ -1962,7 +2116,7 @@ impl Browser {
             };
         }
         let endpoint = match self.resolve_session_endpoint(&runtime, None).await {
-            Ok((endpoint, _)) => Some(endpoint),
+            Ok(resolved) => Some(resolved.url),
             Err(error) => {
                 if action == "fill" {
                     return json!({
@@ -2998,6 +3152,8 @@ mod tests {
                 crate::browser::vault::VaultPromptOutcome<crate::browser::vault::SavedLoginPrompt>,
             >,
             lease: Mutex<Result<(), String>>,
+            epoch: AtomicU64,
+            bump_on_payment: AtomicBool,
             calls: Mutex<Vec<String>>,
         }
 
@@ -3011,6 +3167,8 @@ mod tests {
                     unlock,
                     save: Mutex::new(crate::browser::vault::VaultPromptOutcome::Unavailable),
                     lease: Mutex::new(Ok(())),
+                    epoch: AtomicU64::new(0),
+                    bump_on_payment: AtomicBool::new(false),
                     calls: Mutex::new(Vec::new()),
                 })
             }
@@ -3026,6 +3184,10 @@ mod tests {
 
             fn set_lease(&self, outcome: Result<(), String>) {
                 *self.lease.lock().unwrap() = outcome;
+            }
+
+            fn bump_epoch_on_payment(&self) {
+                self.bump_on_payment.store(true, Ordering::SeqCst);
             }
         }
 
@@ -3051,6 +3213,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("confirm_payment:{label}:{origin}"));
+                if self.bump_on_payment.load(Ordering::SeqCst) {
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
+                }
                 self.payment.clone()
             }
 
@@ -3069,6 +3234,10 @@ mod tests {
 
             fn human_lease(&self) -> Result<(), String> {
                 self.lease.lock().unwrap().clone()
+            }
+
+            fn human_lease_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::SeqCst)
             }
         }
 
@@ -3194,6 +3363,32 @@ mod tests {
             assert!(!filled.to_string().contains("4111111111111111"));
             assert!(!filled.to_string().contains("123"));
             assert_eq!(accepted_prompts.calls.lock().unwrap().len(), 1);
+
+            // A human takeover during the prompt bumps the lease epoch: the in-flight result is
+            // discarded as human_has_control even if the lease is free when the fill completes.
+            let takeover_prompts = TestVaultPrompts::new(
+                VaultPromptOutcome::Answered(()),
+                VaultPromptOutcome::Unavailable,
+            );
+            takeover_prompts.bump_epoch_on_payment();
+            let takeover_browser =
+                Browser::new(&profile).with_vault_prompts(takeover_prompts.clone());
+            let discarded: Value = serde_json::from_str(
+                &takeover_browser
+                    .browser_vault(&json!({"action": "fill", "handle": card.id}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(discarded["success"], false, "{discarded}");
+            assert_eq!(discarded["error_type"], "human_has_control", "{discarded}");
+            assert!(
+                discarded["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("discarded"),
+                "{discarded}"
+            );
+            assert_eq!(takeover_prompts.calls.lock().unwrap().len(), 1);
             drop(temp);
             server.abort();
 
@@ -3493,6 +3688,239 @@ mod tests {
                     None => Err("no scripted fresh launch".to_owned()),
                 }
             }
+        }
+
+        struct HybridLauncher {
+            endpoint: String,
+            calls: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::browser::session_launch::SessionBrowserLauncher for HybridLauncher {
+            async fn launch_real_profile(
+                &self,
+                _profile: &std::path::Path,
+                _settings: &BrowserSettings,
+            ) -> Result<Option<crate::browser::session_launch::SessionLaunch>, String> {
+                self.calls.lock().unwrap().push("real".to_owned());
+                Ok(None)
+            }
+
+            async fn launch_fresh(
+                &self,
+                _profile: &std::path::Path,
+                _settings: &BrowserSettings,
+                session_key: &str,
+            ) -> Result<crate::browser::session_launch::SessionLaunch, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("fresh:{session_key}"));
+                Ok(crate::browser::session_launch::SessionLaunch::endpoint(
+                    self.endpoint.clone(),
+                ))
+            }
+        }
+
+        #[tokio::test]
+        async fn browser_exec_routes_private_urls_to_hybrid_local_sidecar_under_cloud_provider() {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.createTarget" => json!({"targetId": "t-sidecar"}),
+                    "Target.getTargets" => json!({"targetInfos": []}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  cloud_provider: browserbase\n  auto_local_for_private_urls: true\n",
+            )
+            .unwrap();
+            std::fs::write(
+                profile.join(".env"),
+                "BROWSERBASE_API_KEY=bb-key\nBROWSERBASE_PROJECT_ID=proj-1\n",
+            )
+            .unwrap();
+            let api = Arc::new(cloud::FakeCloudApi::new(vec![]));
+            let launcher = Arc::new(HybridLauncher {
+                endpoint: endpoint.clone(),
+                calls: Mutex::new(Vec::new()),
+            });
+            let browser = Browser::new(&profile)
+                .with_cloud_api(api.clone())
+                .with_session_launcher(launcher.clone());
+            let first: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "new_tab(\"http://127.0.0.1:8080/admin\")", "session": "work"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(first["success"], true, "{first}");
+            assert!(
+                api.requests().is_empty(),
+                "hybrid sidecar must not create a cloud session"
+            );
+            assert_eq!(
+                launcher.calls.lock().unwrap().as_slice(),
+                &["fresh:work::local".to_owned()]
+            );
+            // A second private call on the same session reuses the sidecar launch.
+            let second: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "new_tab(\"http://10.0.0.4/status\")", "session": "work"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(second["success"], true, "{second}");
+            assert_eq!(launcher.calls.lock().unwrap().len(), 1);
+            assert!(api.requests().is_empty());
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_private_url_sidecar_can_be_disabled_or_yield_to_cdp_override() {
+            let (endpoint, server) = spawn(Arc::new(|_message| {
+                (json!({"result": {"targetId": "t1"}}), Vec::new())
+            }))
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  cloud_provider: browserbase\n  auto_local_for_private_urls: false\n",
+            )
+            .unwrap();
+            std::fs::write(
+                profile.join(".env"),
+                "BROWSERBASE_API_KEY=bb-key\nBROWSERBASE_PROJECT_ID=proj-1\n",
+            )
+            .unwrap();
+            let api = Arc::new(cloud::FakeCloudApi::new(vec![]));
+            let launcher = Arc::new(HybridLauncher {
+                endpoint: endpoint.clone(),
+                calls: Mutex::new(Vec::new()),
+            });
+            let browser = Browser::new(&profile)
+                .with_cloud_api(api.clone())
+                .with_session_launcher(launcher.clone());
+            let blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "new_tab(\"http://127.0.0.1:8080/admin\")"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(blocked["success"], false, "{blocked}");
+            assert!(
+                blocked["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("private or internal"),
+                "{blocked}"
+            );
+            assert!(launcher.calls.lock().unwrap().is_empty());
+            assert!(api.requests().is_empty());
+
+            // A configured CDP override owns the whole session even with auto-local on.
+            std::fs::write(
+                profile.join("config.yaml"),
+                format!(
+                    "browser:\n  cloud_provider: browserbase\n  auto_local_for_private_urls: true\n  cdp_url: {endpoint}\n"
+                ),
+            )
+            .unwrap();
+            let browser = Browser::new(&profile).with_cloud_api(api.clone());
+            let blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "new_tab(\"http://127.0.0.1:8080/admin\")"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(blocked["success"], false, "{blocked}");
+            assert!(
+                blocked["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("private or internal"),
+                "{blocked}"
+            );
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_retries_closed_cloud_session_with_fresh_provider_session() {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": []}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_address = closed.local_addr().unwrap();
+            drop(closed);
+            let dead_endpoint = format!("ws://{closed_address}/devtools/browser/closed-session");
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "browser:\n  cloud_provider: browser-use\n",
+            )
+            .unwrap();
+            std::fs::write(profile.join(".env"), "BROWSER_USE_API_KEY=bu-key\n").unwrap();
+            let api = Arc::new(cloud::FakeCloudApi::new(vec![
+                cloud::ApiResponse::ok_json(json!({
+                    "id": "bu-old",
+                    "cdpUrl": dead_endpoint,
+                    "timeoutAt": "2999-01-01T00:00:00Z"
+                })),
+                cloud::ApiResponse::ok_json(json!({})),
+                cloud::ApiResponse::ok_json(json!({
+                    "id": "bu-new",
+                    "cdpUrl": endpoint,
+                    "timeoutAt": "2999-01-01T00:00:00Z"
+                })),
+            ]));
+            let browser = Browser::new(&profile).with_cloud_api(api.clone());
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "print('ok')", "session": "cloud"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            assert_eq!(result["output"], "ok");
+            let requests = api.requests();
+            assert_eq!(requests.len(), 3, "{requests:?}");
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[1].method, "PATCH");
+            assert!(requests[1].url.contains("/browsers/bu-old"));
+            assert_eq!(requests[2].method, "POST");
+            drop(temp);
+            server.abort();
         }
 
         #[tokio::test]

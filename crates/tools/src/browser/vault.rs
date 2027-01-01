@@ -68,16 +68,34 @@ pub trait VaultPromptSurface: Send + Sync {
     fn human_lease(&self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Monotonic lease epoch captured when an operation is admitted (upstream `run_fenced`).
+    /// A change between admission and completion discards the in-flight result even when the
+    /// lease is free again by the time the result is checked. Default surfaces never change it.
+    fn human_lease_epoch(&self) -> u64 {
+        0
+    }
+}
+
+pub fn human_lease_refusal_value(error: &str) -> Value {
+    json!({
+        "success": false,
+        "error_type": "human_has_control",
+        "error": error,
+    })
+}
+
+pub fn human_lease_discarded_value() -> Value {
+    human_lease_refusal_value(
+        "A human took over the bot's screen while this browser command ran; its result was discarded. Tell the user what you need; retry once they hand back.",
+    )
 }
 
 fn human_lease_refusal(prompts: &dyn VaultPromptSurface) -> Option<Value> {
-    prompts.human_lease().err().map(|error| {
-        json!({
-            "success": false,
-            "error_type": "human_has_control",
-            "error": error,
-        })
-    })
+    prompts
+        .human_lease()
+        .err()
+        .map(|error| human_lease_refusal_value(&error))
 }
 
 pub struct UnavailableVaultPrompts;

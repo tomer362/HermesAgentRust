@@ -6,12 +6,15 @@
 //! `bring_to_front`), approval scope metadata and backend trait. The cua-driver stdio MCP
 //! transport lives in [`mcp`], pure AX-tree parsing in [`parse`], runtime contract/manifest
 //! resolution in [`driver`], private embedded daemon lifecycle in [`daemon`] and
-//! permission/TCC capability checks in [`permissions`]; the default `ComputerUse::new` still
-//! fails closed with an injectable backend (tests/hosts inject `CuaDriverMcpBackend` or a fake).
+//! permission/TCC capability checks in [`permissions`]. Captures are persisted under the
+//! profile's owner-only cache and downscaled through the pure-Rust image codec; the cursor
+//! overlay policy (`computer_use.no_overlay`) feeds a `--no-overlay` driver help probe and
+//! embedded-daemon serve args. The default `ComputerUse::new` still fails closed with an
+//! injectable backend (tests/hosts inject `CuaDriverMcpBackend` or a fake).
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 pub mod daemon;
@@ -21,10 +24,14 @@ pub mod mcp;
 pub mod parse;
 pub mod permissions;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_config::browser::ComputerUseSettings;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::image_codec;
 
 pub const TOOL: &str = "computer_use";
 pub const BLOCKED_HINT: &str = "Destructive system shortcuts are hard-blocked.";
@@ -631,7 +638,10 @@ pub struct ComputerUse {
     last_app: Mutex<Option<String>>,
     started: AtomicBool,
     screenshot_dedup: Mutex<Option<ScreenshotDedupState>>,
+    capture_sequence: AtomicU64,
 }
+
+const MAX_CAPTURE_FILES: usize = 64;
 
 impl ComputerUse {
     pub fn new(profile: &Path) -> Self {
@@ -646,6 +656,7 @@ impl ComputerUse {
             last_app: Mutex::new(None),
             started: AtomicBool::new(false),
             screenshot_dedup: Mutex::new(None),
+            capture_sequence: AtomicU64::new(1),
         }
     }
 
@@ -656,6 +667,7 @@ impl ComputerUse {
             last_app: Mutex::new(None),
             started: AtomicBool::new(false),
             screenshot_dedup: Mutex::new(None),
+            capture_sequence: AtomicU64::new(1),
         }
     }
 
@@ -821,6 +833,128 @@ impl ComputerUse {
         Value::Object(object)
     }
 
+    fn capture_cache_dir(&self) -> Result<std::path::PathBuf, String> {
+        let directory = self
+            .profile
+            .join("cache")
+            .join("computer_use")
+            .join("images");
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(directory)
+    }
+
+    /// Persist the capture image under the profile's owner-only media cache, pruning the
+    /// oldest `computer_use_*` files beyond [`MAX_CAPTURE_FILES`]. Best-effort: an unwritable
+    /// cache never fails a capture.
+    fn persist_capture(&self, bytes: &[u8], mime: &str) -> Option<String> {
+        let directory = self.capture_cache_dir().ok()?;
+        let sequence = self.capture_sequence.fetch_add(1, Ordering::Relaxed);
+        let extension = if mime.eq_ignore_ascii_case("image/jpeg") {
+            "jpg"
+        } else {
+            "png"
+        };
+        let mut existing: Vec<std::path::PathBuf> = std::fs::read_dir(&directory)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("computer_use_"))
+            })
+            .collect();
+        existing.sort();
+        if existing.len() >= MAX_CAPTURE_FILES {
+            let remove = existing.len() + 1 - MAX_CAPTURE_FILES;
+            for stale in existing.iter().take(remove) {
+                let _ = std::fs::remove_file(stale);
+            }
+        }
+        let path = directory.join(format!("computer_use_{sequence:08}.{extension}"));
+        std::fs::write(&path, bytes).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Some(path.display().to_string())
+    }
+
+    /// Downscale a captured screenshot to `computer_use.max_image_dimension` (longest edge)
+    /// through the pure-Rust codec, persist the result, and attach `screenshot_path` plus
+    /// dimension metadata. Undecodable bytes pass through to persistence unchanged.
+    fn finalize_capture(&self, value: Value, mode: &str) -> Value {
+        if mode == "ax" {
+            return value;
+        }
+        let Some(mut object) = value.as_object().cloned() else {
+            return value;
+        };
+        let Some(b64) = object
+            .get("screenshot_b64")
+            .and_then(Value::as_str)
+            .filter(|b64| !b64.is_empty())
+            .map(str::to_owned)
+        else {
+            return value;
+        };
+        let Ok(raw) = BASE64.decode(b64.as_bytes()) else {
+            return value;
+        };
+        let mut bytes = raw.clone();
+        let mut mime = object
+            .get("image_mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("image/png")
+            .to_owned();
+        let max_dimension = self.settings().max_image_dimension;
+        if max_dimension > 0
+            && let Ok((image, _)) = image_codec::decode_image(&raw)
+        {
+            let original_width = image.width();
+            let original_height = image.height();
+            let mut current_width = original_width;
+            let mut current_height = original_height;
+            if let Ok(target) = image.thumbnail(max_dimension as u32)
+                && (target.width() != original_width || target.height() != original_height)
+                && let Ok(encoded) = image_codec::encode_png(&target)
+            {
+                bytes = encoded;
+                mime = "image/png".to_owned();
+                current_width = target.width();
+                current_height = target.height();
+                let encoded_b64 = BASE64.encode(&bytes);
+                object.insert("screenshot_b64".to_owned(), json!(encoded_b64));
+                object.insert("image_mime_type".to_owned(), json!(mime));
+                object.insert(
+                    "screenshot_data_url".to_owned(),
+                    json!(format!("data:{mime};base64,{encoded_b64}")),
+                );
+                object.insert("screenshot_downscaled".to_owned(), json!(true));
+                object.insert(
+                    "screenshot_original_width".to_owned(),
+                    json!(original_width),
+                );
+                object.insert(
+                    "screenshot_original_height".to_owned(),
+                    json!(original_height),
+                );
+            }
+            object.insert("screenshot_width".to_owned(), json!(current_width));
+            object.insert("screenshot_height".to_owned(), json!(current_height));
+        }
+        if let Some(path) = self.persist_capture(&bytes, &mime) {
+            object.insert("screenshot_path".to_owned(), json!(path));
+        }
+        Value::Object(object)
+    }
+
     pub fn invoke(&self, arguments: &Value) -> String {
         let action = arguments
             .get("action")
@@ -895,8 +1029,8 @@ impl ComputerUse {
                         None,
                         None,
                     ) {
-                        let capture_json = self.apply_screenshot_dedup(capture_value(
-                            capture,
+                        let capture_json = self.apply_screenshot_dedup(self.finalize_capture(
+                            capture_value(capture, self.settings().capture_after_mode.as_str()),
                             self.settings().capture_after_mode.as_str(),
                         ));
                         object.insert("capture_after".to_owned(), capture_json);
@@ -953,7 +1087,7 @@ impl ComputerUse {
                 {
                     *self.last_app.lock().unwrap_or_else(|p| p.into_inner()) = Some(app.to_owned());
                 }
-                Ok(capture_value(capture, mode))
+                Ok(self.finalize_capture(capture_value(capture, mode), mode))
             }
             "click" | "double_click" | "right_click" | "middle_click" => {
                 let count = if action == "double_click" { 2 } else { 1 };
@@ -1377,6 +1511,69 @@ mod tests {
         tool.reset_screenshot_dedup();
         let after_reset = capture();
         assert!(after_reset["screenshot_b64"].is_string(), "{after_reset}");
+    }
+
+    #[test]
+    fn capture_downscales_to_configured_dimension_persists_private_copy_and_prunes() {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "computer_use:\n  max_image_dimension: 16\n",
+        )
+        .unwrap();
+        // Seed more than the cache cap to assert pruning.
+        let cache_dir = profile.join("cache/computer_use/images");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        for index in 100..170 {
+            std::fs::write(
+                cache_dir.join(format!("computer_use_{index:08}.png")),
+                b"old",
+            )
+            .unwrap();
+        }
+        let original = image_codec::RgbaImage::solid(64, 32, [10, 20, 30, 255]).unwrap();
+        let png = image_codec::encode_png(&original).unwrap();
+        let b64 = BASE64.encode(&png);
+        let backend = std::sync::Arc::new(FakeComputerUseBackend::new().with_capture(&b64));
+        let tool = ComputerUse::with_backend(&profile, backend);
+        let capture: Value =
+            serde_json::from_str(&tool.invoke(&json!({"action": "capture", "mode": "vision"})))
+                .unwrap();
+        assert_eq!(capture["screenshot_downscaled"], true, "{capture}");
+        assert_eq!(capture["screenshot_original_width"], 64, "{capture}");
+        assert_eq!(capture["screenshot_original_height"], 32, "{capture}");
+        assert_eq!(capture["screenshot_width"], 16, "{capture}");
+        assert_eq!(capture["screenshot_height"], 8, "{capture}");
+        let encoded = capture["screenshot_b64"].as_str().unwrap();
+        let decoded = BASE64.decode(encoded).unwrap();
+        let (downscaled, _) = image_codec::decode_image(&decoded).unwrap();
+        assert_eq!((downscaled.width(), downscaled.height()), (16, 8));
+        assert_eq!(
+            capture["screenshot_data_url"].as_str().unwrap(),
+            format!("data:image/png;base64,{encoded}")
+        );
+        let path = std::path::PathBuf::from(capture["screenshot_path"].as_str().unwrap());
+        assert!(
+            path.exists(),
+            "capture image persisted at {}",
+            path.display()
+        );
+        let persisted = std::fs::read(&path).unwrap();
+        let (persisted_image, _) = image_codec::decode_image(&persisted).unwrap();
+        assert_eq!((persisted_image.width(), persisted_image.height()), (16, 8));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let remaining = std::fs::read_dir(&cache_dir).unwrap().count();
+        assert_eq!(remaining, MAX_CAPTURE_FILES);
     }
 
     #[test]
