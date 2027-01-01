@@ -958,7 +958,22 @@ fn expand_install_dir(value: &str, install_dir: Option<&Path>) -> Result<String,
             "manifest references {VAR} but no install block exists"
         )));
     };
-    Ok(value.replace(VAR, &install_dir.to_string_lossy()))
+    let base = install_dir.to_string_lossy();
+    if let Some(rest) = value.strip_prefix(VAR) {
+        if rest.is_empty() {
+            return Ok(base.into_owned());
+        }
+        let separator = rest.chars().next().filter(|ch| *ch == '/' || *ch == '\\');
+        let rest = separator.map_or(rest, |_| &rest[1..]);
+        if separator.is_some() {
+            if base.contains('\\') {
+                return Ok(format!("{base}\\{}", rest.replace('/', "\\")));
+            }
+            return Ok(format!("{base}/{}", rest.replace('\\', "/")));
+        }
+        return Ok(format!("{base}{rest}"));
+    }
+    Ok(value.replace(VAR, &base))
 }
 
 /// Translate a catalog manifest into the `mcp_servers.<name>` config block.
