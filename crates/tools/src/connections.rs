@@ -5,30 +5,24 @@
 //! pieces of `tools/connectors/managed.py` / `mcp.py` / `display.py` at the pinned commit:
 //! the full schema, target/action/alias validation and error copy, hosted status/display/
 //! connect/reconnect/rename routing through an injectable [`HostedConnectors`] gateway client,
-//! and MCP `install`/`enable`/`authorize` over the profile's existing `mcp_servers:` config and
-//! `mcp-tokens/` store.
+//! and MCP `install`/`enable`/`authorize` through the injectable [`McpConnectorRuntime`]
+//! (catalog probe/secret boundary, interactive OAuth start, live tool discovery).
 //!
 //! Gaps: the remote hosted connector gateway client and portal account APIs are not ported (the
 //! default [`NoHostedConnectors`] fails closed with upstream's "not available in this session"
-//! error); MCP `install` reads manifests from `HERMES_OPTIONAL_MCPS`/checkout `optional-mcps/`
-//! and refuses git-bootstrap entries, interactive OAuth authorization and the blocking live card
-//! watcher are not ported (a desktop backend answers a single bounded card round-trip).
+//! error); git-bootstrap catalog installs are not supported, and the desktop card remains a
+//! single bounded approval round-trip (the card's `env` map is forwarded to the install backend).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use serde_json::{Map, Value, json};
 
 use crate::desktop_ui::{DesktopBackend, NoDesktop};
-use crate::mcp::catalog::{
-    CatalogEntry, build_server_config, default_tools_filter, get_entry, inline_env_value,
-    list_catalog,
-};
-use crate::mcp::oauth::TokenStorage;
-use crate::profile_store;
+use crate::mcp::catalog::{list_catalog, list_catalog_in};
+use crate::mcp::connector::{ConnectorOutcome, McpConnectorRuntime, RealMcpConnector};
 
 pub const TOOL: &str = "manage_connections";
 
@@ -51,6 +45,7 @@ const OFF_DESKTOP_NOTE: &str = "The connector card shows only in the Hermes desk
 const CONNECT_NOTE: &str = "Show each connect_url to the user; they open it in a browser to authorize. Ask them to tell you when they are done, then check with action 'status'. Do not call connect again for the same app.";
 const STATUS_HINT: &str = "connected=false means calls to that connector will return CONNECTION_REQUIRED. Use action 'connect' to start an authorization. 'accounts' lists each account by its name (alias) and the vendor's label; address an unnamed account by its label. A retired account was replaced by a reconnect and is kept only for the record.";
 const MCP_NOTE: &str = "Settled once; do not re-ask on your own for any target the user skipped or that timed out, but a later request from the USER for that same app is not a re-ask — run it. Enabled servers' tools are discovered by the MCP runtime and named under tools_listing. A target with discovery_error is configured but its tools are unavailable.";
+const MCP_NO_CARD_NOTE: &str = "No connection card is drawn for this turn. Show any connect_url to the user so they open it in a browser, then ask them to say when they are done. Connected targets' tools are discovered by the MCP runtime and are named under tools_listing. A target with discovery_error is authorized but its tools are unavailable; retry discovery with manage_connections using that target's authorize or install action without asking for consent again. Do not re-ask on your own for skipped or timed-out targets, but a later request from the USER for that same app is not a re-ask — run it.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedTarget {
@@ -342,6 +337,8 @@ pub struct ConnectionsTool {
     pub profile: std::path::PathBuf,
     pub backend: Arc<dyn DesktopBackend>,
     pub hosted: Arc<dyn HostedConnectors>,
+    pub mcp_connector: Arc<dyn McpConnectorRuntime>,
+    pub catalog_root: Option<PathBuf>,
 }
 
 impl ConnectionsTool {
@@ -350,6 +347,8 @@ impl ConnectionsTool {
             profile: profile.to_owned(),
             backend: Arc::new(NoDesktop),
             hosted: Arc::new(NoHostedConnectors),
+            mcp_connector: Arc::new(RealMcpConnector::new()),
+            catalog_root: None,
         }
     }
 
@@ -358,6 +357,8 @@ impl ConnectionsTool {
             profile: self.profile.clone(),
             backend,
             hosted: Arc::clone(&self.hosted),
+            mcp_connector: Arc::clone(&self.mcp_connector),
+            catalog_root: self.catalog_root.clone(),
         }
     }
 
@@ -366,6 +367,30 @@ impl ConnectionsTool {
             profile: self.profile.clone(),
             backend: Arc::clone(&self.backend),
             hosted,
+            mcp_connector: Arc::clone(&self.mcp_connector),
+            catalog_root: self.catalog_root.clone(),
+        }
+    }
+
+    /// Attach an injectable MCP connector backend (tests/embedders); preserves hosted/desktop.
+    pub fn with_mcp_connector(&self, mcp_connector: Arc<dyn McpConnectorRuntime>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            backend: Arc::clone(&self.backend),
+            hosted: Arc::clone(&self.hosted),
+            mcp_connector,
+            catalog_root: self.catalog_root.clone(),
+        }
+    }
+
+    /// Override the optional-MCP catalog directory for name validation (tests/embedders).
+    pub fn with_catalog_root(&self, root: impl Into<PathBuf>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            backend: Arc::clone(&self.backend),
+            hosted: Arc::clone(&self.hosted),
+            mcp_connector: Arc::clone(&self.mcp_connector),
+            catalog_root: Some(root.into()),
         }
     }
 
@@ -625,7 +650,7 @@ impl ConnectionsTool {
         .to_string()
     }
 
-    fn mcp_action(&self, action: &str, names: &[String], arguments: &Value) -> String {
+    fn mcp_action(&self, action: &str, names: &[String], _arguments: &Value) -> String {
         let config_source = crate::profile_config::read_config(&self.profile).unwrap_or_default();
         let config = doc::parse_document(&config_source).unwrap_or_else(|_| json!({}));
         let configured: Vec<String> = doc::get_path(&config, "mcp_servers")
@@ -638,7 +663,13 @@ impl ConnectionsTool {
                 names
             })
             .unwrap_or_default();
-        let catalog: Vec<String> = list_catalog().into_iter().map(|entry| entry.name).collect();
+        let catalog: Vec<String> = match &self.catalog_root {
+            Some(root) => list_catalog_in(root).0,
+            None => list_catalog(),
+        }
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
         let allowed: HashSet<&str> = if action == "install" {
             catalog.iter().map(String::as_str).collect()
         } else {
@@ -685,6 +716,7 @@ impl ConnectionsTool {
         }
         let op_id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
         let mut statuses: BTreeMap<String, String> = BTreeMap::new();
+        let mut card_env: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut reply_used = false;
         if self.backend.available() {
             let card_targets: Vec<Value> = names
@@ -728,21 +760,34 @@ impl ConnectionsTool {
                     if let Some(entries) = reply.get("targets").and_then(Value::as_array) {
                         for entry in entries {
                             if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                                let key = name.trim().to_lowercase();
                                 statuses.insert(
-                                    name.trim().to_lowercase(),
+                                    key.clone(),
                                     entry
                                         .get("status")
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_lowercase(),
                                 );
+                                if let Some(env) = entry.get("env").and_then(Value::as_object) {
+                                    let values: BTreeMap<String, String> = env
+                                        .iter()
+                                        .filter_map(|(key, value)| {
+                                            value
+                                                .as_str()
+                                                .map(|text| (key.clone(), text.to_owned()))
+                                        })
+                                        .collect();
+                                    if !values.is_empty() {
+                                        card_env.insert(key, values);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        let _ = arguments;
         let profile_name = self
             .profile
             .file_name()
@@ -750,6 +795,7 @@ impl ConnectionsTool {
             .unwrap_or("default")
             .to_owned();
         let mut rows = Vec::new();
+        let empty_env = BTreeMap::new();
         for name in names {
             let verdict = if reply_used {
                 match statuses.get(name.as_str()).map(String::as_str) {
@@ -771,56 +817,51 @@ impl ConnectionsTool {
                     row["state"] = json!("skipped");
                 }
                 "not_connected" => {}
-                _ => match action {
-                    "install" => match get_entry(name) {
-                        Some(entry) => match install_catalog_server(&self.profile, &entry) {
-                            Ok(()) => {
-                                row["state"] = json!("connected");
-                                row["detail"] = json!("installed");
-                                row["target_profile"] = json!(profile_name);
-                                row["tools"] = json!([]);
+                _ => {
+                    let env = card_env.get(name).unwrap_or(&empty_env);
+                    let outcome = match action {
+                        "install" => self.mcp_connector.install(&self.profile, name, env),
+                        "enable" => self.mcp_connector.enable(&self.profile, name),
+                        "authorize" => self.mcp_connector.authorize(&self.profile, name),
+                        _ => Err(format!("unsupported MCP action: {action}")),
+                    };
+                    match outcome {
+                        Ok(ConnectorOutcome::Connected {
+                            detail,
+                            tools,
+                            discovery_error,
+                        }) => {
+                            row["state"] = json!("connected");
+                            row["detail"] = json!(detail);
+                            row["target_profile"] = json!(profile_name);
+                            row["tools"] = json!(tools);
+                            if let Some(error) = discovery_error {
+                                row["discovery_error"] = json!(error);
                             }
-                            Err(detail) => {
-                                row["state"] = json!("failed");
+                        }
+                        Ok(ConnectorOutcome::Initiated {
+                            connect_url,
+                            detail,
+                        }) => {
+                            row["state"] = json!("initiated");
+                            row["connect_url"] = json!(connect_url);
+                            if let Some(detail) = detail {
                                 row["detail"] = json!(detail);
                             }
-                        },
-                        None => {
-                            row["state"] = json!("failed");
-                            row["detail"] = json!("catalog entry is no longer available");
-                        }
-                    },
-                    "enable" => match enable_mcp_server(&self.profile, name) {
-                        Ok(()) => {
-                            row["state"] = json!("connected");
-                            row["detail"] = json!("enabled");
                             row["target_profile"] = json!(profile_name);
-                            row["tools"] = json!([]);
                         }
                         Err(detail) => {
                             row["state"] = json!("failed");
                             row["detail"] = json!(detail);
                         }
-                    },
-                    "authorize" => {
-                        let storage = TokenStorage::new(name.clone(), Some(&self.profile));
-                        if storage.has_cached_tokens() {
-                            row["state"] = json!("connected");
-                            row["detail"] = json!("authorization token is present");
-                            row["target_profile"] = json!(profile_name);
-                            row["tools"] = json!([]);
-                        } else {
-                            row["state"] = json!("failed");
-                            row["detail"] = json!(
-                                "OAuth authorization flow is not available in this port; complete the login in upstream Hermes or place tokens under mcp-tokens/."
-                            );
-                        }
                     }
-                    _ => {}
-                },
+                }
             }
             rows.push(row);
         }
+        let initiated = rows
+            .iter()
+            .any(|row| row["state"].as_str() == Some("initiated"));
         let resolved = rows.iter().all(|row| {
             matches!(
                 row["state"].as_str(),
@@ -830,86 +871,12 @@ impl ConnectionsTool {
         json!({
             "op_id": op_id,
             "targets": rows,
+            "status": if initiated { "initiated" } else { "settled" },
             "settled_by": if resolved { "all_resolved" } else { "continue" },
-            "note": MCP_NOTE,
+            "note": if initiated { MCP_NO_CARD_NOTE } else { MCP_NOTE },
         })
         .to_string()
     }
-}
-
-fn install_catalog_server(profile: &Path, entry: &CatalogEntry) -> Result<(), String> {
-    if entry.install.is_some() {
-        return Err(format!(
-            "catalog entry '{}' requires a git bootstrap install, which is not supported in this port",
-            entry.name
-        ));
-    }
-    let profile_env = ProfileEnv::load(profile);
-    let mut config = build_server_config(entry, None).map_err(|error| error.to_string())?;
-    for spec in &entry.auth.env {
-        let value = profile_env
-            .resolve(&spec.name, |var| std::env::var(var).ok())
-            .filter(|value| !value.is_empty())
-            .or_else(|| (!spec.default.is_empty()).then(|| spec.default.clone()));
-        match value {
-            Some(value) => {
-                if !spec.secret {
-                    inline_env_value(&mut config, &spec.name, &value);
-                }
-            }
-            None if spec.required => {
-                return Err(format!(
-                    "missing required environment variable {} for '{}'",
-                    spec.name, entry.name
-                ));
-            }
-            None => {}
-        }
-    }
-    config["enabled"] = json!(true);
-    if let Some(filter) = default_tools_filter(entry) {
-        config["tools"] = filter;
-    }
-    if !crate::mcp::security::validate_mcp_server_entry(&entry.name, &config).is_empty() {
-        return Err(format!(
-            "catalog entry '{}' rejected: suspicious command/args configuration",
-            entry.name
-        ));
-    }
-    profile_store::edit_config(profile, |source| {
-        doc::set_text(
-            source,
-            &format!("mcp_servers.{}", entry.name),
-            &config,
-            false,
-        )
-    })
-    .map_err(|error| format!("failed to install MCP server '{}': {error}", entry.name))?;
-    Ok(())
-}
-
-fn enable_mcp_server(profile: &Path, name: &str) -> Result<(), String> {
-    profile_store::edit_config(profile, |source| {
-        let mut text = doc::set_text(
-            source,
-            &format!("mcp_servers.{name}.enabled"),
-            &Value::Bool(true),
-            false,
-        )?;
-        if let Ok(config) = doc::parse_document(&text)
-            && let Some(Value::Object(entry)) =
-                doc::get_path(&config, &format!("mcp_servers.{name}"))
-                    .ok()
-                    .flatten()
-            && entry.contains_key("disabled")
-            && let Some(next) = doc::unset_text(&text, &format!("mcp_servers.{name}.disabled"))?
-        {
-            text = next;
-        }
-        Ok(text)
-    })
-    .map(|_| ())
-    .map_err(|error| format!("failed to enable MCP server '{name}': {error}"))
 }
 
 fn unknown_slug(name: &str, known: &[String]) -> String {
@@ -997,69 +964,85 @@ mod tests {
     }
 
     #[test]
-    fn catalog_install_writes_config_and_enforces_env_requirements() {
-        use crate::mcp::catalog::{AuthSpec, EnvVarSpec, ToolsSpec, TransportKind, TransportSpec};
+    fn mcp_actions_route_through_injected_connector_runtime() {
+        use crate::mcp::connector::ConnectorOutcome;
+        use std::sync::Mutex;
+
+        struct FakeConnector {
+            calls: Mutex<Vec<String>>,
+        }
+        impl McpConnectorRuntime for FakeConnector {
+            fn install(
+                &self,
+                _profile: &Path,
+                name: &str,
+                _env: &BTreeMap<String, String>,
+            ) -> Result<ConnectorOutcome, String> {
+                self.calls.lock().unwrap().push(format!("install:{name}"));
+                Ok(ConnectorOutcome::connected(
+                    "installed",
+                    vec![json!({"name": "echo", "description": "Echo"})],
+                ))
+            }
+            fn enable(&self, _profile: &Path, name: &str) -> Result<ConnectorOutcome, String> {
+                self.calls.lock().unwrap().push(format!("enable:{name}"));
+                Ok(ConnectorOutcome::Connected {
+                    detail: "enabled".to_owned(),
+                    tools: vec![],
+                    discovery_error: Some("HTTP 401".to_owned()),
+                })
+            }
+            fn authorize(&self, _profile: &Path, name: &str) -> Result<ConnectorOutcome, String> {
+                self.calls.lock().unwrap().push(format!("authorize:{name}"));
+                Ok(ConnectorOutcome::Initiated {
+                    connect_url: "https://auth.example.test/login".to_owned(),
+                    detail: Some("open it".to_owned()),
+                })
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(
             profile.join("config.yaml"),
-            "model:\n  default: safe-model\n",
+            "model:\n  default: safe-model\nmcp_servers:\n  paper:\n    command: paper-mcp\n    enabled: false\n    disabled: true\n",
         )
         .unwrap();
-        let entry = CatalogEntry {
-            name: "demo".to_owned(),
-            description: "Demo".to_owned(),
-            source: String::new(),
-            transport: TransportSpec {
-                kind: TransportKind::Stdio,
-                command: Some("npx".to_owned()),
-                args: vec!["-y".to_owned(), "demo-mcp".to_owned()],
-                url: None,
-                version: None,
-                env: BTreeMap::new(),
-            },
-            auth: AuthSpec {
-                kind: "api_key".to_owned(),
-                env: vec![EnvVarSpec {
-                    name: "DEMO_LABEL".to_owned(),
-                    prompt: "Label".to_owned(),
-                    required: true,
-                    secret: false,
-                    default: String::new(),
-                }],
-                provider: None,
-                scopes: Vec::new(),
-                env_var: None,
-                oauth: BTreeMap::new(),
-            },
-            connector_slug: None,
-            tools: ToolsSpec {
-                default_enabled: Some(vec!["echo".to_owned()]),
-                default_excluded: None,
-            },
-            install: None,
-            post_install: String::new(),
-            suggest: None,
-            manifest_path: profile.join("manifest.yaml"),
-        };
-        let error = install_catalog_server(profile, &entry).unwrap_err();
-        assert!(error.contains("DEMO_LABEL"), "{error}");
-        std::fs::write(profile.join(".env"), "DEMO_LABEL=inline-value\n").unwrap();
-        install_catalog_server(profile, &entry).unwrap();
-        let stored =
-            doc::parse_document(&std::fs::read_to_string(profile.join("config.yaml")).unwrap())
-                .unwrap();
+        let connector = Arc::new(FakeConnector {
+            calls: Mutex::new(Vec::new()),
+        });
+        let tool = ConnectionsTool::new(profile).with_mcp_connector(connector.clone());
+
+        let enabled: Value = serde_json::from_str(&tool.invoke(&json!({
+            "action": "enable",
+            "connectors": [{"name": "paper", "mcp": true}]
+        })))
+        .unwrap();
+        assert_eq!(enabled["targets"][0]["state"], "connected");
+        assert_eq!(enabled["targets"][0]["detail"], "enabled");
+        assert_eq!(enabled["targets"][0]["tools"], json!([]));
+        assert_eq!(enabled["targets"][0]["discovery_error"], "HTTP 401");
+
+        let authorized: Value = serde_json::from_str(&tool.invoke(&json!({
+            "action": "authorize",
+            "connectors": [{"name": "paper", "mcp": true}]
+        })))
+        .unwrap();
+        assert_eq!(authorized["status"], "initiated");
+        assert_eq!(authorized["targets"][0]["state"], "initiated");
         assert_eq!(
-            doc::get_path(&stored, "mcp_servers.demo.command").unwrap(),
-            Some(&json!("npx"))
+            authorized["targets"][0]["connect_url"],
+            "https://auth.example.test/login"
+        );
+        assert!(
+            authorized["note"]
+                .as_str()
+                .unwrap()
+                .contains("Show any connect_url")
         );
         assert_eq!(
-            doc::get_path(&stored, "mcp_servers.demo.tools.include").unwrap(),
-            Some(&json!(["echo"]))
-        );
-        assert_eq!(
-            doc::get_path(&stored, "mcp_servers.demo.enabled").unwrap(),
-            Some(&json!(true))
+            *connector.calls.lock().unwrap(),
+            vec!["enable:paper".to_owned(), "authorize:paper".to_owned()]
         );
     }
 }

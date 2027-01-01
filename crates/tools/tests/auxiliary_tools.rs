@@ -1606,7 +1606,8 @@ async fn manage_connections_validates_and_routes_hosted_and_mcp_actions() {
             .is_none()
     );
 
-    // Authorize without a token fails clearly; a cached token file makes it connected.
+    // Authorize without a token reports the actionable stdio refusal; a cached token file makes
+    // it connected.
     let authorize = invoke(
         &offline,
         "manage_connections",
@@ -1618,7 +1619,8 @@ async fn manage_connections_validates_and_routes_hosted_and_mcp_actions() {
         authorize["targets"][0]["detail"]
             .as_str()
             .unwrap()
-            .contains("OAuth authorization flow is not available")
+            .contains("stdio servers authenticate"),
+        "{authorize}"
     );
     let token_dir = fixture.profile.join("mcp-tokens");
     std::fs::create_dir_all(&token_dir).unwrap();

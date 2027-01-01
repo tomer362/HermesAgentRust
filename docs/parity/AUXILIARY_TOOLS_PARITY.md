@@ -170,10 +170,18 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   not ported; `HostedConnectors` is the injectable seam and its default fails closed with
   "Connectors are not available in this session." Hosted desktop card blocking/watchers,
   account label/alias resolution through the portal, `reconnect` repair polling and URL
-  hiding in desktop card results are not ported. MCP `install` always reports an empty
-  catalog (no `optional-mcps/` catalog in this repo); interactive MCP OAuth login/device flow
-  and live tool registration are not ported (`authorize` validates cached `mcp-tokens/`
-  files only); the desktop card for MCP actions is a single bounded approval round-trip.
+  hiding in desktop card results are not ported. MCP `install`/`enable`/`authorize` now route
+  through `McpConnectorRuntime`/`RealMcpConnector` (`crates/tools/src/mcp/connector.rs`):
+  catalog installs (validated `HERMES_OPTIONAL_MCPS`/checkout manifests, or an injected catalog
+  root) enforce declared env specs and the `.env`-only secret boundary, forward card
+  `targets[].env`, preserve prior tools filters and probe before saving; OAuth entries start a
+  background PKCE flow with a deferred commit handler; `authorize` reuses cached tokens with a
+  discovery probe or returns an `initiated` row with `connect_url` (no-card note); `enable`
+  probes tools and invalidates the session connection so the next turn reconnects. Remaining
+  MCP gaps: git-bootstrap catalog installs, device-flow selection in card authorize, the full
+  blocking async card watcher/`connection.respond` retry loop (the card stays one bounded
+  round-trip), and the desktop card for hosted MCP actions still collapses to a single
+  approval round-trip.
 - **setup_beat**: the run record is stored per session in `<profile>/onboarding/` rather
   than `session_metadata.model_config` (no tool-facing `model_config` writer exists in the
   Rust session store yet); session id defaults to `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID`

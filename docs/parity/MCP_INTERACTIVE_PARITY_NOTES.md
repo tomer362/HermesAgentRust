@@ -652,6 +652,52 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   plus unit tests in `oauth_lease.rs`, `oauth.rs` (`humanize_oauth_error`), `blob_cache.rs`,
   `snapshot_hub.rs`, and `ownership.rs`.
 
+## Implemented (interactive connector OAuth completion, post-login discovery/reconnect and device poll seam)
+
+- **Post-login discovery, config adoption and live reconnect** (`tools/src/mcp/oauth_session.rs`,
+  `manage.rs`, `session.rs`):
+  - `FlowApprovalHandler` / `FlowApprovalOutcome` injectable post-login hook on
+    `OAuthFlowRegistry` (`with_approval_handler`, `start_flow_with_handler`). Default
+    `DiscoveringFlowApproval` adopts `auth: oauth` on a saved HTTP entry when needed
+    (`manage::adopt_oauth_auth`), validates/writes through `save_server_entry`, probes the
+    configured server for tools and records a sanitized `discovery_error` on failure while keeping
+    the approved token. Successful approvals drop that profile's shared connection slot
+    (`invalidate_server_connection`) so the next session refresh reconnects with fresh
+    credentials.
+  - `poll_flow` and dashboard `snapshot_flow_by_id` now return discovered `tools` and
+    `discovery_error`; `wait_flow_terminal` provides a notification-backed await for background
+    login threads; cancellation/approval/error wake waiters.
+- **Connection-card MCP backend and catalog install depth** (`tools/src/mcp/connector.rs`,
+  `connections.rs`):
+  - Injectable `McpConnectorRuntime` + `ConnectorProbe` + `ConnectorFlowStarter` seams and
+    `RealMcpConnector` with an optional injectable catalog root; `manage_connections`
+    `install`/`enable`/`authorize` route through it (the desktop card's `targets[].env` map is
+    forwarded to install, skipped rows never call the backend, no-card initiated outcomes return
+    `status: initiated`, `connect_url` and the no-card link note).
+  - Catalog install keeps secrets out of config: declared env specs are validated (undeclared
+    keys refused, missing required reported by name), non-secret values inline into config, card
+    secret values go to profile `.env` and config keeps `${VAR}` references; prior user
+    `tools.include`/`tools.exclude` filters are preserved ahead of manifest defaults; non-OAuth
+    entries are probed with ephemeral env before writing anything (failed probes write nothing
+    and redact exact supplied values); OAuth entries start a PKCE flow with a deferred commit
+    handler that probes with approved secrets and only then writes env/config, returning the
+    authorization URL first.
+  - `enable` flips config, invalidates the session connection and probes tools (probe errors
+    surface as `discovery_error`); `authorize` reuses cached tokens with a discovery probe
+    (refusing stdio/header-auth with actionable messages) or starts a background PKCE flow via the
+    shared connector registry (durable store/cross-process leases) and returns `initiated`.
+- **Device poll clock/sleep seam** (`tools/src/mcp/oauth.rs`): `DevicePollSeam` /
+  `SystemDevicePollSeam` and `login_device_with_seam` make RFC 8628 polling and deadline
+  arithmetic deterministic for tests with virtual elapsed time and no real sleeps; existing
+  `login_device` uses the system seam.
+- **Tests**: `crates/tools/tests/mcp_oauth_session.rs` (injected approval tools/discovery
+  error/snapshot/terminal wait; default config adoption + sanitized probe error),
+  `crates/tools/tests/mcp_oauth_flow.rs` (virtual device poll seam),
+  `crates/tools/tests/mcp_connector_card.rs` (card env forwarding, skipped rows, no-card
+  initiated, validation errors), and unit tests in `connector.rs` (filter preservation, env
+  validation/secret boundary, redaction, deferred OAuth commit, cached-token probe/stale-token
+  discovery error, enable/authorize).
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
@@ -665,18 +711,22 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   re-evaluates adoption on the adopter's next turn).
 
 - **OAuth (remaining gaps)**: durable flow records remain per-profile terminal snapshots plus
-  active cross-process leases (a gateway restart reports terminal outcomes and interrupts
-  pending flows closed rather than resuming them). Dashboard non-OAuth MCP lifecycle/
+  active cross-process leases and post-login `tools`/`discovery_error` in memory (a gateway
+  restart reports terminal outcomes and interrupts pending flows closed rather than resuming them,
+  and restart hydration does not retain discovered tool rows). Dashboard non-OAuth MCP lifecycle/
   management routes are already ported in `mcp_admin.rs`; explicit login surfaces (`hermes mcp
-  login`, dashboard/RPC flow start, `add --auth oauth`) start authorization directly so they
-  do not depend on a server's anonymous 401 challenge, and no separate probe login-mode flag
-  was added. Full CIMD document hosting/publishing is not ported (servers use a configured
-  `client_metadata_url`), pinned port selection still binds the first free pinned port
-  directly (the bound listener itself closes the select→bind race, so no separate cross-process
-  port lease is kept), provider-specific token/registration humanizers cover the common
-  invalid_grant/invalid_client/invalid_scope/device/registration-metadata classes above, and
-  device flow remains deliberately atomic (failed grants preserve prior state; no partial DCR
-  checkpoint).
+  login`, dashboard/RPC flow start, `add --auth oauth`, `manage_connections authorize/install`)
+  start authorization directly so they do not depend on a server's anonymous 401 challenge, and
+  card authorize uses the browser PKCE flow (device-flow selection there and a separate probe
+  login-mode flag were not added). Full CIMD document hosting/publishing is not ported (servers
+  use a configured `client_metadata_url`), pinned port selection still binds the first free pinned
+  port directly (the bound listener itself closes the select→bind race, so no separate
+  cross-process port lease is kept), provider-specific token/registration humanizers cover the
+  common invalid_grant/invalid_client/invalid_scope/device/registration-metadata classes above,
+  and device flow remains deliberately atomic (failed grants preserve prior state; no partial DCR
+  checkpoint). Card OAuth installs probe before committing config/env, but a post-token probe
+  failure records `discovery_error` without rolling back the stored token; git-bootstrap catalog
+  installs remain unsupported.
 - **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
   safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
   URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop

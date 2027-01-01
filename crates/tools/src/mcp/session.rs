@@ -533,6 +533,20 @@ pub fn shutdown_sessions() {
     }
 }
 
+/// Drop one profile's shared connection (and lazy registration) for a server so the next turn
+/// reconnects with fresh credentials. Used after an interactive OAuth login commits new tokens.
+pub fn invalidate_server_connection(profile: &Path, name: &str) {
+    let key = (profile.to_path_buf(), name.to_owned());
+    let removed = slots().remove(&key);
+    if let Some(slot) = removed {
+        *lock_cell(&slot.identity_cell) = None;
+    }
+    let lazy = lazy_slots().remove(&key);
+    if let Some(entry) = lazy {
+        stop_lazy_server(entry);
+    }
+}
+
 /// Connect the selected servers of `profile` and return the tools that are ready.
 ///
 /// The wait is bounded by `mcp_single_query_discovery_timeout` for a new connection and by
