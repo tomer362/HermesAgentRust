@@ -210,8 +210,8 @@ pub use session_resources::{
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,
-    MessageSearchHit, MessageSearchOptions, MessageState, MessageVisibility, SessionMessage,
-    SessionMeta, SessionReader, SessionSearchHit, any_term_query, or_relaxed_query,
+    MessageSearchHit, MessageSearchOptions, MessageState, MessageVisibility, RebuildStatus,
+    SessionMessage, SessionMeta, SessionReader, SessionSearchHit, any_term_query, or_relaxed_query,
     sanitize_fts_query, search_sessions,
 };
 pub use state_meta::{

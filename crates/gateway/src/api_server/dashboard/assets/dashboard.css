@@ -107,6 +107,7 @@ form button[type="submit"] { margin-top: 0.75rem; width: 100%; padding: 0.65rem 
 .message { border: 1px solid var(--line); border-radius: 8px; padding: 0.65rem 0.8rem; margin-bottom: 0.6rem; background: var(--panel-2); }
 .message.user { border-left: 3px solid var(--accent); }
 .message.assistant { border-left: 3px solid var(--ok); }
+.message.reasoning { border-left: 3px solid var(--muted); color: var(--muted); font-style: italic; }
 .message .role { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin-bottom: 0.25rem; }
 .message .content { white-space: pre-wrap; word-break: break-word; }
 .chat-controls { display: grid; grid-template-columns: auto 1fr auto; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }

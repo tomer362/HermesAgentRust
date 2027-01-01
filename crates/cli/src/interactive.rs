@@ -3911,6 +3911,18 @@ impl Repl {
             args.trim().to_lowercase().as_str(),
             "all" | "full" | "details"
         );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let prompt_cache = self.prompt_cache.as_ref().and_then(|host| {
+            let window = host.window(now)?;
+            hermes_providers::prompt_cache_lifecycle::clock::cache_window_payload(
+                Some(&window),
+                None,
+                false,
+                host.warming_disabled(),
+            )
+        });
         for line in crate::context_cmd::render(
             self.model.name(),
             &prompt,
@@ -3920,6 +3932,8 @@ impl Repl {
             limit,
             expanded,
             &self.root,
+            prompt_cache.as_ref(),
+            now,
         ) {
             say(self.json, &line);
         }

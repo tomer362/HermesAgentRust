@@ -18,6 +18,7 @@ pub mod cache;
 pub mod catalog;
 pub mod client;
 pub mod config;
+pub mod connector;
 pub mod content;
 pub mod elicitation_form;
 pub mod elicitation_retry;
@@ -74,6 +75,11 @@ pub use config::{
     ServerConfig, ToolFilter, TrustTier, load_servers, parse_servers, parse_servers_with,
     parse_servers_with_profile, render_text, try_load_servers,
 };
+pub use connector::{
+    BackgroundConnectorFlows, ConnectorFlowStarter, ConnectorOutcome, ConnectorProbe,
+    ConnectorProbeResult, McpConnectorRuntime, RealMcpConnector, SystemConnectorProbe,
+    connector_flow_registry, discovering_approval,
+};
 pub use content::{
     CallToolResult, MCP_MEDIA_MAX_B64_CHARS, MCP_MEDIA_MAX_BYTES, ValidatedMedia, base_media_mime,
     decode_media_block, sanitize_error, tool_error_json, validate_media_block,
@@ -120,10 +126,11 @@ pub use manage::{
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
-    CallbackResult, DEVICE_GRANT, DevicePrompt, DevicePromptFn, HermesTokenStorage, LoginFlow,
-    LoginOutcome, OAuthToken, PasteCallbackFn, TokenStorage, access_token,
-    apply_oauth_provider_defaults, cimd_eligible, discover_metadata, humanize_oauth_error,
-    is_valid_cimd_url, login_authorization_code, login_authorization_code_with_paste, login_device,
+    CallbackResult, DEVICE_GRANT, DevicePollSeam, DevicePrompt, DevicePromptFn, HermesTokenStorage,
+    LoginFlow, LoginOutcome, OAuthToken, PasteCallbackFn, SystemDevicePollSeam, TokenStorage,
+    access_token, apply_oauth_provider_defaults, cimd_eligible, discover_metadata,
+    humanize_oauth_error, is_valid_cimd_url, login_authorization_code,
+    login_authorization_code_with_paste, login_device, login_device_with_seam,
     metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
 };
 pub use oauth_flow_store::{
@@ -135,8 +142,9 @@ pub use oauth_lease::{
     OAUTH_LEASE_DIR, OAuthFlowLease, OAuthFlowLeaseStore,
 };
 pub use oauth_session::{
-    CallbackDeliveryError, FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS,
-    OAuthFlowRegistry, validate_client_redirect_uri, validate_dashboard_redirect_uri,
+    CallbackDeliveryError, DiscoveringFlowApproval, FLOW_TTL_SECS, FlowApprovalHandler,
+    FlowApprovalOutcome, FlowStart, FlowStatus, MAX_PENDING_FLOWS, OAuthFlowRegistry,
+    validate_client_redirect_uri, validate_dashboard_redirect_uri,
 };
 pub use ownership::{ConnectionOwnership, OwnershipChange, OwnershipError, OwnershipLedger};
 pub use protocol::{
@@ -157,9 +165,9 @@ pub use schema::{
 };
 pub use security::{validate_mcp_server_entry, validate_suspicious_mcp_server_entry};
 pub use session::{
-    McpSelection, SessionServerStatus, SessionTools, cached_session_statuses, server_name,
-    session_tools, session_tools_with_context, session_tools_with_context_and_servers,
-    shutdown_sessions,
+    McpSelection, SessionServerStatus, SessionTools, cached_session_statuses,
+    invalidate_server_connection, server_name, session_tools, session_tools_with_context,
+    session_tools_with_context_and_servers, shutdown_sessions,
 };
 pub use snapshot_hub::{
     SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,

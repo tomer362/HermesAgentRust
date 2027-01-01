@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1682,6 +1683,46 @@ pub struct DevicePrompt {
 
 pub type DevicePromptFn = Arc<dyn Fn(&DevicePrompt) + Send + Sync>;
 
+/// Injectable monotonic clock and sleeper for RFC 8628 device-code polling. Production uses
+/// [`SystemDevicePollSeam`]; tests inject a deterministic fake that advances virtual time without
+/// real sleeps.
+#[async_trait]
+pub trait DevicePollSeam: Send + Sync {
+    fn elapsed(&self) -> Duration;
+    async fn sleep(&self, duration: Duration);
+}
+
+/// Real-time device polling seam anchored when constructed.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemDevicePollSeam {
+    start: Instant,
+}
+
+impl Default for SystemDevicePollSeam {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemDevicePollSeam {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+#[async_trait]
+impl DevicePollSeam for SystemDevicePollSeam {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
 /// Successful login outcome. Tokens/metadata/client registration are already persisted.
 #[derive(Clone, Debug)]
 pub struct LoginOutcome {
@@ -2707,6 +2748,26 @@ pub async fn login_device(
     storage: &TokenStorage,
     prompt: Option<DevicePromptFn>,
 ) -> Result<LoginOutcome, String> {
+    login_device_with_seam(
+        server_name,
+        server_url,
+        oauth,
+        storage,
+        prompt,
+        Arc::new(SystemDevicePollSeam::new()),
+    )
+    .await
+}
+
+/// Like [`login_device`] with an injectable clock/sleep seam for deterministic polling tests.
+pub async fn login_device_with_seam(
+    server_name: &str,
+    server_url: &str,
+    oauth: &OAuthConfig,
+    storage: &TokenStorage,
+    prompt: Option<DevicePromptFn>,
+    seam: Arc<dyn DevicePollSeam>,
+) -> Result<LoginOutcome, String> {
     let effective = apply_oauth_provider_defaults(oauth, server_name, server_url);
     let http = build_http_client(&effective)?;
     let meta =
@@ -2722,6 +2783,7 @@ pub async fn login_device(
         &meta,
         timeout,
         prompt,
+        seam,
     )
     .await;
     if outcome.is_err() {
@@ -2740,6 +2802,7 @@ async fn login_device_inner(
     meta: &Map<String, Value>,
     timeout: Duration,
     prompt: Option<DevicePromptFn>,
+    seam: Arc<dyn DevicePollSeam>,
 ) -> Result<LoginOutcome, String> {
     let redirect_uri = oauth
         .redirect_uri
@@ -2816,6 +2879,7 @@ async fn login_device_inner(
             &token_endpoint,
             timeout,
             prompt,
+            seam,
         )
         .await;
     }
@@ -2853,6 +2917,7 @@ async fn login_device_inner(
         &token_endpoint,
         timeout,
         prompt,
+        seam,
     )
     .await
 }
@@ -2873,6 +2938,7 @@ async fn finish_device_flow(
     token_endpoint: &str,
     timeout: Duration,
     prompt: Option<DevicePromptFn>,
+    seam: Arc<dyn DevicePollSeam>,
 ) -> Result<LoginOutcome, String> {
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
@@ -2928,14 +2994,14 @@ async fn finish_device_flow(
             )
         );
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(deadline_secs);
+    let deadline = Duration::from_secs_f64(deadline_secs);
     let mut poll_interval = interval;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_sub(seam.elapsed());
         if remaining < poll_interval {
             return Err("Device authorization expired before approval; run login again".to_owned());
         }
-        tokio::time::sleep(poll_interval).await;
+        seam.sleep(poll_interval).await;
         let mut token_form = vec![
             ("grant_type", DEVICE_GRANT.to_owned()),
             ("device_code", device_code.clone()),

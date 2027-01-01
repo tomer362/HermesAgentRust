@@ -110,12 +110,19 @@ impl RetryClock for ManualClock {
 /// `ReliabilityPolicy::default()` matches upstream's defaults and enables the runtime empty
 /// ladder. `ReliabilityPolicy::legacy()` preserves the pre-ladder turn behavior used by the
 /// existing `run_turn` entry points (provider-owned ladders remain unchanged).
+/// Storage-boundary redactor for persisted assistant reasoning mirrors.
+pub type ReasoningRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ReliabilityPolicy {
     pub empty: EmptyResponsePolicy,
     pub truncation: TruncationPolicy,
     pub repetition_guard: bool,
     pub clock: Arc<dyn RetryClock>,
+    /// Storage-boundary redactor for persisted assistant reasoning mirrors. `None` leaves the
+    /// carrier verbatim; hosts pass a `security.redact_secrets`-gated redactor so unsigned
+    /// reasoning text is masked while signed/opaque replay blobs stay byte-exact.
+    pub reasoning_redactor: Option<ReasoningRedactor>,
 }
 
 impl fmt::Debug for ReliabilityPolicy {
@@ -136,6 +143,7 @@ impl ReliabilityPolicy {
             truncation: TruncationPolicy::default(),
             repetition_guard: true,
             clock: Arc::new(SystemClock),
+            reasoning_redactor: None,
         }
     }
 
@@ -148,12 +156,30 @@ impl ReliabilityPolicy {
             truncation: TruncationPolicy::default(),
             repetition_guard: true,
             clock: Arc::new(SystemClock),
+            reasoning_redactor: None,
         }
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn RetryClock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Attach the profile's reasoning storage redactor (see [`reliability::redact_reasoning`]).
+    pub fn with_reasoning_redactor(mut self, redactor: ReasoningRedactor) -> Self {
+        self.reasoning_redactor = Some(redactor);
+        self
+    }
+
+    /// Apply the configured storage-boundary redaction to one assistant reasoning carrier.
+    pub fn redact_reasoning(&self, items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        match self.reasoning_redactor.as_ref() {
+            Some(redact) => {
+                let redact = |text: &str| redact(text);
+                hermes_contracts::reasoning::redact_reasoning_items(&items, &redact)
+            }
+            None => items,
+        }
     }
 }
 

@@ -91,6 +91,8 @@ impl UsageSummary {
 pub struct TranscriptMessage {
     pub role: String,
     pub text: String,
+    /// Display-only stored reasoning projected from the session snapshot.
+    pub reasoning: String,
     pub name: String,
     pub args: Option<Value>,
     pub content: Option<String>,
@@ -103,6 +105,12 @@ impl TranscriptMessage {
         let text = value
             .get("text")
             .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let reasoning = value
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("reasoning_content").and_then(Value::as_str))
             .unwrap_or_default()
             .to_owned();
         let name = string_field(value, "name");
@@ -118,6 +126,7 @@ impl TranscriptMessage {
         Some(Self {
             role: role.to_owned(),
             text,
+            reasoning,
             name,
             args,
             content,

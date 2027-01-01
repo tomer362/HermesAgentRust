@@ -163,7 +163,7 @@ use hermes_gateway::api_server as gateway;
 use hermes_gateway::{background_review, session_prompt};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
-use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
+use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn_with_policy};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
@@ -6477,7 +6477,9 @@ async fn run_one_turn(
         }
     });
     let (sender, receiver) = mpsc::channel(32);
-    let run = run_turn(
+    let policy = hermes_runtime::reliability::ReliabilityPolicy::legacy()
+        .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(root));
+    let run = run_turn_with_policy(
         session,
         model,
         tools,
@@ -6490,6 +6492,7 @@ async fn run_one_turn(
             compaction,
             max_input_tokens: None,
         },
+        policy,
     );
     let output = tokio::task::spawn_blocking(move || render(receiver, json, show_reasoning));
     let (result, output) = tokio::join!(run, output);

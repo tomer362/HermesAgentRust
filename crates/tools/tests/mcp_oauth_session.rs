@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hermes_tools::mcp::{
-    MemoryOAuthFlowStore, OAuthConfig, OAuthFlowRecord, OAuthFlowRegistry, OAuthFlowStore,
-    TokenStorage, validate_client_redirect_uri,
+    FlowApprovalHandler, FlowApprovalOutcome, MemoryOAuthFlowStore, OAuthConfig, OAuthFlowRecord,
+    OAuthFlowRegistry, OAuthFlowStore, TokenStorage, validate_client_redirect_uri,
 };
 use serde_json::{Value, json};
 
@@ -616,6 +617,156 @@ async fn durable_flow_records_survive_restart_and_pending_records_fail_closed() 
             .unwrap_err(),
         "OAuth flow not found or expired"
     );
+}
+
+struct FixedApproval {
+    outcome: FlowApprovalOutcome,
+}
+
+#[async_trait]
+impl FlowApprovalHandler for FixedApproval {
+    async fn after_login(
+        &self,
+        _profile_home: &std::path::Path,
+        _server_name: &str,
+        _server_url: &str,
+        _oauth: &OAuthConfig,
+    ) -> FlowApprovalOutcome {
+        self.outcome.clone()
+    }
+}
+
+#[tokio::test]
+async fn approval_handler_tools_and_discovery_error_are_polled_and_snapshotted() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let tools = vec![json!({"name": "echo", "description": "Echo"})];
+    let registry = OAuthFlowRegistry::new().with_approval_handler(Arc::new(FixedApproval {
+        outcome: FlowApprovalOutcome {
+            tools: tools.clone(),
+            discovery_error: None,
+        },
+    }));
+    let started = registry
+        .start_flow(
+            home.path(),
+            "approved",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43230/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    assert_eq!(
+        registry.deliver_callback_flow(
+            home.path(),
+            "approved",
+            &started.session_id,
+            Some("tool-code"),
+            Some(&state),
+            None,
+            None,
+        )["ok"],
+        json!(true)
+    );
+    let terminal = registry
+        .wait_flow_terminal(home.path(), "approved", &started.session_id)
+        .await;
+    assert_eq!(terminal["status"], json!("approved"), "{terminal}");
+    assert_eq!(terminal["tools"], json!(tools));
+    assert!(terminal["discovery_error"].is_null(), "{terminal}");
+    let snapshot = registry
+        .snapshot_flow_by_id(home.path(), &started.session_id)
+        .unwrap();
+    assert_eq!(snapshot["status"], json!("approved"));
+    assert_eq!(snapshot["tools"], json!(tools));
+    assert!(snapshot["discovery_error"].is_null(), "{snapshot}");
+
+    let failing = OAuthFlowRegistry::new().with_approval_handler(Arc::new(FixedApproval {
+        outcome: FlowApprovalOutcome {
+            tools: Vec::new(),
+            discovery_error: Some("HTTP 401 unauthorized".to_owned()),
+        },
+    }));
+    let started = failing
+        .start_flow(
+            home.path(),
+            "discovery",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43231/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    failing.deliver_callback_flow(
+        home.path(),
+        "discovery",
+        &started.session_id,
+        Some("discovery-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    let terminal = failing
+        .wait_flow_terminal(home.path(), "discovery", &started.session_id)
+        .await;
+    assert_eq!(terminal["status"], json!("approved"), "{terminal}");
+    assert_eq!(terminal["tools"], json!([]));
+    assert_eq!(terminal["discovery_error"], "HTTP 401 unauthorized");
+    assert_eq!(terminal["tokens_present"], json!(true));
+    let snapshot = failing
+        .snapshot_flow_by_id(home.path(), &started.session_id)
+        .unwrap();
+    assert_eq!(snapshot["discovery_error"], "HTTP 401 unauthorized");
+}
+
+#[tokio::test]
+async fn default_approval_adopts_oauth_config_and_records_probe_error() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!(
+            "model:\n  default: safe-model\nmcp_servers:\n  remote:\n    url: {base}/mcp\n    oauth:\n      timeout: 5\n"
+        ),
+    )
+    .unwrap();
+    let registry = OAuthFlowRegistry::new();
+    let started = registry
+        .start_flow(
+            home.path(),
+            "remote",
+            &format!("{base}/mcp"),
+            &OAuthConfig {
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+            Some("http://127.0.0.1:43232/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    registry.deliver_callback_flow(
+        home.path(),
+        "remote",
+        &started.session_id,
+        Some("adopt-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    let terminal = registry
+        .wait_flow_terminal(home.path(), "remote", &started.session_id)
+        .await;
+    assert_eq!(terminal["status"], json!("approved"), "{terminal}");
+    let config_text = std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+    assert!(config_text.contains("auth: oauth"), "{config_text}");
+    // The auth fixture has no `/mcp` endpoint, so discovery records a sanitized error while the
+    // approval and tokens stay intact.
+    assert!(terminal["discovery_error"].as_str().is_some(), "{terminal}");
+    assert_eq!(terminal["tools"], json!([]));
 }
 
 #[tokio::test]

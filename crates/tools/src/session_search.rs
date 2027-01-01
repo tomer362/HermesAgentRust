@@ -507,6 +507,7 @@ impl SessionSearch {
                     None,
                     None,
                     discovery_relaxation(relaxed_from, early_empty),
+                    None,
                 );
             }
             Err(error) => return tool_error(&error.to_string()),
@@ -573,6 +574,7 @@ impl SessionSearch {
                 None,
                 None,
                 DiscoveryRelaxation::EarlyEmpty(relaxed_from),
+                index_rebuild_payload(&reader),
             );
         }
         let mut seen_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -684,6 +686,7 @@ impl SessionSearch {
             hidden,
             Some(LINK_HINT),
             discovery_relaxation(relaxed_from, false),
+            index_rebuild_payload(&reader),
         )
     }
 
@@ -1020,17 +1023,48 @@ fn invalid_bound(value: &str) -> String {
     )
 }
 
+/// Upstream `_format_timestamp`: local readable date (`%B %d, %Y at %I:%M %p`).
 fn when(timestamp: f64) -> String {
     if timestamp <= 0.0 {
         return "unknown".to_owned();
     }
     chrono::DateTime::from_timestamp(timestamp as i64, 0)
-        .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+        .map(|value| {
+            value
+                .with_timezone(&chrono::Local)
+                .format("%B %d, %Y at %I:%M %p")
+                .to_string()
+        })
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn format_timestamp(timestamp: Option<f64>) -> String {
     timestamp.map(when).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn index_rebuild_payload(reader: &SessionReader) -> Option<Value> {
+    let status = reader.fts_rebuild_status()?;
+    Some(json!({
+        "percent": status.percent,
+        "note": format!(
+            "The search index is rebuilding in the background ({}% done, {} of {} messages). Results from older messages may be incomplete until it finishes.",
+            status.percent,
+            format_count(status.indexed),
+            format_count(status.total)
+        )
+    }))
 }
 
 fn session_link(session_id: &str, profile: Option<&str>) -> String {
@@ -1065,6 +1099,7 @@ fn discovery_relaxation(relaxed_from: Option<&str>, early_empty: bool) -> Discov
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_payload(
     query: &str,
     detail: &str,
@@ -1073,6 +1108,7 @@ fn discover_payload(
     hidden: Option<Value>,
     link_hint: Option<&str>,
     relaxation: DiscoveryRelaxation<'_>,
+    index_rebuild: Option<Value>,
 ) -> String {
     let count = results.len();
     let mut payload = json!({
@@ -1113,6 +1149,9 @@ fn discover_payload(
     }
     if let Some(link_hint) = link_hint {
         insert(&mut payload, "link_hint", json!(link_hint));
+    }
+    if let Some(index_rebuild) = index_rebuild {
+        insert(&mut payload, "index_rebuild", index_rebuild);
     }
     payload.to_string()
 }
@@ -2714,6 +2753,51 @@ mod tests {
             profile_result["error"]
                 .as_str()
                 .is_some_and(|message| message.contains("profile '"))
+        );
+    }
+
+    #[test]
+    fn absolute_when_uses_upstream_local_format_and_unknown_fallback() {
+        let expected = chrono::DateTime::from_timestamp(1_767_225_600, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%B %d, %Y at %I:%M %p")
+            .to_string();
+        assert_eq!(when(1_767_225_600.0), expected);
+        assert!(expected.contains(" at "));
+        assert_eq!(when(0.0), "unknown");
+        assert_eq!(format_timestamp(None), "unknown");
+    }
+
+    #[test]
+    fn discovery_reports_deferred_index_rebuild_progress() {
+        let temporary = TempDir::new().unwrap();
+        seed(
+            temporary.path(),
+            &[("past", "Past", "cli", None, Some("user_exit"), 20.0)],
+            &[("past", "1", payload("user", "zephyrwidgets archived note"))],
+        );
+        let tool = SessionSearch::new(temporary.path());
+        let plain: Value =
+            serde_json::from_str(&tool.invoke(&json!({"query": "zephyrwidgets"}))).unwrap();
+        assert!(plain.get("index_rebuild").is_none(), "{plain}");
+
+        let connection = Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO state_meta(key, value) VALUES
+                    ('fts_rebuild_high_water', '2000'),
+                    ('fts_rebuild_progress', '500');",
+            )
+            .unwrap();
+        drop(connection);
+        let rebuilt: Value =
+            serde_json::from_str(&tool.invoke(&json!({"query": "zephyrwidgets"}))).unwrap();
+        assert_eq!(rebuilt["index_rebuild"]["percent"], 25, "{rebuilt}");
+        assert_eq!(
+            rebuilt["index_rebuild"]["note"],
+            "The search index is rebuilding in the background (25% done, 500 of 2,000 messages). Results from older messages may be incomplete until it finishes."
         );
     }
 }

@@ -95,6 +95,14 @@ impl SessionMeta {
     }
 }
 
+/// Deferred FTS rebuild progress read from `state_meta` (upstream `fts_rebuild_status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildStatus {
+    pub total: u64,
+    pub indexed: u64,
+    pub percent: u64,
+}
+
 /// One stored message normalized for search, shaping and hydration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionMessage {
@@ -423,6 +431,59 @@ impl SessionReader {
 
     pub fn metadata_map(&self) -> &HashMap<String, SessionMeta> {
         &self.metadata
+    }
+
+    /// Deferred-rebuild progress `{"total", "indexed", "percent"}`, or `None` when no rebuild
+    /// is pending / the database has no `state_meta` table (upstream `fts_rebuild_status`).
+    pub fn fts_rebuild_status(&self) -> Option<RebuildStatus> {
+        let has_state_meta: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta')",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if !has_state_meta {
+            return None;
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT key, value FROM state_meta \
+                 WHERE key IN ('fts_rebuild_high_water', 'fts_rebuild_progress')",
+            )
+            .ok()?;
+        let mut high_water: Option<i64> = None;
+        let mut progress: Option<i64> = None;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .ok()?;
+        for row in rows {
+            let (key, value) = row.ok()?;
+            let parsed = value.and_then(|value| value.trim().parse::<i64>().ok());
+            match key.as_str() {
+                "fts_rebuild_high_water" => high_water = parsed,
+                "fts_rebuild_progress" => progress = parsed,
+                _ => {}
+            }
+        }
+        let total = high_water.filter(|value| *value > 0)?;
+        let indexed = progress.unwrap_or(0).max(0);
+        let total_u64 = total as u64;
+        let indexed_u64 = indexed as u64;
+        let percent = indexed_u64
+            .saturating_mul(100)
+            .checked_div(total_u64)
+            .unwrap_or(0)
+            .min(100);
+        Some(RebuildStatus {
+            total: total_u64,
+            indexed: indexed_u64,
+            percent,
+        })
     }
 
     /// Resolve a session title to a session id, preferring the newest `"<title> #N"`
@@ -1988,5 +2049,63 @@ mod tests {
         let root = reader.resolve_lineage("c2");
         assert_eq!(root, "p");
         assert_eq!(reader.compression_lineage("c1"), vec!["p", "c1"]);
+    }
+
+    #[test]
+    fn reports_deferred_fts_rebuild_progress_from_state_meta() {
+        let temporary = TempDir::new().unwrap();
+        database(temporary.path(), &[("one", "s1", "cli", 300.0)]);
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(reader.fts_rebuild_status(), None, "missing table is quiet");
+        let connection = Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+        connection
+            .execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+            .unwrap();
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(reader.fts_rebuild_status(), None, "no row is quiet");
+        connection
+            .execute(
+                "INSERT INTO state_meta(key, value) VALUES('fts_rebuild_high_water', '0')",
+                [],
+            )
+            .unwrap();
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(
+            reader.fts_rebuild_status(),
+            None,
+            "zero high-water is quiet"
+        );
+        connection
+            .execute(
+                "UPDATE state_meta SET value = '200' WHERE key = 'fts_rebuild_high_water'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO state_meta(key, value) VALUES('fts_rebuild_progress', '50')",
+                [],
+            )
+            .unwrap();
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(
+            reader.fts_rebuild_status(),
+            Some(RebuildStatus {
+                total: 200,
+                indexed: 50,
+                percent: 25
+            })
+        );
+        connection
+            .execute(
+                "UPDATE state_meta SET value = '999' WHERE key = 'fts_rebuild_progress'",
+                [],
+            )
+            .unwrap();
+        let reader = SessionReader::open(temporary.path()).unwrap().unwrap();
+        assert_eq!(
+            reader.fts_rebuild_status().map(|status| status.percent),
+            Some(100)
+        );
     }
 }
