@@ -23,6 +23,7 @@ use hermes_tools::mcp::catalog::{
     build_server_config, builtin_presets, catalog_root, default_tools_filter, env_key_for_server,
     find_preset, get_entry, inline_env_value, list_catalog_in,
 };
+use hermes_tools::mcp::catalog_install::{SystemCatalogInstallSeam, git_install_entry};
 use hermes_tools::mcp::{
     AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, PasteCallbackFn, ProbeReport,
     ServerConfig, TokenStorage, login_authorization_code_with_paste, login_device,
@@ -1008,13 +1009,17 @@ pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
         info("Run `hermes mcp catalog` to list available entries.");
         return Ok(1);
     };
-    if entry.install.is_some() {
-        error(&format!(
-            "Catalog entry '{}' requires a git bootstrap install, which is not supported in this port",
-            entry.name
-        ));
-        return Ok(1);
-    }
+    let install_dir = if entry.install.is_some() {
+        match git_install_entry(root, &entry, &SystemCatalogInstallSeam) {
+            Ok(directory) => Some(directory),
+            Err(failure) => {
+                error(&failure.message);
+                return Ok(1);
+            }
+        }
+    } else {
+        None
+    };
     let profile_env = ProfileEnv::load(root);
     let configured = servers(root)?;
     let existing = configured.get(&entry.name).cloned();
@@ -1054,7 +1059,7 @@ pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
         );
         return Ok(1);
     }
-    let mut config = match build_server_config(&entry, None) {
+    let mut config = match build_server_config(&entry, install_dir.as_deref()) {
         Ok(config) => config,
         Err(err) => {
             error(&format!("Invalid catalog entry '{}': {err}", entry.name));
@@ -1076,10 +1081,7 @@ pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
     } else if let Some(filter) = default_tools_filter(&entry) {
         config["tools"] = filter;
     }
-    if std::io::stdin().is_terminal()
-        && entry.install.is_none()
-        && entry.tools.default_excluded.is_none()
-    {
+    if std::io::stdin().is_terminal() && entry.tools.default_excluded.is_none() {
         let probed = probe_server(root, &entry.name, &config, None)
             .map(|report| report.tools)
             .map_err(|error| redact_probe_text(&error));

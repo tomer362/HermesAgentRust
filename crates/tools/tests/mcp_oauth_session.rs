@@ -515,6 +515,8 @@ async fn durable_flow_records_survive_restart_and_pending_records_fail_closed() 
                 error_message: None,
                 created_at: now_secs(),
                 updated_at: now_secs(),
+                tools: vec![json!({"name": "stale", "description": "dropped"})],
+                discovery_error: Some("stale".to_owned()),
             },
         )
         .unwrap();
@@ -547,6 +549,13 @@ async fn durable_flow_records_survive_restart_and_pending_records_fail_closed() 
     let persisted = store.record(home.path(), "crashed-flow").unwrap();
     assert_eq!(persisted.status, "error");
     assert!(persisted.authorization_url.is_none());
+    assert!(persisted.tools.is_empty());
+    assert!(persisted.discovery_error.is_none());
+    assert!(
+        snapshot["tools"].as_array().is_some_and(Vec::is_empty),
+        "{snapshot}"
+    );
+    assert!(snapshot["discovery_error"].is_null(), "{snapshot}");
 
     // A completed flow's approval snapshot survives a fresh registry instance over the same store.
     let base = spawn_auth_server();
@@ -657,6 +666,7 @@ async fn approval_handler_tools_and_discovery_error_are_polled_and_snapshotted()
         )
         .await
         .unwrap();
+    let approved_session_id = started.session_id.clone();
     let state = query_value(&started.auth_url, "state");
     assert_eq!(
         registry.deliver_callback_flow(
@@ -720,6 +730,25 @@ async fn approval_handler_tools_and_discovery_error_are_polled_and_snapshotted()
         .snapshot_flow_by_id(home.path(), &started.session_id)
         .unwrap();
     assert_eq!(snapshot["discovery_error"], "HTTP 401 unauthorized");
+
+    // Restart hydration retains the discovered tool rows and discovery_error from durable
+    // records instead of dropping them back to empty.
+    let restarted = OAuthFlowRegistry::new();
+    let approved_snapshot = restarted
+        .snapshot_flow_by_id(home.path(), &approved_session_id)
+        .unwrap();
+    assert_eq!(approved_snapshot["status"], json!("approved"));
+    assert_eq!(approved_snapshot["tools"], json!(tools));
+    assert!(approved_snapshot["discovery_error"].is_null());
+    let restarted_discovery = restarted
+        .snapshot_flow_by_id(home.path(), &started.session_id)
+        .unwrap();
+    assert_eq!(restarted_discovery["status"], json!("approved"));
+    assert_eq!(restarted_discovery["tools"], json!([]));
+    assert_eq!(
+        restarted_discovery["discovery_error"],
+        "HTTP 401 unauthorized"
+    );
 }
 
 #[tokio::test]

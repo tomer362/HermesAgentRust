@@ -180,6 +180,9 @@ pub struct CatalogDiagnostic {
 pub struct CatalogError {
     pub message: String,
     pub future_manifest: bool,
+    /// Closed failure-class name for install diagnostics (upstream
+    /// `shared_metrics_contract.EXTENSION_MCP_FAILURE_CLASSES`).
+    pub failure_class: String,
 }
 
 impl CatalogError {
@@ -187,6 +190,7 @@ impl CatalogError {
         Self {
             message: message.into(),
             future_manifest: false,
+            failure_class: "config_invalid".to_owned(),
         }
     }
 
@@ -194,6 +198,19 @@ impl CatalogError {
         Self {
             message: message.into(),
             future_manifest: true,
+            failure_class: "config_invalid".to_owned(),
+        }
+    }
+
+    /// Manifest/install error carrying a specific failure class and default message shape.
+    pub fn with_failure_class(
+        message: impl Into<String>,
+        failure_class: impl Into<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            future_manifest: false,
+            failure_class: failure_class.into(),
         }
     }
 }

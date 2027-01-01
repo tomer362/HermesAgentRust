@@ -16,6 +16,7 @@ pub mod audit;
 pub mod blob_cache;
 pub mod cache;
 pub mod catalog;
+pub mod catalog_install;
 pub mod client;
 pub mod config;
 pub mod connector;
@@ -37,6 +38,7 @@ pub mod oauth_session;
 pub mod ownership;
 pub mod protocol;
 pub mod registry;
+pub mod response_cache;
 pub mod sampling;
 pub mod schema;
 pub mod security;
@@ -63,6 +65,10 @@ pub use catalog::{
     builtin_presets, catalog_diagnostics, catalog_root, default_tools_filter, env_key_for_server,
     find_preset, get_entry, get_entry_in, inline_env_value, list_catalog, list_catalog_in,
     parse_manifest,
+};
+pub use catalog_install::{
+    CatalogInstallSeam, CommandOutcome, MCP_INSTALLS_DIR, SystemCatalogInstallSeam,
+    find_executable, git_install_entry, install_dir, install_root, is_sha_ref,
 };
 pub use client::{
     ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
@@ -154,6 +160,11 @@ pub use protocol::{
     result_protocol_version,
 };
 pub use registry::{AdoptionGuard, McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
+pub use response_cache::{
+    DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS,
+    DEFAULT_RESPONSE_CACHE_TTL_SECS, McpResponseCache, MemoryResponseCache, ResponseCacheClock,
+    ResponseCacheConfig,
+};
 pub use sampling::{
     AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,
     SamplingBackendRequest, SamplingCallContext, SamplingConfig, SamplingLogLevel, SamplingMetrics,
