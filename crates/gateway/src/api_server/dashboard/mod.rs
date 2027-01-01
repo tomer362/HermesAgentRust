@@ -284,6 +284,7 @@ pub(super) struct DashboardState {
     model_listing_probe_injected: AtomicBool,
     pricing_prewarmer: Mutex<Option<Arc<hermes_providers::live_pricing::PricingPrewarmer>>>,
     usage_warmer: Mutex<Option<Arc<hermes_providers::usage_windows::warm::UsageWarmer>>>,
+    nous_policy_allowlist: Mutex<Arc<dyn hermes_providers::live_pricing::NousPolicyAllowlist>>,
     gateway_restart: Mutex<Arc<dyn webhooks::GatewayRestartLauncher>>,
     /// Injectable gateway start/stop lifecycle launcher seam.
     gateway_actions: Mutex<Arc<dyn gateway_control_admin::GatewayActionLauncher>>,
@@ -447,6 +448,9 @@ impl DashboardState {
             model_listing_probe_injected: AtomicBool::new(false),
             pricing_prewarmer: Mutex::new(None),
             usage_warmer: Mutex::new(None),
+            nous_policy_allowlist: Mutex::new(Arc::new(
+                hermes_providers::live_pricing::CachedNousPolicyAllowlist,
+            )),
             gateway_restart: Mutex::new(webhooks::default_gateway_restart_launcher()),
             gateway_actions: Mutex::new(gateway_control_admin::default_gateway_action_launcher()),
             lifecycle: Mutex::new(health_admin::default_lifecycle_controller()),
@@ -863,6 +867,26 @@ impl DashboardState {
             .usage_warmer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(warmer);
+    }
+
+    pub(super) fn nous_policy_allowlist(
+        &self,
+    ) -> Arc<dyn hermes_providers::live_pricing::NousPolicyAllowlist> {
+        self.nous_policy_allowlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_nous_policy_allowlist(
+        &self,
+        allowlist: Arc<dyn hermes_providers::live_pricing::NousPolicyAllowlist>,
+    ) {
+        *self
+            .nous_policy_allowlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = allowlist;
     }
 
     /// Enable production background cache warmers (pricing prewarm + account-usage refresh).

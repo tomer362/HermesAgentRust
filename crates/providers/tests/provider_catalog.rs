@@ -554,6 +554,38 @@ fn default_auxiliary_models_and_fast_tier_match_upstream() {
     );
     assert_eq!(aux_models::fast_model_from_catalog(&[]), None);
 
+    // Nous org-policy allowlist narrows the fast rung and refuses a blocked default.
+    let allowed: std::collections::BTreeSet<String> = ["vendor/allowed-flash"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let nous_live = vec![
+        "vendor/blocked-flash".to_owned(),
+        "vendor/allowed-flash".to_owned(),
+    ];
+    assert_eq!(
+        aux_models::aux_model_for_provider_with_policy(
+            "nous",
+            Some(&nous_live),
+            true,
+            Some(&allowed)
+        ),
+        Some("vendor/allowed-flash".to_owned())
+    );
+    assert_eq!(
+        aux_models::aux_model_for_provider_with_policy(
+            "nous",
+            Some(&nous_live),
+            false,
+            Some(&allowed)
+        ),
+        None
+    );
+    assert_eq!(
+        aux_models::aux_model_for_provider_with_policy("nous", Some(&nous_live), true, None),
+        Some("vendor/blocked-flash".to_owned())
+    );
+
     assert_eq!(
         aux_models::provider_vision_default("xiaomi"),
         Some("mimo-v2.5")

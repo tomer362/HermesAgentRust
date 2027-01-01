@@ -297,13 +297,16 @@ changed.
   process-local.
 - Live pricing `/v1/models` fetchers (OpenRouter/Nous Portal/AI Gateway/Novita/Kilocode/
   DeepInfra) are wired on explicit refresh/loopback and background prewarm through
-  `crates/providers/src/live_pricing.rs` and layered over models.dev rows; the router disk
-  mirror and org-policy gating for Nous Portal remain unported. See
+  `crates/providers/src/live_pricing.rs` and layered over models.dev rows; the Router catalog
+  disk mirror is seeded/read from live listings (no HTTP background warmer on a stale mirror) and
+  Nous Portal org-policy gating is wired on dashboard model options/recommended-default and the
+  auxiliary ladder helper (cached allowlist only on hot reads). See
   [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md).
 - Account usage windows are warmed in the background and persisted to the profile cache;
-  plugin `fetch_account_usage` hooks, Codex/Anthropic 401 credential repair retries on the
-  interactive path, and portal/Nous usage gauges remain bounded to the ported built-in
-  Codex/Anthropic/OpenRouter fetchers.
+  plugin `fetch_account_usage` hooks are wired on the `hermes usage` CLI fallback (see
+  [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md)) while background
+  picker warming remains bounded to the built-in fetchers. Codex/Anthropic 401 credential repair
+  retries on the interactive path remain unported; portal/Nous usage gauges are ported.
 - Plugin auxiliary task discovery is bounded to `plugins.isolation: host` with enabled plugins
   (the external Python worker); `in_process` profiles do not execute Python registrations and
   keep the built-in slots. MoA interactive CLI `configure`, `save_traces`/trace runtime and
