@@ -201,6 +201,9 @@ pub struct ModelConfig {
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
     pub reasoning: Option<ReasoningConfig>,
+    /// `agent.service_tier` normalized to the canonical tier word (`priority`, `ultrafast`,
+    /// `auto`, `cold`); `None` for unset/normal/unknown words.
+    pub service_tier: Option<String>,
     /// `agent.reasoning_overrides`, kept in profile order for Python-compatible reverse matches.
     reasoning_overrides: Vec<(String, Option<ReasoningConfig>)>,
     pub compression: CompressionConfig,
@@ -576,6 +579,11 @@ impl ModelConfig {
                 .and_then(text),
             max_turns,
             reasoning,
+            service_tier: agent
+                .and_then(|agent| field(agent, "service_tier"))
+                .and_then(text)
+                .and_then(|raw| parse_service_tier(&raw))
+                .map(str::to_owned),
             reasoning_overrides,
             compression: parse_compression(&root),
             context_length: model
@@ -919,6 +927,22 @@ pub fn parse_reasoning_effort_value(raw: &str) -> Option<ReasoningConfig> {
         "" => None,
         "none" | "false" | "off" | "disabled" => Some(ReasoningConfig::Disabled),
         level if VALID_EFFORTS.contains(&level) => Some(ReasoningConfig::Effort(level.to_owned())),
+        _ => None,
+    }
+}
+
+/// Parse `agent.service_tier` into the canonical tier word used by fast-mode routing.
+///
+/// `None` covers unset, normal/standard words and unknown values (upstream
+/// `parse_service_tier`), while explicit client picks validate separately.
+pub fn parse_service_tier(raw: &str) -> Option<&'static str> {
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "fast" | "priority" | "on" => Some("priority"),
+        "ultrafast" | "ultra" => Some("ultrafast"),
+        "auto" => Some("auto"),
+        "cold" => Some("cold"),
+        "normal" | "default" | "standard" | "off" | "none" | "" => None,
         _ => None,
     }
 }
@@ -1353,7 +1377,7 @@ mod tests {
 
 #[cfg(test)]
 mod header_tests {
-    use super::ModelConfig;
+    use super::{ModelConfig, parse_service_tier};
 
     #[test]
     fn parses_native_provider_settings_and_sections() {
@@ -1461,5 +1485,46 @@ mod header_tests {
                 .default_headers
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parses_agent_service_tier_canonical_words() {
+        assert_eq!(
+            ModelConfig::parse("agent: {service_tier: fast}")
+                .unwrap()
+                .service_tier
+                .as_deref(),
+            Some("priority")
+        );
+        assert_eq!(
+            ModelConfig::parse("agent: {service_tier: UltraFast}")
+                .unwrap()
+                .service_tier
+                .as_deref(),
+            Some("ultrafast")
+        );
+        assert_eq!(
+            ModelConfig::parse("agent: {service_tier: auto}")
+                .unwrap()
+                .service_tier
+                .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            ModelConfig::parse("agent: {service_tier: cold}")
+                .unwrap()
+                .service_tier
+                .as_deref(),
+            Some("cold")
+        );
+        for raw in ["normal", "off", "standard", "bogus", ""] {
+            assert_eq!(parse_service_tier(raw), None, "{raw}");
+            assert_eq!(
+                ModelConfig::parse(&format!("agent: {{service_tier: '{raw}'}}"))
+                    .unwrap()
+                    .service_tier,
+                None
+            );
+        }
     }
 }

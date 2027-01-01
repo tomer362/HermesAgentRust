@@ -35,12 +35,16 @@ pub struct AcpTurnRequest {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Session-scoped service-tier word (`normal`/`fast`/`auto`/`cold`/`ultrafast`).
+    pub service_tier: Option<String>,
     pub title: Option<String>,
     pub steer: SteerQueue,
     /// Host prompt bridge (ACP permissions/clarify) for the native tool loop.
     pub prompts: Option<Arc<dyn PromptClient>>,
     /// Validated editor MCP server specs attached to this session (credential-redacted Debug).
     pub mcp_servers: Vec<EditorMcpServer>,
+    /// Images staged into the profile image cache from editor prompt blocks.
+    pub attachments: Vec<crate::staging::StagedAttachment>,
     /// Editor edit-approval policy (`ask` / workspace-session / session) enforced before writes.
     pub edit_approval: Option<EditApprovalPolicy>,
 }
@@ -167,10 +171,20 @@ impl AcpRunner for ProfileTurnRunner {
             model: request.model,
             provider: request.provider,
             reasoning_effort: request.reasoning_effort,
+            service_tier: request.service_tier,
             title: request.title,
             steer: request.steer,
             prompts: request.prompts,
             mcp_servers,
+            attachments: request
+                .attachments
+                .iter()
+                .map(|attachment| hermes_rpc::backend::TurnAttachment {
+                    path: attachment.path.to_string_lossy().into_owned(),
+                    mime_type: attachment.mime_type.clone(),
+                    bytes: attachment.bytes,
+                })
+                .collect(),
             edit_approval: request.edit_approval,
         };
         self.backend.run(rpc_request, events, cancel).await
