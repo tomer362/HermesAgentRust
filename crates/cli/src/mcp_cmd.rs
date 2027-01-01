@@ -1328,10 +1328,10 @@ async fn login_one(
         if flow == LoginFlow::Browser {
             storage.restore(&snapshot, false);
         }
-        error(&format!(
-            "Authentication failed: {}",
-            sanitize_error(&message)
-        ));
+        let sanitized = sanitize_error(&message);
+        let message =
+            hermes_tools::mcp::humanize_oauth_error(name, url, &sanitized).unwrap_or(sanitized);
+        error(&format!("Authentication failed: {message}"));
         if had_previous_state {
             info("Previous OAuth state was preserved.");
         }

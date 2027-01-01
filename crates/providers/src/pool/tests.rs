@@ -1382,3 +1382,120 @@ async fn binding_adopts_peer_rotation_and_drops_removed_rows_without_refreshing(
     std::fs::write(auth_path(dir.path()), json!({"version": 1}).to_string()).unwrap();
     assert!(binding.ensure_fresh().await.is_none());
 }
+
+#[test]
+fn named_profile_falls_back_to_root_provider_singleton_and_refreshes_into_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("kid");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        auth_path(root),
+        json!({
+            "version": 1,
+            "providers": {
+                "openai-codex": {
+                    "tokens": {"access_token": "root-at", "refresh_token": "root-rt"},
+                    "last_refresh": "2026-01-01T00:00:00Z"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut pool = Pool::load(&profile, "openai-codex", Strategy::FillFirst).unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    let entry = &pool.entries()[0];
+    assert_eq!(entry.access_token, "root-at");
+    assert_eq!(entry.refresh_token.as_deref(), Some("root-rt"));
+    assert_eq!(entry.source, "device_code");
+    assert!(
+        !auth_path(&profile).exists(),
+        "borrow must not materialize a copy"
+    );
+    assert_eq!(pool.auth_write_root(), root);
+    // Selecting a borrowed singleton keeps root untouched but does not materialize profile rows.
+    let entry_id = entry.id.clone();
+    assert_eq!(pool.select(1000.0).unwrap().unwrap().id, entry_id);
+    assert!(!auth_path(&profile).exists());
+
+    // A profile auth add owns only its own row and never copies root's refresh token.
+    pool.add(Credential {
+        id: "mine01".to_owned(),
+        label: "mine".to_owned(),
+        auth_type: AUTH_TYPE_OAUTH.to_owned(),
+        priority: 0,
+        source: "manual:device_code".to_owned(),
+        access_token: "at-mine".to_owned(),
+        refresh_token: Some("rt-mine".to_owned()),
+        last_status: None,
+        last_status_at: None,
+        last_error_code: None,
+        last_error_reason: None,
+        last_error_message: None,
+        last_error_reset_at: None,
+        base_url: None,
+        expires_at: None,
+        last_refresh: None,
+        inference_base_url: None,
+        agent_key: None,
+        request_count: 0,
+        extra: serde_json::Map::new(),
+    })
+    .unwrap();
+    let profile_text = std::fs::read_to_string(auth_path(&profile)).unwrap();
+    assert!(!profile_text.contains("root-rt"), "{profile_text}");
+    assert!(profile_text.contains("mine01"), "{profile_text}");
+}
+
+#[test]
+fn borrowed_root_anthropic_singleton_refresh_writes_through_at_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles").join("kid");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        "auth:\n  adopt_external_logins: false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        auth_path(root),
+        json!({"version": 1, "active_provider": "anthropic"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".anthropic_oauth.json"),
+        json!({
+            "accessToken": "sk-ant-oat01-OLD",
+            "refreshToken": "sk-ant-ort-OLD",
+            "expiresAt": 4_102_444_800_000_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let no_claude = root.join("no-claude-config").to_string_lossy().into_owned();
+    let pool = Pool::load_with_env(&profile, "anthropic", Strategy::FillFirst, &|name| {
+        (name == "CLAUDE_CONFIG_DIR").then(|| no_claude.clone())
+    })
+    .unwrap();
+    assert_eq!(pool.entries().len(), 1);
+    assert_eq!(pool.entries()[0].source, "hermes_pkce");
+    assert_eq!(
+        pool.entries()[0].refresh_token.as_deref(),
+        Some("sk-ant-ort-OLD")
+    );
+    assert_eq!(pool.auth_write_root(), root);
+    assert!(!profile.join(".anthropic_oauth.json").exists());
+    let previous = pool.entries()[0].clone();
+    let mut updated = previous.clone();
+    updated.access_token = "sk-ant-oat01-NEW".to_owned();
+    updated.refresh_token = Some("sk-ant-ort-NEW".to_owned());
+    crate::oauth::persist_refreshed(&pool.auth_write_root(), &previous, &updated).unwrap();
+    let root_singleton: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".anthropic_oauth.json")).unwrap())
+            .unwrap();
+    assert_eq!(root_singleton["accessToken"], "sk-ant-oat01-NEW");
+    assert_eq!(root_singleton["refreshToken"], "sk-ant-ort-NEW");
+    assert!(!profile.join(".anthropic_oauth.json").exists());
+}

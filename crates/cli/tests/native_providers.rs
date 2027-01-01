@@ -1453,3 +1453,62 @@ fn azure_client_secret_chain_mints_bearer_for_foundry_request() {
     assert!(seen[0].header("api-key").is_none());
     assert_eq!(committed(&output).as_deref(), Some("azure chain ok"));
 }
+
+#[test]
+fn bedrock_cache_point_rejection_drops_only_the_rejected_placement_and_retries() {
+    let (address, task) = serve(vec![
+        Reply::Json {
+            status: 400,
+            body: json!({
+                "message": "Malformed input request: #/toolConfig/tools/18: extraneous key [cachePoint] is not permitted, please reformat your input and try again."
+            }),
+        },
+        json_reply(json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "cachepoint recovered"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 10, "outputTokens": 2}
+        })),
+    ]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: bedrock\n  default: us.amazon.nova-pro-v1:0\n  base_url: http://{address}\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key")
+        .args(["chat", "-q", "Hi", "--fixture-tools", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    let cache_point = json!({"cachePoint": {"type": "default"}});
+    let first = seen[0].json();
+    assert_eq!(
+        first["toolConfig"]["tools"].as_array().unwrap().last(),
+        Some(&cache_point)
+    );
+    assert_eq!(
+        first["system"].as_array().unwrap().last(),
+        Some(&cache_point)
+    );
+    let second = seen[1].json();
+    assert!(
+        !second["toolConfig"]["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&cache_point)
+    );
+    assert_eq!(
+        second["system"].as_array().unwrap().last(),
+        Some(&cache_point),
+        "other placements stay cached"
+    );
+    assert_eq!(committed(&output).as_deref(), Some("cachepoint recovered"));
+}

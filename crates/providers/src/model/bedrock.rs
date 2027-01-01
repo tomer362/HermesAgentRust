@@ -20,6 +20,8 @@ use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
 
 use super::reasoning_replay;
+
+mod cache_point;
 use super::truncation::{Attempt, Recovery, Step, strip_think_blocks};
 use super::{
     apply_extra_body, merge_headers, model_endpoint, read_response, record_request_trace,
@@ -34,6 +36,11 @@ use crate::tls::TlsConfig;
 
 const EMPTY_TEXT: &str = "(empty)";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
+
+/// Clear the process-wide Bedrock cachePoint rejection verdicts (tests / profile switches).
+pub fn reset_bedrock_cache_point_rejections() {
+    cache_point::reset_rejections();
+}
 
 pub struct Bedrock {
     client: Client,
@@ -398,6 +405,7 @@ impl Bedrock {
             }
             body["guardrailConfig"] = Value::Object(guardrail);
         }
+        cache_point::apply_prompt_cache_points(&mut body, &self.model);
         apply_extra_body(&mut body, &self.extra_body);
         Ok(body)
     }
@@ -506,6 +514,7 @@ impl Bedrock {
         let url = self.converse_url(&self.model)?;
         let key = self.request_key()?;
         let mut retried_redacted = false;
+        let mut retried_cache_point = false;
         let mut retried_auth = false;
         loop {
             record_request_trace(
@@ -528,9 +537,16 @@ impl Bedrock {
                     crate::native::clear_aws_cache();
                     continue;
                 }
-                if status.as_u16() == 400 && !retried_redacted {
+                if status.as_u16() == 400 {
                     let detail = String::from_utf8_lossy(&raw);
-                    if is_redacted_reasoning_rejection(&detail)
+                    if !retried_cache_point
+                        && cache_point::recover_from_rejection(&self.model, &detail, &mut body)
+                    {
+                        retried_cache_point = true;
+                        continue;
+                    }
+                    if !retried_redacted
+                        && is_redacted_reasoning_rejection(&detail)
                         && strip_redacted_reasoning(&mut body)
                     {
                         retried_redacted = true;
@@ -1784,5 +1800,79 @@ mod tests {
         )
         .unwrap();
         assert!(plain.get("additionalModelRequestFields").is_none());
+    }
+    #[test]
+    fn converse_prompt_cache_markers_apply_to_supported_families_only() {
+        cache_point::reset_rejections();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look something up",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })];
+        let history = vec![
+            Message::User {
+                content: "first".to_owned(),
+            },
+            Message::Assistant {
+                content: "reply".to_owned(),
+                reasoning: Vec::new(),
+            },
+            Message::User {
+                content: "second".to_owned(),
+            },
+        ];
+        let claude = Bedrock::with_system_prompt(
+            "http://127.0.0.1:1",
+            "us.anthropic.claude-sonnet-4-6-v1:0".to_owned(),
+            false,
+            tools.clone(),
+            Some("Be helpful.".to_owned()),
+        )
+        .unwrap()
+        .request_body(&history, None)
+        .unwrap();
+        let marker = json!({"cachePoint": {"type": "default"}});
+        assert_eq!(claude["system"].as_array().unwrap().last(), Some(&marker));
+        assert_eq!(
+            claude["toolConfig"]["tools"].as_array().unwrap().last(),
+            Some(&marker)
+        );
+        assert_eq!(
+            claude["messages"][1]["content"].as_array().unwrap().last(),
+            Some(&marker)
+        );
+        assert_ne!(
+            claude["messages"][2]["content"].as_array().unwrap().last(),
+            Some(&marker)
+        );
+
+        let llama = Bedrock::with_system_prompt(
+            "http://127.0.0.1:1",
+            "meta.llama3-70b-instruct-v1:0".to_owned(),
+            false,
+            tools,
+            Some("Be helpful.".to_owned()),
+        )
+        .unwrap()
+        .request_body(&history, None)
+        .unwrap();
+        assert!(
+            !llama["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block.get("cachePoint").is_some())
+        );
+        assert!(
+            !llama["toolConfig"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block.get("cachePoint").is_some())
+        );
+        cache_point::reset_rejections();
     }
 }

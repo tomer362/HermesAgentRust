@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use hermes_config::browser::ComputerUseSettings;
-
+use crate::computer_use::daemon::{resolve_cua_driver_app_path, validate_cua_driver_app};
 use crate::media::profile_env;
+use hermes_config::browser::ComputerUseSettings;
 
 pub const CUA_DRIVER_CMD_ENV: &str = "HERMES_CUA_DRIVER_CMD";
 pub const CUA_DRIVER_DEFAULT_CMD: &str = "cua-driver";
@@ -432,6 +432,157 @@ pub fn resolve_mcp_invocation(
     Ok((command, args))
 }
 
+/// Outcome of the bounded `hermes computer-use install` host validation/repair flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub hints: Vec<String>,
+}
+
+impl InstallOutcome {
+    fn ok(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            hints: Vec::new(),
+        }
+    }
+
+    fn fail(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            hints: vec![hint.into()],
+        }
+    }
+}
+
+/// Validate/repair the selected cua-driver for an explicit install/upgrade command.
+/// Hermes PM package acquisition is not ported: an existing binary (or explicit
+/// `HERMES_CUA_DRIVER_CMD` override, which is validated and never replaced) must satisfy the
+/// 0.20 runtime contract; on macOS the signed `CuaDriver.app` bundle is validated and
+/// LaunchServices-registered. `platform` is injectable for deterministic tests.
+pub fn install_cua_driver_for_platform(
+    profile: &Path,
+    runner: &dyn DriverRunner,
+    override_cmd: Option<&str>,
+    upgrade: bool,
+    platform: &str,
+) -> InstallOutcome {
+    let configured = override_cmd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| profile_env(profile, CUA_DRIVER_CMD_ENV));
+    let resolved = match &configured {
+        Some(override_value) => match resolve_cua_driver_cmd(profile, Some(override_value)) {
+            Some(path) => path,
+            None => {
+                return InstallOutcome::fail(
+                    format!(
+                        "HERMES_CUA_DRIVER_CMD does not resolve to an executable: {override_value}"
+                    ),
+                    "Fix or unset the override before running computer-use install.",
+                );
+            }
+        },
+        None => match resolve_cua_driver_cmd(profile, None) {
+            Some(path) => path,
+            None => {
+                return InstallOutcome::fail(
+                    "PM did not select a usable cua-driver executable.",
+                    "Install cua-driver yourself and put it on PATH or set HERMES_CUA_DRIVER_CMD; Hermes PM package acquisition is not ported.",
+                );
+            }
+        },
+    };
+    let binary = resolved.to_string_lossy().into_owned();
+    let contract = cua_driver_runtime_contract_status(profile, runner, Some(&binary));
+    if !contract.ready {
+        let reason = if contract.reason.is_empty() {
+            "unknown error".to_owned()
+        } else {
+            contract.reason.clone()
+        };
+        let hint = if configured.is_some() {
+            "Update the binary selected by HERMES_CUA_DRIVER_CMD, or unset the override."
+        } else {
+            "Run: hermes computer-use doctor"
+        };
+        return InstallOutcome::fail(
+            format!("cua-driver runtime contract is unusable: {reason}."),
+            hint,
+        );
+    }
+    if platform == "darwin" {
+        let Some(app) = resolve_cua_driver_app_path(&binary) else {
+            return InstallOutcome::fail(
+                "macOS computer use requires the signed CuaDriver.app, not a bare binary.",
+                "The PM cua-driver package must include its signed macOS app bundle.",
+            );
+        };
+        let settings = ComputerUseSettings::parse(
+            &crate::profile_config::read_config(profile).unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        if let Err(error) = validate_cua_driver_app(&app, runner, settings.allow_unsigned_driver) {
+            return InstallOutcome::fail(
+                format!("cua-driver macOS app registration failed: {error}"),
+                "Use an official signed CuaDriver.app, or set computer_use.allow_unsigned_driver for local builds.",
+            );
+        }
+        let app_text = app.to_string_lossy().into_owned();
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+        match runner.run(lsregister, &["-f", &app_text], Duration::from_secs(15), &[]) {
+            Ok(output) if output.status == 0 => {}
+            Ok(output) => {
+                let tail = if output.stderr.trim().is_empty() {
+                    output.stdout.trim()
+                } else {
+                    output.stderr.trim()
+                };
+                return InstallOutcome::fail(
+                    format!(
+                        "cua-driver macOS app registration failed: {}",
+                        tail.lines().last().unwrap_or("lsregister failed")
+                    ),
+                    "Run `hermes computer-use doctor` and check the CuaDriver.app bundle.",
+                );
+            }
+            Err(error) => {
+                return InstallOutcome::fail(
+                    format!("cua-driver macOS app registration failed: {error}"),
+                    "Run `hermes computer-use doctor` and check the CuaDriver.app bundle.",
+                );
+            }
+        }
+    }
+    let version = contract.version.as_deref().unwrap_or("unknown version");
+    let mut message = format!("cua-driver ready: {version}.");
+    if upgrade && configured.is_none() {
+        message.push_str(" PM package upgrade reconciliation is external in this port.");
+    }
+    InstallOutcome::ok(message)
+}
+
+/// Production [`install_cua_driver_for_platform`] for the host OS.
+pub fn install_cua_driver_with(
+    profile: &Path,
+    runner: &dyn DriverRunner,
+    override_cmd: Option<&str>,
+    upgrade: bool,
+) -> InstallOutcome {
+    let platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        "linux"
+    };
+    install_cua_driver_for_platform(profile, runner, override_cmd, upgrade, platform)
+}
+
 /// Permission mode validated against `computer_use.permission_mode`.
 pub fn permission_mode(settings: &ComputerUseSettings) -> &str {
     match settings.permission_mode.as_str() {
@@ -553,6 +704,138 @@ mod tests {
             "{}",
             status.reason
         );
+    }
+
+    #[test]
+    fn install_validates_override_contract_and_macos_app_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join(".env"), "PATH=/nonexistent\n").unwrap();
+        let binary = temp.path().join("cua-driver");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let binary_text = binary.to_string_lossy().into_owned();
+
+        // Broken explicit override is refused and never replaced.
+        let runner = FakeRunner::new(vec![]);
+        let missing_override = temp.path().join("no-such-cua-driver");
+        let outcome = install_cua_driver_for_platform(
+            &profile,
+            &runner,
+            Some(&missing_override.to_string_lossy()),
+            false,
+            "linux",
+        );
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .message
+                .contains("does not resolve to an executable")
+        );
+        assert!(
+            outcome
+                .hints
+                .iter()
+                .any(|hint| hint.contains("Fix or unset"))
+        );
+
+        // No override and nothing on PATH: PM acquisition is not ported, fail closed.
+        let outcome = install_cua_driver_for_platform(&profile, &runner, None, false, "linux");
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .message
+                .contains("PM did not select a usable cua-driver")
+        );
+
+        // Valid override + manifest contract succeeds.
+        let runner = FakeRunner::new(vec![Ok(CommandOutput {
+            status: 0,
+            stdout: manifest("0.21.0").to_string(),
+            stderr: String::new(),
+        })]);
+        let outcome =
+            install_cua_driver_for_platform(&profile, &runner, Some(&binary_text), false, "linux");
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(outcome.message.contains("cua-driver ready: 0.21.0"));
+
+        // Unusable runtime contract names the reason and points at the override.
+        let runner = FakeRunner::new(vec![Ok(CommandOutput {
+            status: 1,
+            stdout: String::new(),
+            stderr: "bad flag".to_owned(),
+        })]);
+        let outcome =
+            install_cua_driver_for_platform(&profile, &runner, Some(&binary_text), false, "linux");
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("runtime contract is unusable"));
+        assert!(outcome.message.contains("bad flag"), "{}", outcome.message);
+        assert!(
+            outcome
+                .hints
+                .iter()
+                .any(|hint| hint.contains("HERMES_CUA_DRIVER_CMD"))
+        );
+
+        // macOS requires CuaDriver.app, then validates the signature and registers it.
+        let runner = FakeRunner::new(vec![Ok(CommandOutput {
+            status: 0,
+            stdout: manifest("0.22.0").to_string(),
+            stderr: String::new(),
+        })]);
+        let bare =
+            install_cua_driver_for_platform(&profile, &runner, Some(&binary_text), false, "darwin");
+        assert!(!bare.ok);
+        assert!(
+            bare.message.contains("signed CuaDriver.app"),
+            "{}",
+            bare.message
+        );
+
+        let app = temp.path().join("CuaDriver.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let app_binary = app.join("Contents/MacOS/cua-driver");
+        std::fs::write(&app_binary, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&app_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runner = FakeRunner::new(vec![
+            Ok(CommandOutput {
+                status: 0,
+                stdout: manifest("0.22.0").to_string(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: "Identifier=com.trycua.driver\nTeamIdentifier=4YEC26S9KF\n".to_owned(),
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        ]);
+        let outcome = install_cua_driver_for_platform(
+            &profile,
+            &runner,
+            Some(&app_binary.to_string_lossy()),
+            true,
+            "darwin",
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(outcome.message.contains("cua-driver ready: 0.22.0"));
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|call| call == "manifest"));
+        assert!(calls.iter().any(|call| call.starts_with("-dv")));
+        assert!(calls.iter().any(|call| call.starts_with("-f")));
     }
 
     #[test]

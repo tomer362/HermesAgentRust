@@ -538,6 +538,16 @@ pub fn utility_tool_specs() -> Vec<UtilityToolSpec> {
             "additionalProperties": true
         }),
     );
+    let mut resource_subscribe_props = Map::new();
+    resource_subscribe_props.insert(
+        "uri".to_owned(),
+        json!({"type": "string", "description": "URI of the resource to subscribe to"}),
+    );
+    let mut resource_unsubscribe_props = Map::new();
+    resource_unsubscribe_props.insert(
+        "uri".to_owned(),
+        json!({"type": "string", "description": "URI of the resource to unsubscribe from"}),
+    );
     let mut subscribe_props = Map::new();
     subscribe_props.insert(
         "name".to_owned(),
@@ -605,6 +615,18 @@ pub fn utility_tool_specs() -> Vec<UtilityToolSpec> {
             "Get a prompt by name from MCP server '{server}'".to_owned(),
             get_prompt_props,
             Some(vec!["name".to_owned()]),
+        ),
+        (
+            UtilityKind::SubscribeResource,
+            "Subscribe to update notifications for a resource URI from MCP server '{server}'".to_owned(),
+            resource_subscribe_props,
+            Some(vec!["uri".to_owned()]),
+        ),
+        (
+            UtilityKind::UnsubscribeResource,
+            "Unsubscribe from update notifications for a resource URI from MCP server '{server}'".to_owned(),
+            resource_unsubscribe_props,
+            Some(vec!["uri".to_owned()]),
         ),
         (
             UtilityKind::ListEventTypes,

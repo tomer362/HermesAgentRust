@@ -494,15 +494,27 @@ fn normalize_base_url(selection: &mut Selection) {
     }
 }
 
-async fn provider_models(_root: &Path, slug: &str, listed: &[String]) -> Vec<String> {
-    if !listed.is_empty() {
-        return listed.to_vec();
+async fn provider_models(root: &Path, slug: &str, listed: &[String]) -> Vec<String> {
+    let models: Vec<String> = if !listed.is_empty() {
+        listed.to_vec()
+    } else {
+        let curated = catalog::static_catalog(slug);
+        if !curated.is_empty() {
+            curated.iter().map(|model| (*model).to_owned()).collect()
+        } else {
+            hermes_providers::live_catalog::static_fallback_models(slug)
+        }
+    };
+    if catalog::normalize_provider(slug) == "nous"
+        && let Some(allowed) = hermes_providers::live_pricing::nous_policy_allowed_ids(root).await
+    {
+        return hermes_providers::live_pricing::restrict_to_nous_policy(
+            &models,
+            Some(&allowed),
+            true,
+        );
     }
-    let curated = catalog::static_catalog(slug);
-    if !curated.is_empty() {
-        return curated.iter().map(|model| (*model).to_owned()).collect();
-    }
-    hermes_providers::live_catalog::static_fallback_models(slug)
+    models
 }
 
 fn provider_requires_credential(slug: &str) -> bool {

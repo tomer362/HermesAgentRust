@@ -11,12 +11,24 @@
 //! deterministic copy/consent/platform half with injectable lock detection.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 pub const UNSUPPORTED_CHANNEL: &str = "__unsupported_channel__";
 pub const PROFILE_LOCKED_PREFIX: &str = "[profile-locked] ";
 pub const SNAPSHOT_DONE_MARKER: &str = ".hermes-snapshot-complete";
+
+/// Budget for one auth DB's SQLite online backup (upstream `_AUTH_BACKUP_DEADLINE_S`).
+pub const AUTH_BACKUP_DEADLINE: Duration = Duration::from_secs(5);
+/// Short best-effort budget for non-session auth DBs (passwords/autofill, upstream
+/// `_OPTIONAL_AUTH_BACKUP_DEADLINE_S`).
+pub const OPTIONAL_AUTH_BACKUP_DEADLINE: Duration = Duration::from_millis(500);
+/// Upstream `_AUTH_DB_LOCKED`: a held write lock makes every step fail with unchanged remaining.
+pub const AUTH_DB_LOCKED: &str = "SQLite backup made no progress within five seconds — a running browser holds a write lock on it";
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const AUTH_BACKUP_STEP_PAGES: i32 = 256;
+const AUTH_BACKUP_PAUSE: Duration = Duration::from_millis(10);
 
 /// Files re-synced from the live profile on every consented launch (relative to a browser
 /// profile dir; mirrored into the copy's `Default`).
@@ -725,10 +737,135 @@ pub fn snapshot_error(err: &str) -> String {
     format!("browser.use_real_profile is on, but {err}")
 }
 
-fn unavailable_auth_dbs_error(browser: &str, failed: &[String]) -> String {
-    let names = failed.join(", ");
+fn unavailable_auth_dbs_error(browser: &str, failed: &[(String, String)]) -> String {
+    let names = failed
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if failed.iter().all(|(_, reason)| reason == AUTH_DB_LOCKED) {
+        return format!(
+            "{browser} is running and holds the profile's {names} with a write lock, so their SQLite backup made no progress within five seconds. Hermes does not fall back to a raw file copy (it could lose committed logins). Fully quit {browser} (including any background instance) and retry, or turn browser.use_real_profile off."
+        );
+    }
+    let details = failed
+        .iter()
+        .map(|(name, reason)| format!("{name}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("; ");
     format!(
-        "could not read the '{browser}' profile's login data ({names}). Close {browser} and retry, or turn browser.use_real_profile off."
+        "could not read the '{browser}' profile's login data ({details}). Close {browser} and retry, or turn browser.use_real_profile off."
+    )
+}
+
+fn looks_like_sqlite_database(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && header == *SQLITE_HEADER
+}
+
+/// Copy one auth file using SQLite's online-backup API for SQLite databases and a private
+/// atomic file copy for plain files (e.g. `Preferences`). A failed backup never falls back to a
+/// raw database copy. `clock` and `pause` are injectable so deadline behavior is deterministic.
+pub fn copy_auth_file_with(
+    source: &Path,
+    destination: &Path,
+    deadline: Duration,
+    clock: &dyn Fn() -> Instant,
+    pause: &dyn Fn(Duration),
+) -> Result<(), String> {
+    let base = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !SQLITE_AUTH_DBS.contains(&base) || !looks_like_sqlite_database(source) {
+        return copy_file_private(source, destination);
+    }
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        set_private_dir(parent);
+    }
+    let temporary = destination.with_extension("hermes-tmp");
+    let _ = std::fs::remove_file(&temporary);
+    let _ = std::fs::remove_file(format!("{}-wal", temporary.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", temporary.display()));
+    let result = (|| -> Result<(), String> {
+        let connection = rusqlite::Connection::open_with_flags(
+            source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut output =
+            rusqlite::Connection::open(&temporary).map_err(|error| error.to_string())?;
+        let backup = rusqlite::backup::Backup::new(&connection, &mut output)
+            .map_err(|error| error.to_string())?;
+        let started = clock();
+        let mut last_remaining: Option<i32> = None;
+        loop {
+            let step = backup
+                .step(AUTH_BACKUP_STEP_PAGES)
+                .map_err(|error| error.to_string())?;
+            let progress = backup.progress();
+            let before = last_remaining.unwrap_or(progress.pagecount);
+            last_remaining = Some(progress.remaining);
+            match step {
+                rusqlite::backup::StepResult::Done => break,
+                rusqlite::backup::StepResult::More
+                | rusqlite::backup::StepResult::Busy
+                | rusqlite::backup::StepResult::Locked => {
+                    let now = clock();
+                    if now.saturating_duration_since(started) >= deadline {
+                        if progress.remaining < before {
+                            return Err(format!(
+                                "SQLite backup exceeded {}s while still making progress",
+                                deadline.as_secs_f64()
+                            ));
+                        }
+                        return Err(AUTH_DB_LOCKED.to_owned());
+                    }
+                    if matches!(
+                        step,
+                        rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked
+                    ) {
+                        pause(AUTH_BACKUP_PAUSE);
+                    }
+                }
+                _ => return Err(format!("SQLite backup step returned {step:?}")),
+            }
+        }
+        drop(backup);
+        output
+            .execute_batch("PRAGMA journal_mode=DELETE;")
+            .map_err(|error| error.to_string())?;
+        drop(output);
+        drop(connection);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    set_private_file(&temporary);
+    let destination_wal = format!("{}-wal", destination.display());
+    let destination_shm = format!("{}-shm", destination.display());
+    let _ = std::fs::remove_file(&destination_wal);
+    let _ = std::fs::remove_file(&destination_shm);
+    std::fs::rename(&temporary, destination).map_err(|error| error.to_string())?;
+    set_private_file(destination);
+    Ok(())
+}
+
+/// Production [`copy_auth_file_with`] using the real monotonic clock and a short retry pause.
+pub fn copy_auth_file(source: &Path, destination: &Path, deadline: Duration) -> Result<(), String> {
+    copy_auth_file_with(
+        source,
+        destination,
+        deadline,
+        &Instant::now,
+        &std::thread::sleep,
     )
 }
 
@@ -1012,20 +1149,29 @@ pub fn snapshot_real_profile(
     if !populated {
         copy_profile_tree(&source_default, &destination_default, &mut copied_files)?;
     }
-    let mut failed: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     for relative in AUTH_REFRESH_PROFILE_FILES {
         let source = source_default.join(relative);
         if !source.is_file() {
             continue;
         }
         let destination = destination_default.join(relative);
-        if let Err(_error) = copy_file_private(&source, &destination) {
-            let base = Path::new(relative)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(relative);
-            if SESSION_AUTH_DBS.contains(&base) {
-                failed.push((*relative).to_owned());
+        let base = Path::new(relative)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(relative);
+        let session_db = SESSION_AUTH_DBS.contains(&base);
+        let deadline = if session_db {
+            AUTH_BACKUP_DEADLINE
+        } else {
+            OPTIONAL_AUTH_BACKUP_DEADLINE
+        };
+        if let Err(reason) = copy_auth_file(&source, &destination, deadline) {
+            if session_db {
+                failed.push(((*relative).to_owned(), reason));
+            } else if SQLITE_AUTH_DBS.contains(&base) {
+                // Locked password/autofill DBs are skipped so session cookies still copy.
+                continue;
             }
         }
     }
@@ -1454,6 +1600,120 @@ mod tests {
         assert_eq!(logins[0].origin_url, "https://example.com/login");
         assert_eq!(logins[0].username, "me@example.com");
         assert!(login_data_present(&copy));
+    }
+
+    #[test]
+    fn sqlite_online_backup_preserves_committed_wal_rows_and_no_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let default = temp.path().join("source/Default");
+        std::fs::create_dir_all(default.join("Network")).unwrap();
+        let source = default.join("Network/Cookies");
+        let writer = rusqlite::Connection::open(&source).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE cookies (host_key TEXT, name TEXT);
+                 INSERT INTO cookies VALUES ('example.test', 'sid');
+                 INSERT INTO cookies VALUES ('example.test', 'theme');",
+            )
+            .unwrap();
+        // Keep the writer connection open so the committed rows still live in the WAL.
+        let destination = temp.path().join("copy/Default/Network/Cookies");
+        copy_auth_file(&source, &destination, AUTH_BACKUP_DEADLINE).unwrap();
+        drop(writer);
+        assert!(
+            !temp
+                .path()
+                .join("copy/Default/Network/Cookies-wal")
+                .exists()
+        );
+        assert!(
+            !temp
+                .path()
+                .join("copy/Default/Network/Cookies-shm")
+                .exists()
+        );
+        let connection = rusqlite::Connection::open(&destination).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM cookies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn sqlite_online_backup_times_out_with_locked_reason_and_never_raw_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Default/Cookies");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        {
+            let connection = rusqlite::Connection::open(&source).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=DELETE;
+                     CREATE TABLE cookies (name TEXT);
+                     INSERT INTO cookies VALUES ('sid');",
+                )
+                .unwrap();
+        }
+        let locker = rusqlite::Connection::open(&source).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let destination = temp.path().join("copy/Default/Cookies");
+        let base = Instant::now();
+        let ticks = std::cell::Cell::new(0u32);
+        let clock = || {
+            let tick = ticks.get();
+            ticks.set(tick + 1);
+            base + Duration::from_secs(u64::from(tick) * 10)
+        };
+        let no_pause = |_duration: Duration| {};
+        let error = copy_auth_file_with(
+            &source,
+            &destination,
+            Duration::from_secs(5),
+            &clock,
+            &no_pause,
+        )
+        .unwrap_err();
+        assert_eq!(error, AUTH_DB_LOCKED, "{error}");
+        assert!(!destination.exists());
+        assert!(!temp.path().join("copy/Default/Cookies.hermes-tmp").exists());
+        locker.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn auth_backup_failure_messages_name_session_db_and_reason() {
+        let locked = unavailable_auth_dbs_error(
+            "chrome",
+            &[("Network/Cookies".to_owned(), AUTH_DB_LOCKED.to_owned())],
+        );
+        assert!(locked.contains("Network/Cookies"), "{locked}");
+        assert!(
+            locked.contains("does not fall back to a raw file copy"),
+            "{locked}"
+        );
+        let unreadable = unavailable_auth_dbs_error(
+            "brave",
+            &[(
+                "Network/Cookies".to_owned(),
+                "database is locked".to_owned(),
+            )],
+        );
+        assert!(
+            unreadable.contains("Network/Cookies: database is locked"),
+            "{unreadable}"
+        );
+        assert!(unreadable.contains("Close brave"), "{unreadable}");
     }
 
     #[test]

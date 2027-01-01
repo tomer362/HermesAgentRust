@@ -156,7 +156,11 @@ impl Binding {
     }
 
     async fn refresh(&mut self) -> Option<String> {
-        match oauth::refresh_credential_for_root(Some(&self.root), &self.current).await {
+        let owner_root = self
+            .pool()
+            .map(|pool| pool.auth_write_root())
+            .unwrap_or_else(|_| self.root.clone());
+        match oauth::refresh_credential_for_root(Some(&owner_root), &self.current).await {
             Ok(updated) => {
                 if let Err(error) = self.pool().and_then(|mut pool| pool.update(&updated)) {
                     eprintln!("credential pool: could not save the refreshed credential: {error}");

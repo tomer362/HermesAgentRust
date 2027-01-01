@@ -18,6 +18,7 @@ use hermes_runtime::clock::Clock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::auth_store::AuthStoreLock;
 use crate::background::{BackgroundWorker, ThreadWorker};
 use crate::capabilities::{
     BUILTIN_MODEL_METADATA, PROVIDER_TO_MODELS_DEV, models_dev_id_for,
@@ -385,7 +386,12 @@ fn clear_etag_quietly(profile_root: &Path) {
     let _ = std::fs::remove_file(models_dev_etag_path(profile_root));
 }
 
+fn cache_lock(profile_root: &Path) -> Option<AuthStoreLock> {
+    AuthStoreLock::acquire_path(&models_dev_cache_path(profile_root)).ok()
+}
+
 fn quarantine_corrupt_cache(profile_root: &Path) {
+    let _lock = cache_lock(profile_root);
     let path = models_dev_cache_path(profile_root);
     let corrupt = models_dev_corrupt_cache_path(profile_root);
     let _ = std::fs::remove_file(&corrupt);
@@ -482,9 +488,15 @@ fn write_text_atomic(path: &Path, text: &str) -> bool {
     file.persist(path).is_ok()
 }
 
-/// Persist a validated registry to the profile disk cache.
+/// Persist a validated registry to the profile disk cache. Writers take the cross-process
+/// sibling `.lock` beside the cache file so concurrent API/CLI/dashboard processes cannot
+/// interleave a cache body and its ETag sidecar.
 pub fn write_models_dev_cache(profile_root: &Path, registry: &Value) -> bool {
-    validate_registry(registry) && write_json_atomic(&models_dev_cache_path(profile_root), registry)
+    if !validate_registry(registry) {
+        return false;
+    }
+    let _lock = cache_lock(profile_root);
+    write_json_atomic(&models_dev_cache_path(profile_root), registry)
 }
 
 /// Last-known models.dev ETag from the disk sidecar, or `None` if missing/empty.
@@ -496,6 +508,7 @@ pub fn read_models_dev_etag(profile_root: &Path) -> Option<String> {
 
 /// Persist the ETag sidecar atomically (owner-only on Unix).
 pub fn write_models_dev_etag(profile_root: &Path, etag: &str) -> bool {
+    let _lock = cache_lock(profile_root);
     let etag = etag.trim();
     if etag.is_empty() {
         clear_etag_quietly(profile_root);
@@ -506,6 +519,7 @@ pub fn write_models_dev_etag(profile_root: &Path, etag: &str) -> bool {
 
 /// Remove the ETag sidecar (next fetch is unconditional).
 pub fn clear_models_dev_etag(profile_root: &Path) {
+    let _lock = cache_lock(profile_root);
     clear_etag_quietly(profile_root);
 }
 
@@ -518,6 +532,7 @@ fn write_models_dev_cache_with_etag(
     if !validate_registry(registry) {
         return false;
     }
+    let _lock = cache_lock(profile_root);
     if !write_json_atomic_at(&models_dev_cache_path(profile_root), registry, modified_at) {
         return false;
     }
@@ -583,6 +598,7 @@ pub fn clear_models_dev_backoff(profile_root: Option<&Path>) {
 
 /// Remove the profile's models.dev disk cache, ETag sidecar and reset fetch backoff.
 pub fn clear_models_dev_cache(profile_root: &Path) {
+    let _lock = cache_lock(profile_root);
     let _ = std::fs::remove_file(models_dev_cache_path(profile_root));
     clear_etag_quietly(profile_root);
     clear_models_dev_backoff(Some(profile_root));
@@ -649,6 +665,7 @@ pub fn load_models_dev(
         }
         Ok(ModelsDevFetch::NotModified) => {
             if let Some((value, _)) = disk {
+                let _lock = cache_lock(profile_root);
                 set_file_modified(&models_dev_cache_path(profile_root), Some(now));
                 backoff_map()
                     .lock()

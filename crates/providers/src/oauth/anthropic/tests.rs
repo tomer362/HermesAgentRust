@@ -263,3 +263,184 @@ fn claude_code_credentials_file_is_read_and_validated() {
     std::fs::write(&path, "{}").unwrap();
     assert!(read_credentials_file(&path).is_none());
 }
+
+#[derive(Default)]
+struct FakeKeychain {
+    item: Mutex<Option<(String, Value)>>,
+    writes: Mutex<Vec<(String, Value)>>,
+    error: Mutex<Option<String>>,
+}
+
+impl ClaudeCodeKeychain for FakeKeychain {
+    fn find_item(&self, spent_refresh_token: &str) -> Result<Option<(String, Value)>, String> {
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        let item = self.item.lock().unwrap().clone();
+        Ok(item.filter(|(_, payload)| {
+            payload
+                .get("claudeAiOauth")
+                .and_then(|oauth| oauth.get("refreshToken"))
+                .and_then(Value::as_str)
+                == Some(spent_refresh_token)
+        }))
+    }
+
+    fn write_item(&self, account: &str, payload: &Value) -> Result<(), String> {
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        self.writes
+            .lock()
+            .unwrap()
+            .push((account.to_owned(), payload.clone()));
+        Ok(())
+    }
+}
+
+#[test]
+fn keychain_mirror_preserves_metadata_updates_scopes_and_skips_other_logins() {
+    let state = TokenState {
+        access_token: "new-access".to_owned(),
+        refresh_token: "new-refresh".to_owned(),
+        expires_at_ms: 9_999_999,
+        scopes: vec!["user:inference".to_owned(), "user:profile".to_owned()],
+    };
+    let keychain = FakeKeychain::default();
+    *keychain.item.lock().unwrap() = Some((
+        "claude-account".to_owned(),
+        json!({
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1,
+                "subscriptionType": "max",
+                "rateLimitTier": "tier-1",
+                "scopes": ["user:inference"],
+                "refreshTokenExpiresAt": 5,
+                "accountUuid": "acct-1"
+            },
+            "other": {"keep": true}
+        }),
+    ));
+    mirror_claude_code_credentials_to_keychain(&keychain, &state, "old-refresh").unwrap();
+    {
+        let writes = keychain.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "claude-account");
+        let payload = &writes[0].1;
+        assert_eq!(payload["other"]["keep"], true);
+        assert_eq!(payload["claudeAiOauth"]["accessToken"], "new-access");
+        assert_eq!(payload["claudeAiOauth"]["refreshToken"], "new-refresh");
+        assert_eq!(payload["claudeAiOauth"]["expiresAt"], 9_999_999);
+        assert_eq!(payload["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(payload["claudeAiOauth"]["rateLimitTier"], "tier-1");
+        assert_eq!(payload["claudeAiOauth"]["accountUuid"], "acct-1");
+        assert_eq!(
+            payload["claudeAiOauth"]["scopes"],
+            json!(["user:inference", "user:profile"])
+        );
+        assert!(
+            payload["claudeAiOauth"]
+                .get("refreshTokenExpiresAt")
+                .is_none()
+        );
+    }
+
+    // No item holding the spent pair (missing or another login) is a no-op, never a new item.
+    let empty = FakeKeychain::default();
+    mirror_claude_code_credentials_to_keychain(&empty, &state, "old-refresh").unwrap();
+    assert!(empty.writes.lock().unwrap().is_empty());
+    let different = FakeKeychain::default();
+    *different.item.lock().unwrap() = Some((
+        "claude-account".to_owned(),
+        json!({"claudeAiOauth": {"refreshToken": "someone-else"}}),
+    ));
+    mirror_claude_code_credentials_to_keychain(&different, &state, "old-refresh").unwrap();
+    assert!(different.writes.lock().unwrap().is_empty());
+    // Empty spent token never touches the keychain.
+    mirror_claude_code_credentials_to_keychain(&keychain, &state, "").unwrap();
+    assert_eq!(keychain.writes.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn keychain_line_limit_and_unreadable_item_fail_closed() {
+    let state = TokenState {
+        access_token: "new-access".to_owned(),
+        refresh_token: "new-refresh".to_owned(),
+        expires_at_ms: 9_999_999,
+        scopes: Vec::new(),
+    };
+    let huge = "x".repeat(4000);
+    let keychain = FakeKeychain::default();
+    *keychain.item.lock().unwrap() = Some((
+        "claude-account".to_owned(),
+        json!({"claudeAiOauth": {"refreshToken": "old-refresh", "padding": huge}}),
+    ));
+    assert!(claude_code_keychain_blocks_refresh(
+        &keychain,
+        "old-refresh"
+    ));
+    let error =
+        mirror_claude_code_credentials_to_keychain(&keychain, &state, "old-refresh").unwrap_err();
+    assert!(error.message.contains("too large"), "{}", error.message);
+    assert!(keychain.writes.lock().unwrap().is_empty());
+
+    let small = FakeKeychain::default();
+    *small.item.lock().unwrap() = Some((
+        "claude-account".to_owned(),
+        json!({"claudeAiOauth": {"refreshToken": "old-refresh"}}),
+    ));
+    assert!(!claude_code_keychain_blocks_refresh(&small, "old-refresh"));
+    assert!(!claude_code_keychain_blocks_refresh(
+        &small,
+        "another-refresh"
+    ));
+
+    let failing = FakeKeychain::default();
+    *failing.error.lock().unwrap() = Some("security unavailable".to_owned());
+    let error =
+        mirror_claude_code_credentials_to_keychain(&failing, &state, "old-refresh").unwrap_err();
+    assert!(
+        error.message.contains("Keychain lookup failed"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn write_claude_code_credentials_with_keychain_writes_file_then_mirrors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".credentials.json");
+    std::fs::write(
+        &path,
+        json!({"claudeAiOauth": {"accessToken": "old", "refreshToken": "old-refresh", "expiresAt": 1, "subscriptionType": "pro", "scopes": ["user:inference"]}})
+            .to_string(),
+    )
+    .unwrap();
+    let keychain = FakeKeychain::default();
+    *keychain.item.lock().unwrap() = Some((
+        "claude-account".to_owned(),
+        json!({"claudeAiOauth": {"accessToken": "old", "refreshToken": "old-refresh", "expiresAt": 1, "subscriptionType": "pro", "rateLimitTier": "tier-2"}}),
+    ));
+    let state = TokenState {
+        access_token: "new-access".to_owned(),
+        refresh_token: "new-refresh".to_owned(),
+        expires_at_ms: 9_999_999,
+        scopes: Vec::new(),
+    };
+    write_claude_code_credentials_with_keychain(&path, &state, "old-refresh", &keychain).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(file["claudeAiOauth"]["accessToken"], "new-access");
+    assert_eq!(file["claudeAiOauth"]["subscriptionType"], "pro");
+    assert_eq!(file["claudeAiOauth"]["scopes"], json!(["user:inference"]));
+    let writes = keychain.writes.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1["claudeAiOauth"]["rateLimitTier"], "tier-2");
+    assert_eq!(writes[0].1["claudeAiOauth"]["refreshToken"], "new-refresh");
+    let (line, bytes) = keychain_mirror_line("claude-account", &writes[0].1).unwrap();
+    assert!(line.starts_with(
+        "add-generic-password -U -a \"claude-account\" -s \"Claude Code-credentials\" -X "
+    ));
+    assert_eq!(bytes, line.trim_end_matches('\n').len());
+}
