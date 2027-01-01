@@ -1380,7 +1380,7 @@ fn xai_resolution(controls: Option<&Map<String, Value>>) -> String {
     }
 }
 
-fn xai_storage_options(
+pub(crate) fn xai_storage_options(
     profile: &Path,
     section: &str,
     filename_prefix: &str,
