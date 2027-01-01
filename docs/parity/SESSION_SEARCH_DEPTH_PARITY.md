@@ -64,6 +64,22 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
   100%, quiet when absent/zero/unreadable). Discovery responses attach upstream's
   `index_rebuild: {percent, note}` progress note when a rebuild is pending.
 
+### Skill-invocation preview summarization and rebuild-status seam
+
+- `hermes_runtime::compaction::describe_skill_invocation(content, separator)` is now public (ported
+  from `session_rules/turns.py::describe_skill_invocation`), preserving the single-skill, bundle and
+  gateway auto-load shapes, the `SKILL_EXCERPT_JOINT` cut, and flattening runtime-note tails.
+- `crates/sqlite/src/session_preview.rs` adds `shape_session_preview` (upstream `_shape_preview`):
+  trims/flattens the first user preview, recovers the typed `/skill — instruction` or auto-load
+  request, drops an excerpt joint, and crops at 60 chars plus `...`. `list_sessions` selects a
+  head+tail 400-char excerpt around the joint for long scaffolded rows (other rows stay raw), then
+  shapes every returned preview. `session_search` browse applies `describe_skill_invocation`
+  before its cut-word/key redaction so profiles seeded with raw scaffolds also show the typed
+  invocation.
+- `SessionSearch::with_rebuild_status_provider` is an injectable background/index rebuild status
+  seam (`RebuildStatusProvider`); absent a provider, discovery still reads `state_meta`'s deferred
+  rebuild rows read-only as before. Tests can supply or suppress progress deterministically.
+
 ## Tests
 
 - `crates/tools/src/session_search.rs`: title-match discovery hydration/redaction/quoted-title and
@@ -75,7 +91,10 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
   `Bot Chat` exact resolution; deferred FTS rebuild status from `state_meta` (missing table/zero
   high-water quiet, percent clamp).
 - `crates/tools/src/session_search.rs`: absolute `when` format + unknown fallback; discovery
-  `index_rebuild` progress payload/note.
+  `index_rebuild` progress payload/note; browse skill/auto-load preview summarization with long
+  bodies never leaking; injected rebuild-status provider override and quiet fallback.
+- `crates/sqlite/src/session_preview.rs`: plain/scaffold/auto-load/excerpt preview shaping.
+- `crates/runtime/src/compaction/scaffold.rs`: runtime-note stripping for flattened previews.
 
 ## Bounded gaps
 
@@ -85,13 +104,18 @@ Source: pinned upstream `tools/session_search_tool.py`, `persistence/sqlite/conv
 - `resolve_by_title` scans loaded metadata rather than upstream's SQL LIKE ordering and does not
   implement archived-canonical-Bot-Chat release semantics (archived columns are not part of the
   reader's `SessionMeta`).
-- Skill-invocation preview summarization (`describe_skill_invocation`) is not ported. The FTS
-  rebuild status is read from the store's `state_meta` rows; this port has no background rebuild
-  worker of its own.
+- The FTS rebuild status defaults to the store's `state_meta` rows; this port still has no
+  background rebuild worker of its own (hosts/plugins can inject progress through
+  `SessionSearch::with_rebuild_status_provider`).
+- Session preview shaping reads the profile/configured skill roots for char counts; the exported
+  preview value itself is now shaped in `list_sessions`, matching upstream's `_shape_preview`.
 
 ## Added / moved / deleted files
 
-Added: `docs/parity/SESSION_SEARCH_DEPTH_PARITY.md`. Moved: none. Deleted: none.
+Added: `docs/parity/SESSION_SEARCH_DEPTH_PARITY.md`, `crates/sqlite/src/session_preview.rs`.
+Moved: none. Deleted: none.
 
 Modified: `crates/tools/src/session_search.rs`, `crates/sqlite/src/session_search.rs`,
-`crates/sqlite/src/lib.rs`, `crates/tools/src/dispatcher.rs`.
+`crates/sqlite/src/session_preview.rs`, `crates/sqlite/src/lib.rs`,
+`crates/runtime/src/compaction.rs`, `crates/runtime/src/compaction/scaffold.rs`,
+`crates/tools/src/dispatcher.rs`.

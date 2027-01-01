@@ -39,6 +39,40 @@ fn summary_parts(item: &Value) -> String {
     parts.join("\n\n")
 }
 
+fn commentary_message_text(item: &Value) -> Option<String> {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let phase = item
+        .get("phase")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(phase.as_str(), "commentary" | "analysis") {
+        return None;
+    }
+    let text = match item.get("content") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                let kind = part.get("type").and_then(Value::as_str);
+                if kind.is_some_and(|kind| {
+                    !matches!(kind, "output_text" | "text" | "refusal" | "summary_text")
+                }) {
+                    return None;
+                }
+                part.get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<String>(),
+        Some(Value::String(text)) => text.clone(),
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Readable reasoning text from one assistant message's `reasoning` items.
 ///
 /// A private carrier's plain `reasoning_content`/`reasoning` mirror wins over
@@ -56,6 +90,12 @@ pub fn reasoning_text(items: &[Value]) -> String {
             continue;
         }
         if kind == Some("redacted_thinking") || kind == Some("compaction") {
+            continue;
+        }
+        if kind == Some("message") {
+            if let Some(text) = commentary_message_text(item) {
+                parts.push(text);
+            }
             continue;
         }
         if let Some(plain) = nonblank(item.get("reasoning_content").and_then(Value::as_str))
@@ -210,6 +250,26 @@ pub fn redact_reasoning_items(items: &[Value], redact: &dyn Fn(&str) -> String) 
                 if redact_summary_parts(&mut copy, redact) {
                     changed = true;
                 }
+            } else if kind == Some("message") && !opaque_entry(item) {
+                let phase = object
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .map(|phase| phase.trim().to_ascii_lowercase());
+                if matches!(phase.as_deref(), Some("commentary" | "analysis"))
+                    && let Some(parts) = copy.get_mut("content").and_then(Value::as_array_mut)
+                {
+                    let mut any = false;
+                    for part in parts {
+                        if let Some(object) = part.as_object_mut()
+                            && redact_text_field(object, "text", redact)
+                        {
+                            any = true;
+                        }
+                    }
+                    if any {
+                        changed = true;
+                    }
+                }
             } else if matches!(kind, Some("reasoning.text" | "reasoning.summary"))
                 && !opaque_entry(item)
             {
@@ -267,6 +327,30 @@ mod tests {
             "summary": [{"type": "summary_text", "text": "checked files"}],
         });
         assert_eq!(reasoning_text(&[responses]), "checked files");
+    }
+
+    #[test]
+    fn reads_and_redacts_responses_commentary_message_items() {
+        let items = [json!({
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Checking the secret sk-abc"}],
+        })];
+        assert_eq!(reasoning_text(&items), "Checking the secret sk-abc");
+        let redacted =
+            redact_reasoning_items(&items, &|text: &str| text.replace("sk-abc", "[REDACTED]"));
+        assert_eq!(
+            redacted[0]["content"][0]["text"],
+            "Checking the secret [REDACTED]"
+        );
+        assert_eq!(
+            reasoning_text(&[
+                json!({"type":"message","role":"assistant","phase":"final_answer",
+                "content":[{"type":"output_text","text":"final"}]})
+            ]),
+            ""
+        );
     }
 
     #[test]

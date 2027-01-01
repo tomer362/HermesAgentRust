@@ -120,10 +120,14 @@ pub fn definition() -> Value {
 }
 
 /// The tool instance bound to one profile.
+pub type RebuildStatusProvider =
+    std::sync::Arc<dyn Fn() -> Option<hermes_sqlite::RebuildStatus> + Send + Sync>;
+
 pub struct SessionSearch {
     profile: PathBuf,
     current_session_id: Option<String>,
     confined_cross_profile: bool,
+    rebuild_status: Option<RebuildStatusProvider>,
 }
 
 /// The resolved store and guard context for one call.
@@ -146,6 +150,7 @@ impl SessionSearch {
             profile: profile.to_owned(),
             current_session_id: None,
             confined_cross_profile: false,
+            rebuild_status: None,
         }
     }
 
@@ -161,6 +166,20 @@ impl SessionSearch {
     pub fn with_confined_cross_profile(mut self, confined: bool) -> Self {
         self.confined_cross_profile = confined;
         self
+    }
+
+    /// Inject the background index rebuild status seam (a host with its own rebuild worker can
+    /// supply progress; `None` falls back to the store's `state_meta` rows).
+    pub fn with_rebuild_status_provider(mut self, provider: RebuildStatusProvider) -> Self {
+        self.rebuild_status = Some(provider);
+        self
+    }
+
+    fn rebuild_status(&self, reader: &SessionReader) -> Option<hermes_sqlite::RebuildStatus> {
+        match self.rebuild_status.as_ref() {
+            Some(provider) => provider(),
+            None => reader.fts_rebuild_status(),
+        }
     }
 
     /// Dispatch the shape selected by the arguments (scroll wins over query, then read,
@@ -574,7 +593,7 @@ impl SessionSearch {
                 None,
                 None,
                 DiscoveryRelaxation::EarlyEmpty(relaxed_from),
-                index_rebuild_payload(&reader),
+                index_rebuild_payload(self.rebuild_status(&reader)),
             );
         }
         let mut seen_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -686,7 +705,7 @@ impl SessionSearch {
             hidden,
             Some(LINK_HINT),
             discovery_relaxation(relaxed_from, false),
-            index_rebuild_payload(&reader),
+            index_rebuild_payload(self.rebuild_status(&reader)),
         )
     }
 
@@ -1054,8 +1073,8 @@ fn format_count(value: u64) -> String {
     out
 }
 
-fn index_rebuild_payload(reader: &SessionReader) -> Option<Value> {
-    let status = reader.fts_rebuild_status()?;
+fn index_rebuild_payload(rebuild_status: Option<hermes_sqlite::RebuildStatus>) -> Option<Value> {
+    let status = rebuild_status?;
     Some(json!({
         "percent": status.percent,
         "note": format!(
@@ -1330,6 +1349,14 @@ const PREVIEW_MAX_CHARS: usize = 60;
 /// drop a word cut at the crop boundary, then strictly redact.
 fn derived_preview(raw: &str) -> String {
     let collapsed = raw.trim().replace(['\n', '\r'], " ");
+    let collapsed = hermes_runtime::compaction::describe_skill_invocation(&collapsed, " \u{2014} ")
+        .unwrap_or_else(|| {
+            collapsed
+                .split(hermes_runtime::compaction::SKILL_EXCERPT_JOINT)
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        });
     let chars: Vec<char> = collapsed.chars().collect();
     let mut shaped = if chars.len() > PREVIEW_MAX_CHARS {
         let mut text: String = chars[..PREVIEW_MAX_CHARS].iter().collect();
@@ -2595,6 +2622,49 @@ mod tests {
     }
 
     #[test]
+    fn browse_preview_summarizes_skill_invocations_and_auto_load_scaffolds() {
+        let temporary = TempDir::new().unwrap();
+        let body = "skill body filler line.\n".repeat(80);
+        let scaffold = format!(
+            "[IMPORTANT: The user has invoked the \"work\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n{body}\n\nThe user has provided the following instruction alongside the skill invocation: fix the title leak\n\n[Runtime note: cwd=/tmp]"
+        );
+        let auto_load = format!(
+            "[IMPORTANT: The \"ops\" skill is auto-loaded. Follow its instructions for this session.]\n\n{body}\n\nthen run them with the terminal tool using the absolute path.\n\ncheck   the\nlogs"
+        );
+        seed(
+            temporary.path(),
+            &[
+                ("s_skill", "Skill", "cli", None, None, 20.0),
+                ("s_auto", "Auto", "cli", None, None, 10.0),
+            ],
+            &[
+                ("s_skill", "1", payload("user", &scaffold)),
+                ("s_auto", "1", payload("user", &auto_load)),
+            ],
+        );
+        let tool = SessionSearch::new(temporary.path());
+        let result: Value = serde_json::from_str(&tool.invoke(&json!({}))).unwrap();
+        let rows = result["results"].as_array().unwrap();
+        let skill = rows
+            .iter()
+            .find(|row| row["session_id"] == "s_skill")
+            .unwrap();
+        assert_eq!(skill["preview"], "/work \u{2014} fix the title leak");
+        assert!(!skill["preview"].as_str().unwrap().contains("filler line"));
+        let auto_row = rows
+            .iter()
+            .find(|row| row["session_id"] == "s_auto")
+            .unwrap();
+        assert_eq!(auto_row["preview"], "check the logs");
+        assert!(
+            !auto_row["preview"]
+                .as_str()
+                .unwrap()
+                .contains("filler line")
+        );
+    }
+
+    #[test]
     fn cross_profile_reads_use_profile_argument_or_embedded_link_and_respect_confinement() {
         let temporary = TempDir::new().unwrap();
         let root = temporary.path();
@@ -2799,5 +2869,37 @@ mod tests {
             rebuilt["index_rebuild"]["note"],
             "The search index is rebuilding in the background (25% done, 500 of 2,000 messages). Results from older messages may be incomplete until it finishes."
         );
+    }
+
+    #[test]
+    fn injected_rebuild_status_provider_is_the_background_worker_seam() {
+        let temporary = TempDir::new().unwrap();
+        seed(
+            temporary.path(),
+            &[("past", "Past", "cli", None, Some("user_exit"), 20.0)],
+            &[("past", "1", payload("user", "zephyrwidgets archived note"))],
+        );
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&calls);
+        let tool = SessionSearch::new(temporary.path()).with_rebuild_status_provider(
+            std::sync::Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(hermes_sqlite::RebuildStatus {
+                    total: 10,
+                    indexed: 2,
+                    percent: 20,
+                })
+            }),
+        );
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"query": "zephyrwidgets"}))).unwrap();
+        assert_eq!(result["index_rebuild"]["percent"], 20, "{result}");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+
+        let quiet = SessionSearch::new(temporary.path())
+            .with_rebuild_status_provider(std::sync::Arc::new(|| None));
+        let result: Value =
+            serde_json::from_str(&quiet.invoke(&json!({"query": "zephyrwidgets"}))).unwrap();
+        assert!(result.get("index_rebuild").is_none(), "{result}");
     }
 }
