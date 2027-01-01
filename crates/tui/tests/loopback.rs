@@ -2369,7 +2369,8 @@ async fn app_driver_battery_status_and_save_formats_against_rpc() {
     assert!(
         json_save.0.starts_with(
             &state_dir
-                .join("sessions/saved")
+                .join("sessions")
+                .join("saved")
                 .to_string_lossy()
                 .into_owned()
         ),
