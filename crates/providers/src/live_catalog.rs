@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use async_trait::async_trait;
 
+use crate::auth_store::AuthStoreLock;
 use crate::catalog;
 use crate::models_dev;
 use crate::provider_data;
@@ -130,7 +131,12 @@ fn save_provider_cache_unlocked(
     let _ = file.persist(&path);
 }
 
-/// Best-effort atomic save of the provider-model cache (owner-only on Unix).
+fn provider_cache_file_lock(profile_root: &Path) -> Option<AuthStoreLock> {
+    AuthStoreLock::acquire_path(&provider_cache_path(profile_root)).ok()
+}
+
+/// Best-effort atomic save of the provider-model cache (owner-only on Unix). Serialized across
+/// processes on the sibling `.lock` file beside `provider_models_cache.json`.
 pub fn save_provider_cache(
     profile_root: &Path,
     cache: &std::collections::BTreeMap<String, CatalogCacheEntry>,
@@ -138,6 +144,7 @@ pub fn save_provider_cache(
     let _guard = provider_cache_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = provider_cache_file_lock(profile_root);
     save_provider_cache_unlocked(profile_root, cache);
 }
 
@@ -147,6 +154,7 @@ pub fn store_cache_entry(profile_root: &Path, provider: &str, entry: CatalogCach
     let _guard = provider_cache_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = provider_cache_file_lock(profile_root);
     let mut cache = load_provider_cache_unlocked(profile_root);
     cache.insert(provider.to_owned(), entry);
     save_provider_cache_unlocked(profile_root, &cache);
@@ -157,6 +165,7 @@ pub fn clear_provider_models_cache(profile_root: &Path, provider: Option<&str>) 
     let _guard = provider_cache_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = provider_cache_file_lock(profile_root);
     let Some(provider) = provider else {
         let _ = std::fs::remove_file(provider_cache_path(profile_root));
         return;

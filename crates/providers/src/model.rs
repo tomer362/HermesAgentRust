@@ -31,7 +31,7 @@ mod responses;
 mod truncation;
 
 pub use anthropic::Messages;
-pub use bedrock::Bedrock;
+pub use bedrock::{Bedrock, reset_bedrock_cache_point_rejections};
 pub use gemini::Gemini;
 pub use responses::Responses;
 

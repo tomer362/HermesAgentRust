@@ -301,3 +301,57 @@ Remaining auth/pool gaps: root `providers.<id>` singleton seeding fallback for a
 root pool rows (root's next load seeds it), root singleton write-through on a borrowed Anthropic
 refresh outside heal, Codex quota cooldown probe/early reopen, Z.AI active endpoint probing,
 plugin-provider OAuth/refresh hooks, dashboard PKCE submit, and Claude Code Keychain mirroring.
+
+## Root singleton borrowing and Claude Code Keychain mirroring (slice 4)
+
+- **Root `providers.<id>` singleton fallback for named profiles**
+  (`crates/providers/src/pool.rs`, `crates/providers/src/pool/seeding.rs`):
+  a named profile with no local pool rows and no root pool rows now seeds its
+  in-memory entries from the root store's persisted singleton (Nous/Codex/xAI
+  `providers.<id>`, root Anthropic `.anthropic_oauth.json`, and borrowed Claude
+  Code login) without writing a profile copy. The pool records the singleton as
+  borrowed, skips root-row reloads that would drop the in-memory row, and a
+  profile `auth add` still owns only its own newly added row.
+- **Borrowed root write-through outside heal** (`crates/providers/src/pool.rs`,
+  `crates/providers/src/pool/binding.rs`, `crates/providers/src/oauth.rs`):
+  `Pool::auth_write_root` resolves the auth-store directory that owns a pool's
+  credentials (the root for borrowed single-use rows/singletons, else the
+  active profile). `Binding::refresh` passes that directory to
+  `oauth::refresh_credential_for_root`, so a rotated borrowed Anthropic
+  `hermes_pkce` row writes back to root's `.anthropic_oauth.json` (and borrowed
+  provider singletons update root's `providers.<id>`) instead of materializing
+  a profile-local singleton; pool-row write-through remains update-only in
+  root.
+- **Claude Code Keychain mirroring** (`crates/providers/src/oauth/anthropic.rs`):
+  - `ClaudeCodeKeychain` trait with `SystemClaudeCodeKeychain` production
+    backend (`security find-generic-password -g` read, `security -i`
+    `add-generic-password -U` hex write on macOS, no-op lookup elsewhere) and an
+    injectable fake seam for tests.
+  - `mirror_claude_code_credentials_to_keychain` updates only the Keychain item
+    holding the spent refresh token, merges the rotated token triple over
+    existing metadata (`subscriptionType`, `rateLimitTier`, account ids,
+    scopes) while dropping `refreshTokenExpiresAt`, skips missing or
+    different-login items, rejects unreadable items, and fails closed when the
+    `security -i` line exceeds the 4095-byte limit.
+  - `claude_code_keychain_blocks_refresh` refuses a refresh before the POST
+    when the matching Keychain item is too large to update safely; file
+    write-through still happens before mirroring, and
+    `write_claude_code_credentials_with_keychain` provides the deterministic
+    file+mirror seam.
+
+### Tests (slice 4)
+
+- `crates/providers/src/pool/tests.rs`:
+  `named_profile_falls_back_to_root_provider_singleton_and_refreshes_into_root`,
+  `borrowed_root_anthropic_singleton_refresh_writes_through_at_root`
+- `crates/providers/src/oauth/anthropic/tests.rs`:
+  `keychain_mirror_preserves_metadata_updates_scopes_and_skips_other_logins`,
+  `keychain_line_limit_and_unreadable_item_fail_closed`,
+  `write_claude_code_credentials_with_keychain_writes_file_then_mirrors`
+
+Remaining auth/pool gaps (slice 4): Codex usage quota cooldown probe/early
+reopen, Z.AI active endpoint probing (the cached detected endpoint is honored,
+but the four-endpoint probe/persist loop is not run), plugin-provider
+OAuth/refresh hooks, dashboard PKCE submit, automatic interactive Codex CLI
+adoption, and Codex app-server runtime. Claude Code Keychain mirroring is
+bounded to the `security` CLI seam (the production backend is macOS-only).

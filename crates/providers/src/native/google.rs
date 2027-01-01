@@ -588,16 +588,267 @@ fn refresh_authorized_user_token(
     })
 }
 
+fn credential_source_headers(source: &Value) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(map) = source.get("headers").and_then(Value::as_object) {
+        for (name, value) in map.iter().take(16) {
+            if let Some(value) = value.as_str()
+                && !name.trim().is_empty()
+            {
+                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+        }
+    }
+    headers
+}
+
+fn aws_external_account_source(source: &Value) -> bool {
+    source
+        .get("environment_id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+        || source
+            .get("regional_cred_verification_url")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn parse_google_aws_credentials(
+    value: &Value,
+    what: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let access_key = value
+        .get("AccessKeyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Google external-account {what} returned no AccessKeyId"))?
+        .to_owned();
+    let secret_key = value
+        .get("SecretAccessKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Google external-account {what} returned no SecretAccessKey"))?
+        .to_owned();
+    let session_token = value
+        .get("Token")
+        .or_else(|| value.get("SessionToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok((access_key, secret_key, session_token))
+}
+
+fn validate_google_external_url(url: &str, what: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| format!("Google external-account {what} is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("Google external-account {what} must be http(s)"));
+    }
+    Ok(parsed)
+}
+
+fn google_aws_credentials(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    source: &Value,
+) -> Result<(String, String, Option<String>), String> {
+    if let (Some(access), Some(secret)) = (
+        clean(env.get("AWS_ACCESS_KEY_ID")),
+        clean(env.get("AWS_SECRET_ACCESS_KEY")),
+    ) {
+        let token =
+            clean(env.get("AWS_SESSION_TOKEN")).or_else(|| clean(env.get("AWS_SECURITY_TOKEN")));
+        return Ok((access, secret, token));
+    }
+    let Some(url) = source
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(
+            "Google external-account AWS credential_source requires AWS environment credentials or url"
+                .to_owned(),
+        );
+    };
+    validate_google_external_url(url, "credential_source.url")?;
+    let headers = credential_source_headers(source);
+    let response = http.request("GET", url, &headers, None, GOOGLE_METADATA_TIMEOUT)?;
+    if response.status != 200 {
+        return Err(format!(
+            "Google external-account AWS credential url failed with HTTP {}",
+            response.status
+        ));
+    }
+    let body = String::from_utf8_lossy(&response.body).trim().to_owned();
+    if let Ok(value) = serde_json::from_str::<Value>(&body)
+        && value.is_object()
+    {
+        return parse_google_aws_credentials(&value, "AWS credential url");
+    }
+    if body.is_empty() || body.chars().any(char::is_whitespace) || body.contains('/') {
+        return Err(
+            "Google external-account AWS credential url returned an invalid role name".to_owned(),
+        );
+    }
+    let role_url = format!("{}/{}", url.trim_end_matches('/'), body);
+    let response = http.request("GET", &role_url, &headers, None, GOOGLE_METADATA_TIMEOUT)?;
+    if response.status != 200 {
+        return Err(format!(
+            "Google external-account AWS role credential url failed with HTTP {}",
+            response.status
+        ));
+    }
+    let value: Value = serde_json::from_slice(&response.body).map_err(|_| {
+        "Google external-account AWS role credential url returned invalid JSON".to_owned()
+    })?;
+    parse_google_aws_credentials(&value, "AWS role credential url")
+}
+
+fn google_aws_region(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    source: &Value,
+    verification_url: &str,
+) -> Result<String, String> {
+    if let Some(region) =
+        clean(env.get("AWS_REGION")).or_else(|| clean(env.get("AWS_DEFAULT_REGION")))
+    {
+        return Ok(region);
+    }
+    if let Some(region_url) = source
+        .get("region_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        validate_google_external_url(region_url, "credential_source.region_url")?;
+        let headers = credential_source_headers(source);
+        let response = http.request("GET", region_url, &headers, None, GOOGLE_METADATA_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "Google external-account AWS region url failed with HTTP {}",
+                response.status
+            ));
+        }
+        let mut zone = String::from_utf8_lossy(&response.body).trim().to_owned();
+        if zone.is_empty() || !zone.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(
+                "Google external-account AWS region url returned an invalid region".to_owned(),
+            );
+        }
+        if zone.chars().count() > 1 {
+            let mut chars = zone.chars().rev();
+            let last = chars.next().unwrap_or_default();
+            let prev = chars.next().unwrap_or_default();
+            if last.is_ascii_alphabetic() && prev.is_ascii_digit() {
+                zone.pop();
+            }
+        }
+        return Ok(zone);
+    }
+    if let Ok(parsed) = reqwest::Url::parse(verification_url)
+        && let Some(host) = parsed.host_str()
+        && let Some(rest) = host.strip_prefix("sts.")
+        && let Some(region) = rest.strip_suffix(".amazonaws.com")
+        && !region.is_empty()
+    {
+        return Ok(region.to_owned());
+    }
+    Ok("us-east-1".to_owned())
+}
+
+fn aws_external_account_subject_token(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    source: &Value,
+    audience: &str,
+    now: i64,
+) -> Result<String, String> {
+    if let Some(environment_id) = source
+        .get("environment_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && !environment_id.eq_ignore_ascii_case("aws1")
+    {
+        return Err(
+            "Google external-account AWS credential_source uses an unsupported environment_id"
+                .to_owned(),
+        );
+    }
+    let template = source
+        .get("regional_cred_verification_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(
+            "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+        );
+    let region = google_aws_region(env, http, source, template)?;
+    let url_text = template.replace("{region}", &region);
+    let url = validate_google_external_url(&url_text, "regional_cred_verification_url")?;
+    let (access_key, secret_key, session_token) = google_aws_credentials(env, http, source)?;
+    let timestamp = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
+    let signed = super::aws::sigv4_signed_headers(
+        "GET",
+        &url,
+        "sts",
+        &region,
+        &access_key,
+        &secret_key,
+        session_token.as_deref(),
+        &[(
+            "x-goog-cloud-target-resource".to_owned(),
+            audience.to_owned(),
+        )],
+        b"",
+        timestamp,
+    );
+    let headers_by_name: BTreeMap<String, String> = signed.into_iter().collect();
+    let mut headers = Vec::new();
+    for name in [
+        "authorization",
+        "host",
+        "x-amz-date",
+        "x-amz-security-token",
+        "x-goog-cloud-target-resource",
+    ] {
+        if let Some(value) = headers_by_name.get(name) {
+            let key = if name == "authorization" {
+                "Authorization"
+            } else {
+                name
+            };
+            headers.push(json!({"key": key, "value": value}));
+        }
+    }
+    Ok(json!({
+        "url": url.as_str(),
+        "method": "GET",
+        "headers": headers,
+    })
+    .to_string())
+}
+
 fn external_account_subject_token(
     env: &dyn EnvSource,
     http: &dyn CredentialHttp,
     credential_path: &Path,
     external: &Value,
+    audience: &str,
+    now: i64,
 ) -> Result<String, String> {
     let source = external
         .get("credential_source")
         .filter(|value| value.is_object())
         .ok_or_else(|| "Google external-account credential has no credential_source".to_owned())?;
+    if aws_external_account_source(source) {
+        return aws_external_account_subject_token(env, http, source, audience, now);
+    }
     if let Some(file) = source
         .get("file")
         .and_then(Value::as_str)
@@ -638,16 +889,7 @@ fn external_account_subject_token(
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err("Google external-account subject token URL must be http(s)".to_owned());
         }
-        let mut headers = Vec::new();
-        if let Some(map) = source.get("headers").and_then(Value::as_object) {
-            for (name, value) in map.iter().take(16) {
-                if let Some(value) = value.as_str()
-                    && !name.trim().is_empty()
-                {
-                    headers.push((name.trim().to_owned(), value.trim().to_owned()));
-                }
-            }
-        }
+        let headers = credential_source_headers(source);
         let response = http.request("GET", url, &headers, None, GOOGLE_METADATA_TIMEOUT)?;
         if response.status != 200 {
             return Err(format!(
@@ -687,7 +929,7 @@ fn external_account_subject_token(
         return Ok(body);
     }
     Err(
-        "Google external-account credential_source must configure a file or url subject token"
+        "Google external-account credential_source must configure a file, url or AWS workload source"
             .to_owned(),
     )
 }
@@ -707,12 +949,20 @@ fn mint_external_account_token(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Google external-account credential has no audience".to_owned())?;
+    let aws_source = value
+        .get("credential_source")
+        .is_some_and(aws_external_account_source);
+    let default_token_type = if aws_source {
+        "urn:ietf:params:aws:token-type:aws4_request"
+    } else {
+        "urn:ietf:params:oauth:token-type:jwt"
+    };
     let subject_token_type = value
         .get("subject_token_type")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("urn:ietf:params:oauth:token-type:jwt");
+        .unwrap_or(default_token_type);
     let token_url = value
         .get("token_url")
         .and_then(Value::as_str)
@@ -742,14 +992,29 @@ fn mint_external_account_token(
             }
         }
     }
-    let subject_token = external_account_subject_token(env, http, credential_path, value)?;
+    let workforce_pool_user_project = value
+        .get("workforce_pool_user_project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cached_subject_token = if aws_source {
+        String::new()
+    } else {
+        external_account_subject_token(env, http, credential_path, value, audience, now)?
+    };
     let cache_key = format!(
-        "wif:{fingerprint}:{token_url}:{audience}:{}:{}",
+        "wif:{fingerprint}:{token_url}:{audience}:{}:{subject_token_type}:{}:{}",
         impersonation_url.unwrap_or(""),
-        sha256_hex(subject_token.as_bytes())
+        workforce_pool_user_project.unwrap_or(""),
+        sha256_hex(cached_subject_token.as_bytes())
     );
     cached_token(cache_key, now, || {
-        let body = form_body(&[
+        let subject_token = if aws_source {
+            external_account_subject_token(env, http, credential_path, value, audience, now)?
+        } else {
+            cached_subject_token.clone()
+        };
+        let mut pairs = vec![
             (
                 "grant_type",
                 "urn:ietf:params:oauth:grant-type:token-exchange".to_owned(),
@@ -762,7 +1027,11 @@ fn mint_external_account_token(
             ),
             ("subject_token_type", subject_token_type.to_owned()),
             ("subject_token", subject_token.clone()),
-        ]);
+        ];
+        if let Some(project) = workforce_pool_user_project {
+            pairs.push(("options", json!({"userProject": project}).to_string()));
+        }
+        let body = form_body(&pairs);
         let headers = vec![(
             "content-type".to_owned(),
             "application/x-www-form-urlencoded".to_owned(),
@@ -1697,5 +1966,229 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(again, GeminiAuth::Bearer(token) if token == "adc-jwt"));
+    }
+    fn form_pairs(body: &str) -> BTreeMap<String, String> {
+        reqwest::Url::parse(&format!("http://form.invalid/?{body}"))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    #[test]
+    fn external_account_aws_environment_id_signs_subject_and_forwards_workforce_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let adc = dir.path().join("aws-adc.json");
+        let audience = "//iam.googleapis.com/locations/global/workforcePools/wf/providers/aws";
+        std::fs::write(
+            &adc,
+            json!({
+                "type": "external_account",
+                "audience": audience,
+                "token_url": "http://127.0.0.1:35/v1/token",
+                "workforce_pool_user_project": "wf-project",
+                "credential_source": {
+                    "environment_id": "aws1",
+                    "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+                },
+                "project_id": "aws-wif-project"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[
+            ("GOOGLE_APPLICATION_CREDENTIALS", adc.to_str().unwrap()),
+            ("AWS_ACCESS_KEY_ID", "AWSWIFKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "awswifsecret"),
+            ("AWS_SESSION_TOKEN", "awswiftoken"),
+            ("AWS_REGION", "eu-west-1"),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({"access_token": "aws-federated-token", "expires_in": 3600})),
+            Err("should be cached".to_owned()),
+        ]);
+        let native = NativeConfig::default();
+        let auth = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &native,
+            None,
+            1000,
+        )
+        .unwrap();
+        assert!(matches!(auth, GeminiAuth::Bearer(token) if token == "aws-federated-token"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "http://127.0.0.1:35/v1/token");
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        let pairs = form_pairs(&body);
+        assert_eq!(
+            pairs.get("subject_token_type").map(String::as_str),
+            Some("urn:ietf:params:aws:token-type:aws4_request")
+        );
+        assert_eq!(
+            pairs.get("options").map(String::as_str),
+            Some("{\"userProject\":\"wf-project\"}")
+        );
+        let subject: Value = serde_json::from_str(pairs.get("subject_token").unwrap()).unwrap();
+        assert_eq!(subject["method"], "GET");
+        assert!(
+            subject["url"].as_str().unwrap().starts_with(
+                "https://sts.eu-west-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+            ),
+            "{subject}"
+        );
+        let header = |name: &str| {
+            subject["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == name)
+                .and_then(|row| row["value"].as_str())
+                .map(str::to_owned)
+        };
+        assert!(
+            header("Authorization")
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 Credential=AWSWIFKEY/"),
+            "{subject}"
+        );
+        assert!(
+            header("Authorization")
+                .unwrap()
+                .contains("/eu-west-1/sts/aws4_request")
+        );
+        assert_eq!(
+            header("host").as_deref(),
+            Some("sts.eu-west-1.amazonaws.com")
+        );
+        assert_eq!(
+            header("x-amz-security-token").as_deref(),
+            Some("awswiftoken")
+        );
+        assert_eq!(
+            header("x-goog-cloud-target-resource").as_deref(),
+            Some(audience)
+        );
+        assert!(header("x-amz-date").is_some());
+        // Second resolve reuses the cached access token.
+        let again = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &native,
+            None,
+            1001,
+        )
+        .unwrap();
+        assert!(matches!(again, GeminiAuth::Bearer(token) if token == "aws-federated-token"));
+        assert_eq!(http.requests().len(), 1);
+        assert_eq!(
+            resolve_gemini_project_id_with(&env, &native).as_deref(),
+            Some("aws-wif-project")
+        );
+    }
+
+    #[test]
+    fn external_account_aws_credential_url_and_region_url_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let adc = dir.path().join("aws-url-adc.json");
+        std::fs::write(
+            &adc,
+            json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/3/locations/global/workloadIdentityPools/p/providers/aws",
+                "token_url": "http://127.0.0.1:36/v1/token",
+                "credential_source": {
+                    "environment_id": "aws1",
+                    "region_url": "http://127.0.0.1:36/region",
+                    "url": "http://127.0.0.1:36/creds",
+                    "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[("GOOGLE_APPLICATION_CREDENTIALS", adc.to_str().unwrap())]);
+        let http = ScriptedHttp::new(vec![
+            Ok(crate::native::HttpResponse {
+                status: 200,
+                body: b"us-west-2b\n".to_vec(),
+            }),
+            ok_json(json!({
+                "AccessKeyId": "URLWIFKEY",
+                "SecretAccessKey": "urlwifsecret",
+                "Token": "urlwiftoken"
+            })),
+            ok_json(json!({"access_token": "url-aws-token", "expires_in": 3600})),
+        ]);
+        let auth = resolve_gemini_auth_with(
+            &env,
+            &http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &NativeConfig::default(),
+            None,
+            1100,
+        )
+        .unwrap();
+        assert!(matches!(auth, GeminiAuth::Bearer(token) if token == "url-aws-token"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].1, "http://127.0.0.1:36/region");
+        assert_eq!(requests[1].1, "http://127.0.0.1:36/creds");
+        let pairs = form_pairs(&String::from_utf8(requests[2].3.clone().unwrap()).unwrap());
+        let subject: Value = serde_json::from_str(pairs.get("subject_token").unwrap()).unwrap();
+        assert!(
+            subject["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://sts.us-west-2.amazonaws.com/"),
+            "{subject}"
+        );
+        let authorization = subject["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == "Authorization")
+            .and_then(|row| row["value"].as_str())
+            .unwrap();
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=URLWIFKEY/")
+                && authorization.contains("/us-west-2/sts/aws4_request"),
+            "{authorization}"
+        );
+        assert!(!pairs.contains_key("options"));
+        // Unsupported AWS environment ids fail closed without network I/O.
+        std::fs::write(
+            &adc,
+            json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/x",
+                "token_url": "http://127.0.0.1:36/v1/token",
+                "credential_source": {
+                    "environment_id": "azure1",
+                    "regional_cred_verification_url": "https://sts.us-east-1.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let invalid_http = ScriptedHttp::new(vec![]);
+        let error = resolve_gemini_auth_with(
+            &env,
+            &invalid_http,
+            Some("vertex"),
+            "https://aiplatform.googleapis.com",
+            &NativeConfig::default(),
+            None,
+            1101,
+        )
+        .unwrap_err();
+        assert!(error.contains("environment_id"), "{error}");
+        assert!(invalid_http.requests().is_empty());
     }
 }

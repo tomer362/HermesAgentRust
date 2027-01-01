@@ -252,6 +252,16 @@ pub(crate) async fn collect_rows(
                 models = rows.into_iter().map(|(id, _)| id).collect();
             }
         }
+        if slug == "nous"
+            && let Some(allowed) =
+                hermes_providers::live_pricing::nous_policy_allowed_ids(root).await
+        {
+            models = hermes_providers::live_pricing::restrict_to_nous_policy(
+                &models,
+                Some(&allowed),
+                true,
+            );
+        }
         let default_model = catalog_default(&slug, &models);
         rows.push(ProviderOptionRow {
             slug,
