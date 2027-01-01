@@ -231,7 +231,7 @@ pub(crate) fn append(
     } else {
         format!(" [{session}]")
     };
-    let policy = hermes_config::redaction::RedactionPolicy::for_profile(root);
+    let policy = hermes_config::redaction::RedactionPolicy::for_profile_cached(root);
     let message =
         hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text_full(
             message,

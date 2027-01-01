@@ -57,6 +57,7 @@ mod cron_blueprints;
 mod custom_providers_admin;
 mod delegation_admin;
 mod desktop_plugins;
+mod drain_auth;
 mod env;
 pub(crate) mod event_relay;
 mod files_admin;
@@ -81,6 +82,7 @@ mod models_admin;
 mod oidc;
 mod ops;
 mod pairing_admin;
+mod peer;
 mod plugins_admin;
 mod portal_admin;
 mod profiles_admin;
@@ -327,6 +329,8 @@ pub(super) struct DashboardState {
     token_routes: Mutex<HashSet<String>>,
     /// Non-interactive machine-credential providers (`supports_token` / `supports_peer_pass`).
     token_providers: Mutex<Vec<Arc<dyn DashboardTokenProvider>>>,
+    /// Injectable loopback API-server forwarder for `/api/peer/...` (upstream `_gateway_client`).
+    peer_forwarder: Mutex<Option<Arc<dyn peer::PeerGatewayForwarder>>>,
     /// Managed local llama.cpp runtime view + download/quickstart job registry.
     local_models: Arc<local_models_admin::LocalModelsState>,
     /// Injectable gateway/backend migration host seam.
@@ -358,7 +362,12 @@ impl DashboardState {
         let oidc = oidc::OidcConfig::from_profile(profile_root)
             .context("read dashboard OIDC configuration")?
             .map(|config| Arc::new(oidc::OidcClient::new(config)));
-        Self::from_oidc(oidc)
+        let dashboard = Self::from_oidc(oidc)?;
+        // Upstream dashboard_auth drain plugin: a strong provisioned secret registers the
+        // non-interactive provider and opts `/api/gateway/drain` into token auth; absent/weak
+        // secrets fail closed and leave the endpoint cookie-gated.
+        let _ = drain_auth::register_from_profile(&dashboard, profile_root);
+        Ok(dashboard)
     }
 
     fn from_oidc(oidc: Option<Arc<oidc::OidcClient>>) -> Result<Self> {
@@ -455,6 +464,7 @@ impl DashboardState {
             media_fetcher: Mutex::new(managed_files_admin::default_media_proxy_fetcher()),
             token_routes: Mutex::default(),
             token_providers: Mutex::default(),
+            peer_forwarder: Mutex::default(),
             local_models: Arc::new(local_models_admin::LocalModelsState::new(
                 local_models_admin::default_local_models_runtime(),
             )),
@@ -1485,6 +1495,26 @@ impl DashboardState {
             .clear();
     }
 
+    pub(in crate::api_server::dashboard) fn peer_forwarder_override(
+        &self,
+    ) -> Option<Arc<dyn peer::PeerGatewayForwarder>> {
+        self.peer_forwarder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn set_peer_forwarder(
+        &self,
+        forwarder: Arc<dyn peer::PeerGatewayForwarder>,
+    ) {
+        *self
+            .peer_forwarder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(forwarder);
+    }
+
     /// `peer_access` contract advertised in `/api/status`: 1 while a provider takes peer passes.
     pub(super) fn peer_access_contract(&self) -> u32 {
         let providers = self
@@ -2273,6 +2303,59 @@ pub(super) async fn gate(
             .into_response();
         return security_headers(response, &path);
     }
+    if peer::is_peer_path(&path) {
+        let response = match peer::authenticate_peer_pass(&state.dashboard, request.headers()) {
+            peer::PeerAuthOutcome::Authenticated(principal) => {
+                request.extensions_mut().insert(principal);
+                next.run(request).await
+            }
+            peer::PeerAuthOutcome::NoProviders => (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": "peer_access_unavailable",
+                    "detail": "This agent does not accept peer passes.",
+                })),
+            )
+                .into_response(),
+            peer::PeerAuthOutcome::Unreachable(provider) => {
+                audit::log(
+                    &state.profile_root,
+                    "token_auth_failure",
+                    &[
+                        ("provider", json!(provider)),
+                        ("reason", json!("provider_unreachable")),
+                        ("path", json!(path)),
+                        ("ip", json!(client_ip)),
+                    ],
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"detail": format!("Auth provider {provider:?} unreachable")})),
+                )
+                    .into_response()
+            }
+            peer::PeerAuthOutcome::Unauthenticated(reason) => {
+                audit::log(
+                    &state.profile_root,
+                    "token_auth_failure",
+                    &[
+                        ("reason", json!(reason)),
+                        ("path", json!(path)),
+                        ("ip", json!(client_ip)),
+                    ],
+                );
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": "unauthenticated",
+                        "detail": "A peer pass for this agent is required.",
+                    })),
+                )
+                    .into_response()
+            }
+        };
+        return security_headers(response, &path);
+    }
     if ws::is_ws_path(&path) {
         return security_headers(next.run(request).await, &path);
     }
@@ -3030,6 +3113,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/ws-ticket", post(ws_ticket))
+        .route("/api/peer/{*path}", axum::routing::any(peer::forward))
         .route("/auth/login", get(oidc::auth_login_start).post(auth_login))
         .route("/auth/callback", get(oidc::auth_callback))
         .route("/auth/native/authorize", get(oidc::auth_native_authorize))
@@ -4166,6 +4250,8 @@ mod ops_tests;
 
 #[cfg(test)]
 mod auth_depth_tests;
+#[cfg(test)]
+mod peer_tests;
 #[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
