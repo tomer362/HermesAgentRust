@@ -178,7 +178,7 @@ mod tests {
         assert!(registry.claim(7, alpha.path(), 2).is_ok());
         let conflict = registry.claim(7, beta.path(), 3).unwrap_err();
         assert!(
-            conflict.contains(&alpha.path().display().to_string()),
+            conflict.contains(&home_key(alpha.path()).unwrap()),
             "{conflict}"
         );
         registry.release(7, 1);
