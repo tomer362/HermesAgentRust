@@ -145,6 +145,36 @@ impl Theme {
         }
     }
 
+    /// Resolve a theme name against the environment plus live OSC 10/11
+    /// probe answers (injectable for tests; explicit env pins still win).
+    pub fn resolve_with_probe(
+        name: ThemeName,
+        probed_background: Option<&str>,
+        probed_foreground: Option<&str>,
+    ) -> Self {
+        match name {
+            ThemeName::Light => Self::light(),
+            ThemeName::Dark => Self::dark(),
+            ThemeName::Auto => {
+                let light = detect_light_mode_with_probe(
+                    |key| std::env::var(key).ok(),
+                    &["Apple_Terminal"],
+                    probed_background,
+                    probed_foreground,
+                );
+                Self {
+                    name: ThemeName::Auto,
+                    resolved: if light {
+                        ThemeName::Light
+                    } else {
+                        ThemeName::Dark
+                    },
+                    palette: if light { LIGHT_PALETTE } else { DARK_PALETTE },
+                }
+            }
+        }
+    }
+
     pub fn auto() -> Self {
         let light = detect_light_mode(|key| std::env::var(key).ok());
         Self {
@@ -260,6 +290,19 @@ pub fn detect_light_mode_with_defaults(
     env: impl Fn(&str) -> Option<String>,
     light_default_term_programs: &[&str],
 ) -> bool {
+    detect_light_mode_with_probe(env, light_default_term_programs, None, None)
+}
+
+/// Full precedence chain with live OSC 10/11 probe answers injected: explicit
+/// env pins, trusted probed background (pure black is the unset-default
+/// fingerprint and is distrusted), probed foreground polarity tiebreaker, then
+/// `HERMES_TUI_BACKGROUND`, `COLORFGBG` and the `TERM_PROGRAM` allow-list.
+pub fn detect_light_mode_with_probe(
+    env: impl Fn(&str) -> Option<String>,
+    light_default_term_programs: &[&str],
+    probed_background: Option<&str>,
+    probed_foreground: Option<&str>,
+) -> bool {
     let true_word = |value: &str| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -286,6 +329,17 @@ pub fn detect_light_mode_with_defaults(
             "dark" => return false,
             _ => {}
         }
+    }
+    if let Some(value) = probed_background.filter(|value| value.trim() != "#000000")
+        && let Some(luminance) = background_luminance(value)
+    {
+        return luminance >= 0.6;
+    }
+    if let Some(foreground) = probed_foreground
+        && let Some(inferred) = crate::terminal::polarity_background_from_foreground(foreground)
+        && let Some(luminance) = background_luminance(inferred)
+    {
+        return luminance >= 0.6;
     }
     if let Some(value) = env("HERMES_TUI_BACKGROUND")
         && let Some(luminance) = background_luminance(&value)
@@ -387,4 +441,336 @@ pub fn env_theme_override(env: impl Fn(&str) -> Option<String>) -> Option<ThemeN
         }
     }
     None
+}
+
+// ── Limited-palette (Apple Terminal) ANSI-256 quantization ──────────────
+//
+// Ports upstream `ui-tui/src/theme.ts`: when Terminal.app advertises
+// truecolor but the user did not opt in, foregrounds are remapped onto the
+// xterm 256-color cube (muted roles pinned to bucket 245) and bright colors
+// are steered to a readable bucket under the light-mode luminance ceiling.
+
+const XTERM_6_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+const ANSI_LIGHT_MAX_LUMINANCE: f64 = 0.72;
+const ANSI_LIGHT_TARGET_LUMINANCE: f64 = 0.34;
+const ANSI_LIGHT_MIN_SATURATION: f64 = 0.22;
+const ANSI_MUTED_BUCKET: u8 = 245;
+
+/// RGB for an xterm 256-color index (0-15 mirror the basic black slot, as
+/// upstream's quantizer never selects them for normalization).
+pub fn xterm_ansi256_rgb(color_number: u8) -> (u8, u8, u8) {
+    if color_number >= 232 {
+        let value = 8u16 + u16::from(color_number - 232) * 10;
+        let value = value.min(255) as u8;
+        return (value, value, value);
+    }
+    if color_number >= 16 {
+        let offset = usize::from(color_number - 16);
+        return (
+            XTERM_6_LEVELS[(offset / 36) % 6],
+            XTERM_6_LEVELS[(offset / 6) % 6],
+            XTERM_6_LEVELS[offset % 6],
+        );
+    }
+    (0, 0, 0)
+}
+
+fn rgb_to_hsl(red: u8, green: u8, blue: u8) -> (f64, f64, f64) {
+    let rn = f64::from(red) / 255.0;
+    let gn = f64::from(green) / 255.0;
+    let bn = f64::from(blue) / 255.0;
+    let max = rn.max(gn).max(bn);
+    let min = rn.min(gn).min(bn);
+    let lightness = (max + min) / 2.0;
+    if max == min {
+        return (0.0, 0.0, lightness);
+    }
+    let delta = max - min;
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == rn {
+        (gn - bn) / delta + if gn < bn { 6.0 } else { 0.0 }
+    } else if max == gn {
+        (bn - rn) / delta + 2.0
+    } else {
+        (rn - gn) / delta + 4.0
+    } / 6.0;
+    (hue, saturation, lightness)
+}
+
+fn circular_distance(a: f64, b: f64) -> f64 {
+    let distance = (a - b).abs();
+    distance.min(1.0 - distance)
+}
+
+fn rgb_luminance(red: u8, green: u8, blue: u8) -> f64 {
+    let channel = |value: u8| {
+        let normalized = f64::from(value) / 255.0;
+        if normalized <= 0.03928 {
+            normalized / 12.92
+        } else {
+            ((normalized + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+}
+
+/// Rich 8-bit color number (upstream `richEightBitColorNumber`).
+pub fn rich_eight_bit_color_number(red: u8, green: u8, blue: u8) -> u8 {
+    let (_, saturation, lightness) = rgb_to_hsl(red, green, blue);
+    if saturation < 0.15 {
+        let gray = (lightness * 25.0).round() as u8;
+        return if gray == 0 {
+            16
+        } else if gray == 25 {
+            231
+        } else {
+            231 + gray
+        };
+    }
+    let six = |value: u8| -> f64 {
+        let value = f64::from(value);
+        if value < 95.0 {
+            value / 95.0
+        } else {
+            1.0 + (value - 95.0) / 40.0
+        }
+    };
+    let (six_red, six_green, six_blue) = (six(red), six(green), six(blue));
+    (16.0 + 36.0 * six_red.round() + 6.0 * six_green.round() + six_blue.round()) as u8
+}
+
+fn best_readable_ansi_color(red: u8, green: u8, blue: u8) -> u8 {
+    let (hue, saturation, lightness) = rgb_to_hsl(red, green, blue);
+    let mut best_color = rich_eight_bit_color_number(red, green, blue);
+    let mut best_score = f64::INFINITY;
+    for color_number in 16..=255u8 {
+        let (cr, cg, cb) = xterm_ansi256_rgb(color_number);
+        if rgb_luminance(cr, cg, cb) > ANSI_LIGHT_MAX_LUMINANCE {
+            continue;
+        }
+        let (candidate_hue, candidate_saturation, candidate_lightness) = rgb_to_hsl(cr, cg, cb);
+        let saturation_floor_penalty = if candidate_saturation < ANSI_LIGHT_MIN_SATURATION {
+            (ANSI_LIGHT_MIN_SATURATION - candidate_saturation) * 3.0
+        } else {
+            0.0
+        };
+        let score = circular_distance(candidate_hue, hue) * 4.0
+            + (candidate_saturation - saturation.max(ANSI_LIGHT_MIN_SATURATION)).abs() * 0.8
+            + (candidate_lightness - lightness.min(ANSI_LIGHT_TARGET_LUMINANCE)).abs() * 2.0
+            + saturation_floor_penalty;
+        if score < best_score {
+            best_color = color_number;
+            best_score = score;
+        }
+    }
+    best_color
+}
+
+/// Normalize one RGB color to the readable ANSI-256 bucket (upstream
+/// `normalizeAnsiForeground`).
+pub fn normalize_rgb_to_ansi256(red: u8, green: u8, blue: u8) -> u8 {
+    let rich = rich_eight_bit_color_number(red, green, blue);
+    let (rr, rg, rb) = xterm_ansi256_rgb(rich);
+    if rgb_luminance(rr, rg, rb) > ANSI_LIGHT_MAX_LUMINANCE {
+        best_readable_ansi_color(red, green, blue)
+    } else {
+        rich
+    }
+}
+
+fn named_color_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    Some(match color {
+        Color::Black => (0, 0, 0),
+        Color::Red => (205, 0, 0),
+        Color::Green => (0, 205, 0),
+        Color::Yellow => (205, 205, 0),
+        Color::Blue => (0, 0, 238),
+        Color::Magenta => (205, 0, 205),
+        Color::Cyan => (0, 205, 205),
+        Color::Gray => (229, 229, 229),
+        Color::DarkGray => (127, 127, 127),
+        Color::LightRed => (255, 0, 0),
+        Color::LightGreen => (0, 255, 0),
+        Color::LightYellow => (255, 255, 0),
+        Color::LightBlue => (92, 92, 255),
+        Color::LightMagenta => (255, 0, 255),
+        Color::LightCyan => (0, 255, 255),
+        Color::White => (255, 255, 255),
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => return None,
+    })
+}
+
+fn normalize_color(color: Color) -> Color {
+    match color {
+        Color::Indexed(_) | Color::Reset => color,
+        other => named_color_rgb(other)
+            .map(|(r, g, b)| Color::Indexed(normalize_rgb_to_ansi256(r, g, b)))
+            .unwrap_or(other),
+    }
+}
+
+/// True when the active terminal is Apple Terminal in light mode without
+/// explicit truecolor (upstream `shouldNormalizeAnsiLightTheme`).
+pub fn should_normalize_ansi_light_terminal(
+    env: impl Fn(&str) -> Option<String>,
+    is_light: bool,
+) -> bool {
+    if !is_light || crate::terminal::should_force_truecolor(&env) {
+        return false;
+    }
+    let colorterm = env("COLORTERM")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let term_program = env("TERM_PROGRAM").unwrap_or_default();
+    term_program.trim() == "Apple_Terminal" && colorterm != "truecolor" && colorterm != "24bit"
+}
+
+/// Quantize a theme's foreground roles for the limited-palette Apple Terminal
+/// path. Other themes (dark, truecolor, non-Apple terminals) are returned
+/// unchanged.
+pub fn normalize_for_ansi_light_terminal(
+    theme: Theme,
+    env: impl Fn(&str) -> Option<String>,
+    is_light: bool,
+) -> Theme {
+    if !should_normalize_ansi_light_terminal(&env, is_light) {
+        return theme;
+    }
+    let palette = Palette {
+        system_text: normalize_color(theme.palette.system_text),
+        assistant: normalize_color(theme.palette.assistant),
+        error: normalize_color(theme.palette.error),
+        system: normalize_color(theme.palette.system),
+        accent: normalize_color(theme.palette.accent),
+        code: normalize_color(theme.palette.code),
+        tool: normalize_color(theme.palette.tool),
+        link: normalize_color(theme.palette.link),
+        inline_code: normalize_color(theme.palette.inline_code),
+        heading: normalize_color(theme.palette.heading),
+        user: Color::Indexed(ANSI_MUTED_BUCKET),
+        muted: Color::Indexed(ANSI_MUTED_BUCKET),
+        code_border: Color::Indexed(ANSI_MUTED_BUCKET),
+        quote: Color::Indexed(ANSI_MUTED_BUCKET),
+        syntax_comment: Color::Indexed(ANSI_MUTED_BUCKET),
+        ..theme.palette
+    };
+    Theme { palette, ..theme }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn probe_background_and_foreground_tiebreak_sit_between_pins_and_env() {
+        let empty = env_from(&[]);
+        assert!(detect_light_mode_with_probe(
+            &empty,
+            &["Apple_Terminal"],
+            Some("#ffffff"),
+            None
+        ));
+        assert!(!detect_light_mode_with_probe(
+            &empty,
+            &["Apple_Terminal"],
+            Some("#1e1e1e"),
+            None
+        ));
+        // Pure black is the unset-default fingerprint; fall through to the foreground.
+        assert!(detect_light_mode_with_probe(
+            &empty,
+            &["Apple_Terminal"],
+            Some("#000000"),
+            Some("#333333")
+        ));
+        assert!(!detect_light_mode_with_probe(
+            &empty,
+            &["Apple_Terminal"],
+            Some("#000000"),
+            Some("#cccccc")
+        ));
+        // A mid-gray foreground is ambiguous and leaves the env chain untouched.
+        assert!(detect_light_mode_with_probe(
+            env_from(&[("HERMES_TUI_BACKGROUND", "#ffffff")]),
+            &["Apple_Terminal"],
+            Some("#000000"),
+            Some("#808080")
+        ));
+        // Explicit pins outrank the probe.
+        assert!(!detect_light_mode_with_probe(
+            env_from(&[("HERMES_TUI_THEME", "dark")]),
+            &["Apple_Terminal"],
+            Some("#ffffff"),
+            None
+        ));
+        assert!(detect_light_mode_with_probe(
+            env_from(&[("HERMES_TUI_LIGHT", "1")]),
+            &["Apple_Terminal"],
+            Some("#000000"),
+            None
+        ));
+    }
+
+    #[test]
+    fn ansi256_quantization_matches_upstream_policy_and_buckets() {
+        assert_eq!(rich_eight_bit_color_number(0, 0, 0), 16);
+        assert_eq!(rich_eight_bit_color_number(255, 255, 255), 231);
+        assert_eq!(rich_eight_bit_color_number(255, 0, 0), 196);
+        assert_eq!(xterm_ansi256_rgb(196), (255, 0, 0));
+        assert_eq!(xterm_ansi256_rgb(232), (8, 8, 8));
+        assert_eq!(xterm_ansi256_rgb(255), (238, 238, 238));
+
+        let mut palette = LIGHT_PALETTE;
+        palette.system_text = Color::Rgb(0, 0, 0);
+        palette.user = Color::Rgb(12, 34, 56);
+        let theme = Theme {
+            name: ThemeName::Light,
+            resolved: ThemeName::Light,
+            palette,
+        };
+        let apple_light = env_from(&[("TERM_PROGRAM", "Apple_Terminal")]);
+        assert!(should_normalize_ansi_light_terminal(&apple_light, true));
+        let normalized = normalize_for_ansi_light_terminal(theme, &apple_light, true);
+        assert_eq!(normalized.palette.user, Color::Indexed(245));
+        assert_eq!(normalized.palette.muted, Color::Indexed(245));
+        assert!(matches!(normalized.palette.system_text, Color::Indexed(_)));
+        assert!(matches!(normalized.palette.accent, Color::Indexed(_)));
+
+        // Dark themes, truecolor Apple Terminal and other terminals stay RGB.
+        let dark = Theme::dark();
+        assert_eq!(
+            normalize_for_ansi_light_terminal(dark, &apple_light, false).palette,
+            DARK_PALETTE
+        );
+        let apple_truecolor = env_from(&[
+            ("TERM_PROGRAM", "Apple_Terminal"),
+            ("COLORTERM", "truecolor"),
+        ]);
+        assert!(!should_normalize_ansi_light_terminal(
+            &apple_truecolor,
+            true
+        ));
+        let forced = env_from(&[
+            ("TERM_PROGRAM", "Apple_Terminal"),
+            ("HERMES_TUI_TRUECOLOR", "1"),
+        ]);
+        assert!(!should_normalize_ansi_light_terminal(&forced, true));
+        let vscode = env_from(&[("TERM_PROGRAM", "vscode")]);
+        assert!(!should_normalize_ansi_light_terminal(&vscode, true));
+    }
 }

@@ -3,9 +3,10 @@
 //! Ports upstream `hermes_cli/backup_restore.py` and the restore slice of `hermes_cli/backup.py`:
 //! manifestless upstream ZIPs (normalizing `./`/backslash/directory prefix edges and
 //! `.hermes/`/`hermes/` prefixes), `_external/` home-relative memory-provider state, symlink/mode
-//! metadata, `auth.json` OAuth grant merging, bounded `--keep-host` root merges, SQLite backup-API
-//! restore coordination, restore maintenance reservations, atomic publication with rollback and
-//! profile wrapper recreation.
+//! metadata, `auth.json` OAuth grant merging, `--keep-host` root merges plus replace/delete and
+//! undo-point semantics, host runtime exclusions, SQLite backup-API restore coordination with
+//! foreign/deleted holder detection, restore maintenance reservations, atomic publication with
+//! rollback and profile wrapper recreation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -27,6 +28,30 @@ use crate::backup_cmd::{file_mode, import_skipped, is_secret_name};
 use crate::profile_alias;
 
 const EXTERNAL_PREFIX: &str = "_external/";
+const UNDO_PREFIX: &str = "pre-transfer-";
+const UNDO_KEEP: usize = 3;
+const UNFINISHED_MARKER: &str = ".transfer-unfinished";
+const PROFILES_MANIFEST: &str = ".keep-host-profiles.json";
+const SHARED_NOUS_STORE: [&str; 2] = ["shared", "nous_auth.json"];
+const HOST_ROOT_FILES: [&str; 2] = ["install_id", "gateway.sock"];
+const HOST_ROOT_DIRS: [&str; 3] = ["webapp", "portal-recovery", "lost+found"];
+const RUNTIME_ENTRIES: [&str; 8] = [
+    "logs",
+    "state",
+    "runtime",
+    ".local",
+    "spawn-ledger.json",
+    "channel_directory.json",
+    "gateway-starts.log",
+    "plugin-update-checks",
+];
+const AGENT_DOTFILES: [&str; 4] = [
+    ".env",
+    ".op.env",
+    ".anthropic_oauth.json",
+    ".hermes_history",
+];
+const CONTENT_TREES: [&str; 2] = ["skills", "plugins"];
 /// Upstream `backup_keep_host.HOST_CONFIG_KEYS`.
 const HOST_CONFIG_KEYS: [&str; 17] = [
     "model",
@@ -51,12 +76,14 @@ const HOST_ENV_PREFIXES: [&str; 3] = ["NOUS_", "HERMES_", "TOOL_GATEWAY_"];
 const HOST_ENV_NAMES: [&str; 1] = ["API_SERVER_KEY"];
 
 /// Options for [`restore_with_options`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RestoreOptions {
     pub force: bool,
     pub dry_run: bool,
     pub keep_host: bool,
     pub messaging_off: bool,
+    /// Optional `/proc` root injected by tests to exercise DB holder detection.
+    pub proc_root: Option<PathBuf>,
 }
 
 struct RestoreItem {
@@ -470,6 +497,444 @@ fn validate_symlink_target(relative: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
+fn path_parts(relative: &Path) -> Vec<String> {
+    relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+fn home_parts(parts: &[String]) -> Vec<String> {
+    if parts.len() >= 3 && parts[0] == "profiles" {
+        parts[2..].to_vec()
+    } else {
+        parts.to_vec()
+    }
+}
+
+/// Members the destination keeps its own copy of under `--keep-host` (upstream
+/// `KeepHostImport.skips`): shared Nous auth, install identity, host webapp state, host-managed
+/// root trees, `.lock` kernel files outside content trees, and the undo profile list manifest.
+fn keep_host_skips(parts: &[String]) -> bool {
+    if parts.is_empty() {
+        return false;
+    }
+    let home = home_parts(parts);
+    parts.len() >= 2
+        && parts[parts.len() - 2] == SHARED_NOUS_STORE[0]
+        && parts[parts.len() - 1] == SHARED_NOUS_STORE[1]
+        || (parts.len() == 1 && HOST_ROOT_FILES.contains(&parts[0].as_str()))
+        || parts.len() == 1 && parts[0].as_str() == PROFILES_MANIFEST
+        || HOST_ROOT_DIRS.contains(&parts[0].as_str())
+        || (parts.last().is_some_and(|name| name.ends_with(".lock"))
+            && !home
+                .first()
+                .is_some_and(|first| CONTENT_TREES.contains(&first.as_str())))
+}
+
+fn profile_identity_markers() -> [&'static str; 6] {
+    [
+        "config.yaml",
+        ".env",
+        "SOUL.md",
+        "profile.yaml",
+        "auth.json",
+        "state.db",
+    ]
+}
+
+fn existing_profile_names(root: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(root.join("profiles")) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let home = entry.path();
+        let has_identity = profile_identity_markers().iter().any(|marker| {
+            let path = home.join(marker);
+            path.is_file()
+                || fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+        });
+        if has_identity {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+fn archive_profile_names(ordered: &[RestoreItem], root: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for item in ordered {
+        if item.base != root {
+            continue;
+        }
+        let parts = path_parts(&item.relative);
+        if parts.len() >= 3
+            && parts[0] == "profiles"
+            && !keep_host_skips(&parts)
+            && let Some(name) = parts.get(1)
+        {
+            names.insert(name.clone());
+        }
+    }
+    names
+}
+
+fn refuse_linked_folders(
+    root: &Path,
+    ordered: &[RestoreItem],
+    created_profiles: &BTreeSet<String>,
+) -> Result<()> {
+    let mut folders: BTreeSet<PathBuf> = BTreeSet::new();
+    for item in ordered {
+        if item.base != root {
+            continue;
+        }
+        let mut cursor = item.relative.parent().unwrap_or_else(|| Path::new(""));
+        while !cursor.as_os_str().is_empty() {
+            folders.insert(cursor.to_path_buf());
+            cursor = cursor.parent().unwrap_or_else(|| Path::new(""));
+        }
+    }
+    for name in created_profiles {
+        folders.insert(PathBuf::from("profiles").join(name));
+    }
+    for folder in folders {
+        let target = root.join(&folder);
+        if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!(
+                "{} is a linked folder; nothing was restored. Replace the link with a real folder, or import without --keep-host",
+                folder.to_string_lossy().replace('\\', "/")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_auth_store(parts: &[String]) -> bool {
+    (parts.len() == 1 && parts[0] == "auth.json")
+        || (parts.len() == 3 && parts[0] == "profiles" && parts[2] == "auth.json")
+}
+
+fn replaceable_for_keep_host(relative: &Path) -> bool {
+    let parts = path_parts(relative);
+    if parts.is_empty() {
+        return false;
+    }
+    if parts[0] == "profiles" && (parts.len() < 3 || parts[1].starts_with('.')) {
+        return false;
+    }
+    // Home-directory entries (workspace/, home/) and non-Hermes root dotfiles belong to the
+    // host that owns HOME; the archive's own copies still land, but absent ones are never pruned.
+    if matches!(parts[0].as_str(), "workspace" | "home") {
+        return false;
+    }
+    if parts[0].starts_with('.') && !AGENT_DOTFILES.contains(&parts[0].as_str()) {
+        return false;
+    }
+    if (parts.len() == 1 && matches!(parts[0].as_str(), "config.yaml" | ".env"))
+        || is_auth_store(&parts)
+        || keep_host_skips(&parts)
+    {
+        return false;
+    }
+    let home = home_parts(&parts);
+    if home.is_empty() {
+        return false;
+    }
+    if RUNTIME_ENTRIES.contains(&home[0].as_str()) {
+        return false;
+    }
+    if home.len() == 2
+        && home[0] == "cron"
+        && matches!(home[1].as_str(), "ticker_last_success" | "ticker_heartbeat")
+    {
+        return false;
+    }
+    if home.len() >= 2 && home[0] == "runtime" && home[1] == "provider-plugins" {
+        return false;
+    }
+    if parts.last().is_some_and(|name| {
+        [".db", ".db-wal", ".db-shm", ".db-journal"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    }) {
+        return false;
+    }
+    if crate::backup_cmd::import_skipped(&parts.join("/"))
+        || crate::backup_cmd::should_exclude(relative)
+    {
+        return false;
+    }
+    true
+}
+
+fn prune_absent_files(root: &Path, ordered: &[RestoreItem]) -> Result<usize> {
+    let archive_rels: BTreeSet<String> = ordered
+        .iter()
+        .filter(|item| item.base == root && item.symlink.is_none())
+        .map(|item| path_parts(&item.relative).join("/"))
+        .collect();
+    let archive_profiles = archive_profile_names(ordered, root);
+    let homes = {
+        let mut homes = BTreeSet::new();
+        homes.insert(root.to_path_buf());
+        homes.insert(root.join("profiles"));
+        for name in &archive_profiles {
+            homes.insert(root.join("profiles").join(name));
+        }
+        homes
+    };
+    let mut stale = Vec::new();
+    fn walk(
+        root: &Path,
+        current: &Path,
+        archive_rels: &BTreeSet<String>,
+        archive_profiles: &BTreeSet<String>,
+        stale: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let entries = match fs::read_dir(current) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("read {}", current.display())),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("{} outside {}", path.display(), root.display()))?
+                .to_path_buf();
+            let parts = path_parts(&relative);
+            if parts.is_empty() {
+                continue;
+            }
+            if parts[0] == "profiles" {
+                if parts.len() >= 2 && parts[1] == ".deleted" {
+                    continue;
+                }
+                if parts.len() >= 2 && !archive_profiles.contains(&parts[1]) {
+                    continue;
+                }
+            }
+            if crate::backup_cmd::should_exclude(&relative)
+                || parts.iter().any(|part| {
+                    matches!(
+                        part.as_str(),
+                        ".git"
+                            | "backups"
+                            | "state-snapshots"
+                            | "checkpoints"
+                            | "node_modules"
+                            | ".cache"
+                    )
+                })
+                || parts.first().is_some_and(|first| {
+                    matches!(
+                        first.as_str(),
+                        "logs" | "state" | "runtime" | ".local" | "backups"
+                    )
+                })
+            {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                walk(root, &path, archive_rels, archive_profiles, stale)?;
+            } else if metadata.file_type().is_file() {
+                let rel_text = parts.join("/");
+                if !archive_rels.contains(&rel_text) && replaceable_for_keep_host(&relative) {
+                    stale.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(root, root, &archive_rels, &archive_profiles, &mut stale)?;
+    let mut removed = 0usize;
+    let mut parents = BTreeSet::new();
+    for path in &stale {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                if let Some(parent) = path.parent() {
+                    parents.insert(parent.to_path_buf());
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("remove {} the backup does not have", path.display())
+                });
+            }
+        }
+    }
+    let mut dirs: Vec<PathBuf> = parents.into_iter().collect();
+    dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for mut folder in dirs {
+        while !homes.contains(&folder) && folder.is_dir() {
+            let empty = fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
+            if !empty {
+                break;
+            }
+            let _ = fs::remove_dir(&folder);
+            let Some(parent) = folder.parent() else {
+                break;
+            };
+            folder = parent.to_path_buf();
+        }
+    }
+    Ok(removed)
+}
+
+fn keep_host_profiles_manifest(root: &Path) -> Vec<u8> {
+    let names: Vec<String> = existing_profile_names(root).into_iter().collect();
+    let mut bytes = serde_json::to_vec(&names).unwrap_or_else(|_| b"[]".to_vec());
+    bytes.push(b'\n');
+    bytes
+}
+
+fn existing_external_extra_entries(ordered: &[RestoreItem]) -> Vec<(String, Vec<u8>)> {
+    let Ok(home) = user_home() else {
+        return Vec::new();
+    };
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for item in ordered {
+        if item.base == home
+            && item.symlink.is_none()
+            && let Ok(metadata) = fs::symlink_metadata(item.base.join(&item.relative))
+            && metadata.file_type().is_file()
+            && let Ok(data) = fs::read(item.base.join(&item.relative))
+        {
+            entries.insert(
+                format!("{EXTERNAL_PREFIX}{}", path_parts(&item.relative).join("/")),
+                data,
+            );
+        }
+    }
+    entries.into_iter().collect()
+}
+
+fn prepare_undo_point(root: &Path, source: &Path, ordered: &[RestoreItem]) -> Result<PathBuf> {
+    let backups = root.join("backups");
+    fs::create_dir_all(&backups).with_context(|| format!("create {}", backups.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&backups, fs::Permissions::from_mode(0o700));
+    }
+    let marker = backups.join(UNFINISHED_MARKER);
+    if let Ok(text) = fs::read_to_string(&marker) {
+        let candidate = PathBuf::from(text.trim_start_matches('\u{feff}').trim());
+        let name = candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let same_source = candidate.canonicalize().ok() == source.canonicalize().ok();
+        let valid_zip = fs::read(&candidate).is_ok_and(|bytes| bytes.starts_with(b"PK"));
+        if name.starts_with(UNDO_PREFIX)
+            && !same_source
+            && valid_zip
+            && fs::metadata(&candidate).is_ok_and(|meta| meta.is_file())
+        {
+            println!(
+                "  An earlier transfer into this agent did not finish; its undo point still applies."
+            );
+            println!("Undo point: {}", candidate.display());
+            println!(
+                "  To put this agent back: hermes import {} --force --keep-host",
+                candidate.display()
+            );
+            return Ok(candidate);
+        }
+    }
+    let mut extra = existing_external_extra_entries(ordered);
+    extra.push((
+        PROFILES_MANIFEST.to_owned(),
+        keep_host_profiles_manifest(root),
+    ));
+    let out = backups.join(format!(
+        "{UNDO_PREFIX}{}-{}.zip",
+        chrono::Local::now().format("%Y-%m-%d-%H%M%S"),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    let built = crate::backup_cmd::build_full_archive(root, &out, &extra)
+        .context("could not back up this agent first (the undo point)")?
+        .context("could not back up this agent first (the undo point); nothing was restored")?;
+    atomic_write(&out, &built.archive, Some(0o600))
+        .with_context(|| format!("write undo point {}", out.display()))?;
+    atomic_write(&marker, out.display().to_string().as_bytes(), Some(0o600))
+        .with_context(|| format!("write {}", marker.display()))?;
+    println!("Undo point: {}", out.display());
+    println!(
+        "  To put this agent back: hermes import {} --force --keep-host",
+        out.display()
+    );
+    Ok(out)
+}
+
+fn prune_undo_points(root: &Path) -> Result<()> {
+    let backups = root.join("backups");
+    let Ok(entries) = fs::read_dir(&backups) else {
+        return Ok(());
+    };
+    let mut names: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(UNDO_PREFIX) && name.ends_with(".zip"))
+        })
+        .collect();
+    names.sort();
+    if names.len() <= UNDO_KEEP {
+        return Ok(());
+    }
+    let excess = names.len() - UNDO_KEEP;
+    for path in names.into_iter().take(excess) {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+fn mark_profile_deleted(root: &Path, name: &str, incomplete: bool) -> Result<()> {
+    let tombstone_dir = root.join("profiles").join(".deleted");
+    fs::create_dir_all(&tombstone_dir)
+        .with_context(|| format!("create {}", tombstone_dir.display()))?;
+    let marker = tombstone_dir.join(name);
+    let bytes: &[u8] = if incomplete {
+        b"incomplete\n"
+    } else {
+        b"deleted\n"
+    };
+    atomic_write(&marker, bytes, Some(0o600)).with_context(|| format!("tombstone profile {}", name))
+}
+
 /// Normalize a manifestless (upstream) archive member name: fold Windows separators and strip
 /// leading `./` components. Directory entries were already dropped by the ZIP decoder.
 fn normalize_manifestless_name(name: &str) -> Option<String> {
@@ -546,8 +1011,12 @@ fn merge_host_env(archive_text: &str, host_text: &str) -> String {
 /// Upstream `backup_keep_host.merge_config` with the comment-preserving editor and a rendered
 /// fallback for shapes the line editor cannot edit.
 fn merge_host_config(archive_text: &str, host_text: &str) -> Result<String> {
-    let archive = doc::parse_document(archive_text)
-        .context("keep-host: archive config.yaml is not a valid mapping")?;
+    let archive = if archive_text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        doc::parse_document(archive_text)
+            .context("keep-host: archive config.yaml is not a valid mapping")?
+    };
     let host = if host_text.trim().is_empty() {
         Value::Object(Map::new())
     } else {
@@ -645,21 +1114,6 @@ fn strip_nous_auth(archive_store: &Value) -> Value {
     merge_host_auth(archive_store, &json!({}))
 }
 
-fn host_auth_has_nous(host_auth: &Value) -> bool {
-    let Some(object) = host_auth.as_object() else {
-        return false;
-    };
-    ["providers", "credential_pool"].iter().any(|section| {
-        object
-            .get(*section)
-            .and_then(Value::as_object)
-            .is_some_and(|rows| rows.contains_key("nous"))
-    }) || object
-        .get("active_provider")
-        .and_then(Value::as_str)
-        .is_some_and(|value| value == "nous")
-}
-
 struct HostRootState {
     config_text: String,
     env_text: String,
@@ -715,13 +1169,41 @@ fn apply_keep_host_policy(
     root: &Path,
     messaging_off: bool,
 ) -> Result<Vec<(String, Vec<String>)>> {
+    for name in ["config.yaml", ".env", "auth.json"] {
+        let target = root.join(name);
+        if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!("keep-host: refusing symlinked root {name}");
+        }
+    }
     let host = read_host_root_state(root);
+    let host_root_auth_exists =
+        fs::symlink_metadata(root.join("auth.json")).is_ok_and(|meta| meta.file_type().is_file());
     let mut has_root_env = false;
     let mut has_root_auth = false;
     let mut has_root_config = false;
     let mut profile_envs: BTreeMap<String, String> = BTreeMap::new();
+    let mut carried_profiles: BTreeSet<String> = BTreeSet::new();
+    let mut archive_root_env = String::new();
+    let mut archive_has_root_env = false;
     for item in items.iter() {
-        if item.base != root || item.symlink.is_some() {
+        if item.base != root {
+            continue;
+        }
+        if item.relative == Path::new(".env") && item.symlink.is_none() {
+            archive_root_env = std::str::from_utf8(&item.data)
+                .unwrap_or_default()
+                .to_owned();
+            archive_has_root_env = true;
+        }
+        let parts = path_parts(&item.relative);
+        if parts.len() >= 3
+            && parts[0] == "profiles"
+            && !parts[1].starts_with('.')
+            && !keep_host_skips(&parts)
+        {
+            carried_profiles.insert(parts[1].clone());
+        }
+        if item.symlink.is_some() {
             continue;
         }
         if let Some((name, true)) = profile_env_relatives(&item.relative)
@@ -746,7 +1228,7 @@ fn apply_keep_host_policy(
             if messaging_off {
                 let (updated, labels) = crate::backup_messaging_off::switch_off_messaging_config(
                     &merged,
-                    &host.env_text,
+                    &archive_root_env,
                 )?;
                 merged = updated;
                 if !labels.is_empty() {
@@ -789,11 +1271,7 @@ fn apply_keep_host_policy(
             }
             let text = std::str::from_utf8(&item.data)
                 .with_context(|| format!("keep-host: {} is not valid UTF-8", item.label))?;
-            let env_text = profile_envs
-                .get(&name)
-                .cloned()
-                .or_else(|| fs::read_to_string(root.join("profiles").join(&name).join(".env")).ok())
-                .unwrap_or_default();
+            let env_text = profile_envs.get(&name).cloned().unwrap_or_default();
             let (updated, labels) =
                 crate::backup_messaging_off::switch_off_messaging_config(text, &env_text)?;
             if !labels.is_empty() {
@@ -803,26 +1281,35 @@ fn apply_keep_host_policy(
         }
     }
     let mut synthetic = Vec::new();
-    if messaging_off {
-        if !has_root_config && !host.config_text.trim().is_empty() {
-            let host_env = fs::read_to_string(root.join(".env")).unwrap_or_default();
-            let (updated, labels) = crate::backup_messaging_off::switch_off_messaging_config(
-                &host.config_text,
-                &host_env,
-            )?;
+    if !has_root_config && !host.config_text.trim().is_empty() {
+        let mut kept = merge_host_config("", &host.config_text)?;
+        if messaging_off {
+            let env_after = if archive_has_root_env {
+                merge_host_env(&archive_root_env, &host.env_text)
+            } else {
+                merge_host_env("", &host.env_text)
+            };
+            let (updated, labels) =
+                crate::backup_messaging_off::switch_off_messaging_config(&kept, &env_after)?;
+            kept = updated;
             if !labels.is_empty() {
                 switched_off.push(("root".to_owned(), labels));
-                synthetic.push(RestoreItem {
-                    label: "config.yaml".to_owned(),
-                    base: root.to_path_buf(),
-                    relative: PathBuf::from("config.yaml"),
-                    data: updated.into_bytes(),
-                    mode: None,
-                    symlink: None,
-                });
             }
         }
-        let profile_config_names: BTreeSet<String> = items
+        if !kept.ends_with('\n') {
+            kept.push('\n');
+        }
+        synthetic.push(RestoreItem {
+            label: "config.yaml".to_owned(),
+            base: root.to_path_buf(),
+            relative: PathBuf::from("config.yaml"),
+            data: kept.into_bytes(),
+            mode: None,
+            symlink: None,
+        });
+    }
+    if messaging_off {
+        let mut profile_config_names: BTreeSet<String> = items
             .iter()
             .filter(|item| item.base == root && item.symlink.is_none())
             .filter_map(|item| match profile_env_relatives(&item.relative) {
@@ -830,12 +1317,17 @@ fn apply_keep_host_policy(
                 _ => None,
             })
             .collect();
-        for (name, env_text) in &profile_envs {
+        for name in &carried_profiles {
             if profile_config_names.contains(name) {
                 continue;
             }
+            let env_text = profile_envs
+                .get(name)
+                .cloned()
+                .or_else(|| fs::read_to_string(root.join("profiles").join(name).join(".env")).ok())
+                .unwrap_or_default();
             let (value, labels) =
-                crate::backup_messaging_off::switch_off_messaging_value(&json!({}), env_text)?;
+                crate::backup_messaging_off::switch_off_messaging_value(&json!({}), &env_text)?;
             if labels.is_empty() {
                 continue;
             }
@@ -851,10 +1343,11 @@ fn apply_keep_host_policy(
                 mode: None,
                 symlink: None,
             });
+            profile_config_names.insert(name.clone());
             switched_off.push((format!("profile {name}"), labels));
         }
     }
-    if !has_root_env && !host_env_lines(&host.env_text).is_empty() {
+    if !has_root_env && !host.env_text.is_empty() {
         let mut text = host_env_lines(&host.env_text).join("\n");
         text.push('\n');
         synthetic.push(RestoreItem {
@@ -866,7 +1359,7 @@ fn apply_keep_host_policy(
             symlink: None,
         });
     }
-    if !has_root_auth && host_auth_has_nous(&host.auth) {
+    if !has_root_auth && host_root_auth_exists {
         let merged = merge_host_auth(&json!({}), &host.auth);
         let mut bytes = serde_json::to_vec_pretty(&merged)?;
         bytes.push(b'\n');
@@ -874,6 +1367,42 @@ fn apply_keep_host_policy(
             label: "auth.json".to_owned(),
             base: root.to_path_buf(),
             relative: PathBuf::from("auth.json"),
+            data: bytes,
+            mode: None,
+            symlink: None,
+        });
+    }
+    // A profile config carried by the archive that has no archived auth.json keeps only the
+    // destination's host-owned Nous rows (upstream `_clear_absent_host_files`).
+    for name in &carried_profiles {
+        let rel = PathBuf::from("profiles").join(name).join("auth.json");
+        if items
+            .iter()
+            .any(|item| item.base == root && item.relative == rel)
+            || synthetic
+                .iter()
+                .any(|item| item.base == root && item.relative == rel)
+        {
+            continue;
+        }
+        let target = root.join(&rel);
+        if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_file()) {
+            continue;
+        }
+        let host_profile_auth = fs::read_to_string(&target)
+            .ok()
+            .and_then(|text| {
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+            })
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let merged = merge_host_auth(&json!({}), &host_profile_auth);
+        let mut bytes = serde_json::to_vec_pretty(&merged)?;
+        bytes.push(b'\n');
+        synthetic.push(RestoreItem {
+            label: format!("profiles/{name}/auth.json"),
+            base: root.to_path_buf(),
+            relative: rel,
             data: bytes,
             mode: None,
             symlink: None,
@@ -1020,6 +1549,7 @@ fn classify_items(
     members: &BTreeMap<String, ZipMember>,
     manifest: Option<&BackupManifest>,
     prefix: Option<&str>,
+    keep_host: bool,
 ) -> Result<(Vec<RestoreItem>, Vec<String>, usize)> {
     let home = if members.keys().any(|name| name.starts_with(EXTERNAL_PREFIX)) {
         Some(user_home()?)
@@ -1085,7 +1615,8 @@ fn classify_items(
             continue;
         }
         let relative = safe_relative_path(&path)?;
-        if import_skipped(&path) {
+        let parts = path_parts(&relative);
+        if import_skipped(&path) || (keep_host && keep_host_skips(&parts)) {
             skipped.push(path);
             continue;
         }
@@ -1184,6 +1715,26 @@ pub fn restore_with_options(
     if members.is_empty() {
         bail!("zip archive is empty");
     }
+    let had_profiles: Option<BTreeSet<String>> = match members.get(PROFILES_MANIFEST) {
+        Some(member) => {
+            let value: Value = serde_json::from_slice(&member.data).map_err(|error| {
+                anyhow::anyhow!(
+                    "the undo point's profile list is unreadable ({error}); nothing was restored"
+                )
+            })?;
+            let Some(array) = value.as_array() else {
+                bail!("the undo point's profile list is unreadable; nothing was restored");
+            };
+            Some(
+                array
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
 
     let manifest: Option<BackupManifest> = if let Some(manifest_bytes) = members.get(MANIFEST_NAME)
     {
@@ -1259,8 +1810,13 @@ pub fn restore_with_options(
                     .with_context(|| format!("archived database {} is invalid", file.path))?;
             }
         }
-        (ordered, skipped, file_count) =
-            classify_items(root, &members, Some(manifest), prefix.as_deref())?;
+        (ordered, skipped, file_count) = classify_items(
+            root,
+            &members,
+            Some(manifest),
+            prefix.as_deref(),
+            options.keep_host,
+        )?;
     } else {
         let markers = ["config.yaml", ".env", "state.db", "sessions.sqlite3"];
         let has_marker = members.keys().any(|name| {
@@ -1278,12 +1834,25 @@ pub fn restore_with_options(
             safe_relative_path(name)
                 .with_context(|| format!("archive contains an unsafe member path: {name:?}"))?;
         }
-        (ordered, skipped, file_count) = classify_items(root, &members, None, prefix.as_deref())?;
+        (ordered, skipped, file_count) =
+            classify_items(root, &members, None, prefix.as_deref(), options.keep_host)?;
     }
 
     let mut switched_off = Vec::new();
+    let mut created_profiles: BTreeSet<String> = BTreeSet::new();
     if options.keep_host {
         switched_off = apply_keep_host_policy(&mut ordered, root, options.messaging_off)
+            .context("keep-host import refused; no files restored")?;
+        let existing = existing_profile_names(root);
+        let archive_profiles = archive_profile_names(&ordered, root);
+        if let Some(had) = &had_profiles {
+            created_profiles = existing
+                .difference(had)
+                .filter(|name| !archive_profiles.contains(*name))
+                .cloned()
+                .collect();
+        }
+        refuse_linked_folders(root, &ordered, &created_profiles)
             .context("keep-host import refused; no files restored")?;
     }
 
@@ -1396,9 +1965,51 @@ pub fn restore_with_options(
             homes.insert(root.join("profiles").join(name));
         }
     }
+    for item in &ordered {
+        if item.symlink.is_some() || item.base != root || !is_sqlite_name(&item.label) {
+            continue;
+        }
+        let target = root.join(&item.relative);
+        let holders = match &options.proc_root {
+            Some(proc_root) => {
+                crate::backup_holders::foreign_db_holder_pids_with_proc(proc_root, &target)
+            }
+            None => crate::backup_holders::foreign_db_holder_pids(&target),
+        };
+        if let Some(holders) = holders
+            && !holders.is_empty()
+        {
+            let pids = holders
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let message = if target.exists() {
+                format!(
+                    "{} is still open in PID(s) {pids}; close those processes before restoring the database",
+                    target.display()
+                )
+            } else {
+                format!(
+                    "{} was deleted but is still open in PID(s) {pids}; publishing a new file would leave them writing an invisible database. Stop those processes and re-run the import.",
+                    target.display()
+                )
+            };
+            bail!("Import refused; no files restored: {message}");
+        }
+    }
     let homes: Vec<PathBuf> = homes.into_iter().collect();
-    let _reservation = RestoreReservation::acquire(&homes)
+    let reservation = RestoreReservation::acquire(&homes)
         .map_err(|error| anyhow::anyhow!("Import refused; no files restored: {error:#}"))?;
+
+    let undo_point = if options.keep_host {
+        Some(
+            prepare_undo_point(root, &archive_path, &ordered)
+                .context("keep-host import refused; no files restored")?,
+        )
+    } else {
+        None
+    };
 
     let started = std::time::Instant::now();
     let mut bases: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1536,6 +2147,12 @@ pub fn restore_with_options(
         for base in created_bases.into_iter().rev() {
             let _ = fs::remove_dir(&base);
         }
+        if let Some(undo) = &undo_point {
+            println!(
+                "\n  The restore did not finish. To put this agent back: hermes import {} --force --keep-host",
+                undo.display()
+            );
+        }
         if rollback_errors.is_empty() {
             return Err(error.context("restore failed; previous files were rolled back"));
         }
@@ -1543,6 +2160,31 @@ pub fn restore_with_options(
             "restore failed ({error:#}) and rollback was incomplete: {}",
             rollback_errors.join("; ")
         );
+    }
+    if options.keep_host {
+        match prune_absent_files(root, &ordered) {
+            Ok(0) => {}
+            Ok(removed) => println!("  Removed {removed} file(s) the backup does not have."),
+            Err(error) => {
+                if let Some(undo) = &undo_point {
+                    println!(
+                        "\n  The restore did not finish. To put this agent back: hermes import {} --force --keep-host",
+                        undo.display()
+                    );
+                }
+                return Err(error.context(
+                    "restore did not finish while removing files the backup does not have",
+                ));
+            }
+        }
+    }
+    if undo_point.is_some() {
+        let marker = root.join("backups").join(UNFINISHED_MARKER);
+        let _ = fs::remove_file(&marker);
+        let _ = prune_undo_points(root);
+    }
+    for name in &created_profiles {
+        mark_profile_deleted(root, name, true)?;
     }
     let elapsed = started.elapsed().as_secs_f64();
     println!(
@@ -1558,6 +2200,28 @@ pub fn restore_with_options(
         );
     }
     let _ = restore_profile_wrappers(root);
+    drop(reservation);
+    for name in &created_profiles {
+        let home = root.join("profiles").join(name);
+        match fs::remove_dir_all(&home) {
+            Ok(()) => {
+                let _ = mark_profile_deleted(root, name, false);
+                let _ = profile_alias::remove_wrapper_script(name);
+                println!("  Removed profile {name} (the transfer brought it).");
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                println!(
+                    "\n  The restore did not finish. To put this agent back: hermes import {} --force --keep-host",
+                    undo_point
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default()
+                );
+                return Err(error).with_context(|| format!("removed profile {name}"));
+            }
+        }
+    }
     println!("\nDone. Your Hermes configuration has been restored.");
     Ok(())
 }
@@ -1595,6 +2259,14 @@ fn destination_resolved_parent_fallback(root: &Path, relative: &Path) -> PathBuf
 /// Restore state from a quick snapshot. Returns `true` when at least one file was restored and no
 /// listed `auth.json` was refused or skipped; `false` when the snapshot was found but incomplete.
 pub fn restore_quick_snapshot(root: &Path, snapshot_id: &str) -> Result<bool> {
+    restore_quick_snapshot_with_proc(root, snapshot_id, None)
+}
+
+pub(crate) fn restore_quick_snapshot_with_proc(
+    root: &Path,
+    snapshot_id: &str,
+    proc_root: Option<&Path>,
+) -> Result<bool> {
     let snapshot = quick_snapshot_dir(root, snapshot_id)
         .with_context(|| format!("Snapshot not found: {snapshot_id}"))?;
     let manifest_text = fs::read_to_string(snapshot.join("manifest.json"))
@@ -1607,12 +2279,71 @@ pub fn restore_quick_snapshot(root: &Path, snapshot_id: &str) -> Result<bool> {
         .context("snapshot manifest.json has no files map")?;
     let mut names: Vec<String> = files.keys().cloned().collect();
     names.sort();
+    for name in &names {
+        if !is_sqlite_name(name) {
+            continue;
+        }
+        let Ok(relative) = safe_relative_path(name) else {
+            continue;
+        };
+        let target = root.join(&relative);
+        let holders = match proc_root {
+            Some(proc_root) => {
+                crate::backup_holders::foreign_db_holder_pids_with_proc(proc_root, &target)
+            }
+            None => crate::backup_holders::foreign_db_holder_pids(&target),
+        };
+        if let Some(holders) = holders
+            && !holders.is_empty()
+        {
+            let pids = holders
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if target.exists() {
+                bail!(
+                    "Restore refused; no files restored: {} is still open in PID(s) {pids}; close those processes before restoring the database",
+                    target.display()
+                );
+            }
+            bail!(
+                "Restore refused; no files restored: {} was deleted but is still open in PID(s) {pids}; publishing a new file would leave them writing an invisible database. Stop those processes and re-run the restore.",
+                target.display()
+            );
+        }
+    }
     let _reservation = RestoreReservation::acquire(&[root.to_path_buf()])?;
     let snapshot_resolved = fs::canonicalize(&snapshot).context("resolve snapshot directory")?;
     let home_resolved = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut restored = 0usize;
     let mut failed = false;
     let mut auth_failed = false;
+    let mut journal: Vec<JournalEntry> = Vec::new();
+    fn rollback_quick(journal: &mut Vec<JournalEntry>) {
+        for entry in journal.drain(..).rev() {
+            match entry.previous {
+                Previous::None => {
+                    let _ = fs::remove_file(&entry.target);
+                    if entry.sqlite {
+                        let _ = remove_sqlite_sidecars(&entry.target);
+                    }
+                }
+                Previous::File { bytes, mode } => {
+                    if entry.sqlite {
+                        let _ = remove_sqlite_sidecars(&entry.target);
+                    }
+                    let _ = atomic_write(&entry.target, &bytes, mode);
+                }
+                Previous::Symlink { target } => {
+                    let _ = fs::remove_file(&entry.target);
+                    if let Some(text) = target.to_str() {
+                        let _ = create_symlink(&entry.target, text);
+                    }
+                }
+            }
+        }
+    }
     for name in names {
         let relative = match safe_relative_path(&name) {
             Ok(relative) => relative,
@@ -1667,8 +2398,9 @@ pub fn restore_quick_snapshot(root: &Path, snapshot_id: &str) -> Result<bool> {
             && let Err(error) = fs::create_dir_all(parent)
         {
             eprintln!("Failed to restore {name}: {error}");
+            rollback_quick(&mut journal);
             failed = true;
-            continue;
+            break;
         }
         let data = match fs::read(&source) {
             Ok(data) => data,
@@ -1692,15 +2424,30 @@ pub fn restore_quick_snapshot(root: &Path, snapshot_id: &str) -> Result<bool> {
                     continue;
                 }
             };
-            let existing_mode = fs::symlink_metadata(&effective)
-                .ok()
-                .and_then(|metadata| file_mode(&metadata));
+            let previous = match previous_for_file(&effective) {
+                Ok(previous) => previous,
+                Err(error) => {
+                    eprintln!("Failed to restore {name}: {error:#}");
+                    failed = true;
+                    continue;
+                }
+            };
+            let existing_mode = match &previous {
+                Previous::File { mode, .. } => *mode,
+                _ => None,
+            };
             let mode = restore_mode(&relative, existing_mode, None, false);
             if let Err(error) = restore_sqlite_file(&source, &effective, Some(mode)) {
                 eprintln!("Failed to restore {name}: {error:#}");
+                rollback_quick(&mut journal);
                 failed = true;
-                continue;
+                break;
             }
+            journal.push(JournalEntry {
+                target: effective,
+                previous,
+                sqlite: true,
+            });
             restored += 1;
             continue;
         }
@@ -1731,19 +2478,30 @@ pub fn restore_quick_snapshot(root: &Path, snapshot_id: &str) -> Result<bool> {
                 continue;
             }
         };
-        let existing_mode = fs::symlink_metadata(&effective).ok().and_then(|metadata| {
-            metadata
-                .file_type()
-                .is_file()
-                .then(|| file_mode(&metadata))
-                .flatten()
-        });
+        let previous = match previous_for_file(&effective) {
+            Ok(previous) => previous,
+            Err(error) => {
+                eprintln!("Failed to restore {name}: {error:#}");
+                failed = true;
+                continue;
+            }
+        };
+        let existing_mode = match &previous {
+            Previous::File { mode, .. } => *mode,
+            _ => None,
+        };
         let mode = restore_mode(&relative, existing_mode, None, false);
         if let Err(error) = atomic_write(&effective, &data, Some(mode)) {
             eprintln!("Failed to restore {name}: {error:#}");
+            rollback_quick(&mut journal);
             failed = true;
-            continue;
+            break;
         }
+        journal.push(JournalEntry {
+            target: effective,
+            previous,
+            sqlite: false,
+        });
         restored += 1;
     }
     Ok(restored > 0 && !auth_failed && !failed)
@@ -1888,5 +2646,114 @@ mod tests {
             "model: snapshot\n"
         );
         assert!(restore_quick_snapshot(&root, "../outside").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_deleted_but_held_database_before_any_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        let db_path = temporary.path().join("snapshot.db");
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('x');")
+            .unwrap();
+        let db_bytes = fs::read(&db_path).unwrap();
+        let archive = temporary.path().join("backup.zip");
+        let entries = vec![
+            crate::backup_archive::ArchiveEntry::file("config.yaml", b"model: {}\n".to_vec()),
+            crate::backup_archive::ArchiveEntry::file("state.db", db_bytes),
+        ];
+        fs::write(
+            &archive,
+            crate::backup_archive::encode_zip(&entries).unwrap(),
+        )
+        .unwrap();
+        let proc_root = temporary.path().join("proc");
+        let fd_dir = proc_root.join("4242").join("fd");
+        fs::create_dir_all(&fd_dir).unwrap();
+        std::os::unix::fs::symlink(
+            format!("{} (deleted)", root.join("state.db").display()),
+            fd_dir.join("0"),
+        )
+        .unwrap();
+        let error = restore_with_options(
+            &root,
+            &archive,
+            &RestoreOptions {
+                force: true,
+                proc_root: Some(proc_root),
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("4242"), "{message}");
+        assert!(message.contains("still open"), "{message}");
+        assert!(!root.join("config.yaml").exists());
+        assert!(!root.join("state.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_restore_refuses_deleted_but_held_database_before_any_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("config.yaml"), "model: live\n").unwrap();
+        write_snapshot(
+            &root,
+            "20260101-000000-pre-update",
+            &[
+                ("config.yaml", b"model: snapshot\n"),
+                ("state.db", b"snapshot db placeholder"),
+            ],
+        );
+        let proc_root = temporary.path().join("proc");
+        let fd_dir = proc_root.join("4242").join("fd");
+        fs::create_dir_all(&fd_dir).unwrap();
+        std::os::unix::fs::symlink(
+            format!("{} (deleted)", root.join("state.db").display()),
+            fd_dir.join("0"),
+        )
+        .unwrap();
+        let error =
+            restore_quick_snapshot_with_proc(&root, "20260101-000000-pre-update", Some(&proc_root))
+                .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("4242"), "{message}");
+        assert!(message.contains("still open"), "{message}");
+        assert_eq!(
+            fs::read_to_string(root.join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+    }
+
+    #[test]
+    fn quick_restore_rolls_back_published_files_on_write_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("config.yaml"), "model: live\n").unwrap();
+        // A file where the snapshot needs a parent directory makes the second publish fail.
+        fs::write(root.join("nested"), "not-a-dir").unwrap();
+        write_snapshot(
+            &root,
+            "20260101-000000-pre-update",
+            &[
+                ("config.yaml", b"model: snapshot\n"),
+                ("nested/child.txt", b"child\n"),
+            ],
+        );
+        assert!(!restore_quick_snapshot(&root, "20260101-000000-pre-update").unwrap());
+        assert_eq!(
+            fs::read_to_string(root.join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("nested")).unwrap(),
+            "not-a-dir"
+        );
     }
 }

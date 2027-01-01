@@ -941,6 +941,83 @@ pub fn parse_context_usage(value: &Value) -> Option<ContextUsage> {
     ContextUsage::from_value(value)
 }
 
+/// Host battery reading (`system.battery`) normalized like upstream
+/// `useBatteryPoll.toBatteryInfo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatteryInfo {
+    pub available: bool,
+    pub category: String,
+    pub percent: Option<u8>,
+    pub plugged: Option<bool>,
+}
+
+pub fn parse_battery_info(value: &Value) -> Option<BatteryInfo> {
+    if value.is_null() {
+        return None;
+    }
+    let object = value.as_object()?;
+    let percent = object
+        .get("percent")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map(|value| value.round().clamp(0.0, 100.0) as u8);
+    let category = match object.get("category").and_then(Value::as_str) {
+        Some(value) if matches!(value, "bad" | "critical" | "dim" | "good" | "warn") => {
+            value.to_owned()
+        }
+        _ => "dim".to_owned(),
+    };
+    Some(BatteryInfo {
+        available: object
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        category,
+        percent,
+        plugged: object.get("plugged").and_then(Value::as_bool),
+    })
+}
+
+fn prompt_cache_update_from_object(object: &serde_json::Map<String, Value>) -> Option<Option<f64>> {
+    if let Some(value) = object.get("prompt_cache_warm_until") {
+        return Some(value.as_f64().filter(|number| number.is_finite()));
+    }
+    let cache = object.get("prompt_cache")?;
+    if cache.is_null() {
+        return Some(None);
+    }
+    let cache = cache.as_object()?;
+    let confidence = cache
+        .get("confidence")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if confidence == "unknown" {
+        let reason = cache.get("reason").and_then(Value::as_str).unwrap_or("");
+        return Some(
+            matches!(reason, "compacted" | "route_changed" | "session_rotated").then_some(0.0),
+        );
+    }
+    Some(
+        cache
+            .get("estimated_until")
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite()),
+    )
+}
+
+/// Extract a prompt-cache deadline update from a `session.stats` reply or
+/// `session.usage` tick: `Some(Some(warm_until))` when a deadline is known,
+/// `Some(None)` when the update explicitly clears it, and `None` when the
+/// payload carried neither `prompt_cache_warm_until` nor `prompt_cache`.
+pub fn parse_prompt_cache_update(value: &Value) -> Option<Option<f64>> {
+    let object = value.as_object()?;
+    if let Some(update) = prompt_cache_update_from_object(object) {
+        return Some(update);
+    }
+    let nested = object.get("usage").and_then(Value::as_object)?;
+    prompt_cache_update_from_object(nested)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubagentEntry {
     pub id: String,
@@ -1155,6 +1232,9 @@ pub struct ToolTrace {
     pub name: String,
     pub status: ToolStatus,
     pub detail: Option<String>,
+    /// Sanitized tool-call arguments (`args_text` / serialized `args`) used
+    /// for transcript search and previews.
+    pub args: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1204,6 +1284,7 @@ pub enum GatewayEvent {
         seq: Option<u64>,
         tool_id: String,
         name: String,
+        args: Option<String>,
     },
     ToolComplete {
         session_id: Option<String>,
@@ -1258,6 +1339,7 @@ pub enum GatewayEvent {
         session_id: Option<String>,
         seq: Option<u64>,
         usage: ContextUsage,
+        prompt_cache: Option<Option<f64>>,
     },
     StatusUpdate {
         session_id: Option<String>,
@@ -1351,12 +1433,29 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
             seq,
             text: string_field(payload, "text"),
         },
-        "tool.start" => GatewayEvent::ToolStart {
-            session_id,
-            seq,
-            tool_id: string_field(payload, "tool_id"),
-            name: string_field(payload, "name"),
-        },
+        "tool.start" => {
+            let args = payload
+                .get("args_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    payload
+                        .get("args")
+                        .filter(|value| !value.is_null())
+                        .map(|value| match value {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                })
+                .map(|text| truncate_chars(&text, 400));
+            GatewayEvent::ToolStart {
+                session_id,
+                seq,
+                tool_id: string_field(payload, "tool_id"),
+                name: string_field(payload, "name"),
+                args,
+            }
+        }
         "tool.complete" => {
             let result = payload.get("result");
             let blocked = result
@@ -1448,18 +1547,28 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
             seq,
             todo: TodoSnapshot::from_value(payload).unwrap_or_default(),
         },
-        "session.usage" => match ContextUsage::from_value(payload) {
-            Some(usage) => GatewayEvent::SessionUsage {
-                session_id,
-                seq,
-                usage,
-            },
-            None => GatewayEvent::Unknown {
-                session_id,
-                seq,
-                kind: kind.to_owned(),
-            },
-        },
+        "session.usage" => {
+            let prompt_cache = parse_prompt_cache_update(payload);
+            match ContextUsage::from_value(payload) {
+                Some(usage) => GatewayEvent::SessionUsage {
+                    session_id,
+                    seq,
+                    usage,
+                    prompt_cache,
+                },
+                None if prompt_cache.is_some() => GatewayEvent::SessionUsage {
+                    session_id,
+                    seq,
+                    usage: ContextUsage::default(),
+                    prompt_cache,
+                },
+                None => GatewayEvent::Unknown {
+                    session_id,
+                    seq,
+                    kind: kind.to_owned(),
+                },
+            }
+        }
         "status.update" => GatewayEvent::StatusUpdate {
             session_id,
             seq,
@@ -1971,4 +2080,83 @@ pub fn compact_args(args: &Option<Value>) -> String {
         &rendered.split_whitespace().collect::<Vec<_>>().join(" "),
         100,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn battery_payload_normalizes_like_upstream_to_battery_info() {
+        assert!(parse_battery_info(&Value::Null).is_none());
+        let full = parse_battery_info(&json!({
+            "available": true, "category": "warn", "percent": 44, "plugged": false
+        }))
+        .unwrap();
+        assert_eq!(
+            full,
+            BatteryInfo {
+                available: true,
+                category: "warn".to_owned(),
+                percent: Some(44),
+                plugged: Some(false)
+            }
+        );
+        let clamped = parse_battery_info(&json!({
+            "available": true, "category": "purple", "percent": 142.7
+        }))
+        .unwrap();
+        assert_eq!(clamped.percent, Some(100));
+        assert_eq!(clamped.category, "dim");
+        assert_eq!(clamped.plugged, None);
+        let missing = parse_battery_info(&json!({"available": true, "category": "good"})).unwrap();
+        assert_eq!(missing.percent, None);
+    }
+
+    #[test]
+    fn prompt_cache_update_reads_top_level_nested_and_stored_window() {
+        assert_eq!(
+            parse_prompt_cache_update(&json!({"prompt_cache_warm_until": 120.5})),
+            Some(Some(120.5))
+        );
+        assert_eq!(
+            parse_prompt_cache_update(&json!({"usage": {"prompt_cache_warm_until": 60.0}})),
+            Some(Some(60.0))
+        );
+        assert_eq!(
+            parse_prompt_cache_update(&json!({"prompt_cache_warm_until": null})),
+            Some(None)
+        );
+        assert_eq!(
+            parse_prompt_cache_update(&json!({
+                "prompt_cache": {"confidence": "proven", "estimated_until": 200.0}
+            })),
+            Some(Some(200.0))
+        );
+        assert_eq!(
+            parse_prompt_cache_update(&json!({
+                "prompt_cache": {"confidence": "unknown", "reason": "compacted"}
+            })),
+            Some(Some(0.0))
+        );
+        assert_eq!(
+            parse_prompt_cache_update(&json!({
+                "prompt_cache": {"confidence": "unknown", "reason": "unknown"}
+            })),
+            Some(None)
+        );
+        assert_eq!(parse_prompt_cache_update(&json!({"total": 3})), None);
+        let parsed = parse_event_params(&json!({
+            "type": "session.usage",
+            "session_id": "s",
+            "seq": 1,
+            "payload": {"context_percent": 42, "prompt_cache_warm_until": 99.0}
+        }))
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            GatewayEvent::SessionUsage { prompt_cache: Some(Some(value)), .. } if value == 99.0
+        ));
+    }
 }

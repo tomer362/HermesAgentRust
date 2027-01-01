@@ -7229,6 +7229,28 @@ impl RpcServer {
                     "value": value,
                 }))
             }
+            "indicator" => {
+                let value = self
+                    .profile_display_config_value("tui_status_indicator")
+                    .await
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| {
+                        matches!(value.as_str(), "ascii" | "emoji" | "kaomoji" | "unicode")
+                    })
+                    .unwrap_or_else(|| "kaomoji".to_owned());
+                Ok(json!({"key": "indicator", "value": value}))
+            }
+            "battery" => {
+                let enabled = self
+                    .profile_display_config_value("battery")
+                    .await
+                    .is_some_and(|value| truthy(&value));
+                Ok(json!({
+                    "key": "battery",
+                    "value": if enabled { "on" } else { "off" },
+                }))
+            }
             "personality" => {
                 let value = self
                     .profile_display_config_value("personality")
@@ -7508,6 +7530,81 @@ impl RpcServer {
                     )
                 })?;
                 Ok(json!({"key": "theme", "value": raw, "scope": "global"}))
+            }
+            "indicator" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if !matches!(raw.as_str(), "ascii" | "emoji" | "kaomoji" | "unicode") {
+                    return Err(RpcError::new(
+                        TEXT_REQUIRED,
+                        format!(
+                            "unknown indicator: {:?}; pick one of ascii|emoji|kaomoji|unicode",
+                            value.as_str().unwrap_or_default()
+                        ),
+                    ));
+                }
+                let root = self.inner.profile_root.clone();
+                let mode = raw.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "tui_status_indicator",
+                        &mode,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({"key": "indicator", "value": raw, "scope": "global"}))
+            }
+            "battery" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let enabled = match raw.as_str() {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    _ => {
+                        return Err(RpcError::new(
+                            TEXT_REQUIRED,
+                            format!(
+                                "unknown battery value: {}",
+                                value.as_str().unwrap_or_default()
+                            ),
+                        ));
+                    }
+                };
+                let root = self.inner.profile_root.clone();
+                let stored = if enabled { "true" } else { "false" }.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root, "display", "battery", &stored,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({
+                    "key": "battery",
+                    "value": if enabled { "on" } else { "off" },
+                    "scope": "global",
+                }))
             }
             "personality" => {
                 let raw = value.as_str().map(str::trim).unwrap_or_default();

@@ -641,6 +641,82 @@ pub(crate) fn restart_gateway_services_for_state_with_home(
     count
 }
 
+/// Start installed gateway service definitions belonging to `state_root` after a restore.
+pub fn start_gateway_services_for_state_with_home(
+    user_home: &Path,
+    state_root: &Path,
+    home: &Path,
+    runner: &dyn ServiceRunner,
+) -> usize {
+    if let Some(pid) =
+        hermes_config::gateway_pid::read(if home.exists() { home } else { state_root })
+        && hermes_config::gateway_pid::alive(&pid)
+    {
+        return 0;
+    }
+    let artifacts = service_artifacts(user_home, state_root, home, false);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for artifact in artifacts {
+        let key = (
+            format!("{:?}", artifact.kind),
+            artifact.label_or_unit.clone(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        match artifact.kind {
+            ServiceKind::Launchd => {
+                let target = format!("gui/{}/{}", uid(), artifact.label_or_unit);
+                if let Err(error) = runner.run(
+                    "launchctl",
+                    &["kickstart".to_owned(), "-k".to_owned(), target],
+                ) {
+                    println!(
+                        "\u{26a0} Gateway did not start again: {error}\n  Start it with: hermes gateway start"
+                    );
+                } else {
+                    println!(
+                        "\u{2713} Started macOS gateway service ({})",
+                        artifact.label_or_unit
+                    );
+                    count += 1;
+                }
+            }
+            ServiceKind::SystemdUser => {
+                if let Err(error) = runner.run(
+                    "systemctl",
+                    &[
+                        "--user".to_owned(),
+                        "start".to_owned(),
+                        artifact.label_or_unit.clone(),
+                    ],
+                ) {
+                    println!(
+                        "\u{26a0} Gateway did not start again: {error}\n  Start it with: hermes gateway start"
+                    );
+                } else {
+                    println!(
+                        "\u{2713} Started user gateway service ({})",
+                        artifact.label_or_unit
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Prompt-free revive after `hermes import` through the default injectable runner.
+pub fn revive_gateway_after_restore(state_root: &Path, home: &Path) -> usize {
+    let Some(user_home) = user_home() else {
+        return 0;
+    };
+    let runner = default_runner();
+    start_gateway_services_for_state_with_home(&user_home, state_root, home, runner.as_ref())
+}
+
 /// Run the restart hook with the default runner.
 pub fn restart_after_update(state_root: &Path) -> usize {
     let runner = default_runner();
@@ -855,6 +931,44 @@ mod tests {
             "{calls}"
         );
         assert!(!calls.contains("--user"), "{calls}");
+    }
+
+    #[test]
+    fn revive_starts_installed_service_with_fake_runner_and_skips_uninstalled() {
+        let temporary = tempfile::tempdir().unwrap();
+        let user_home = temporary.path().join("home");
+        let state_root = temporary.path().join("state");
+        let launch_agents = user_home.join("Library/LaunchAgents");
+        fs::create_dir_all(&launch_agents).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        let log = temporary.path().join("runner.log");
+        let runner = LogRunner { path: log.clone() };
+        assert_eq!(
+            start_gateway_services_for_state_with_home(
+                &user_home,
+                &state_root,
+                &state_root,
+                &runner
+            ),
+            0
+        );
+        assert!(!log.exists());
+        fs::write(
+            launch_agents.join("ai.hermes.gateway.plist"),
+            format!("<plist>{}</plist>", state_root.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            start_gateway_services_for_state_with_home(
+                &user_home,
+                &state_root,
+                &state_root,
+                &runner
+            ),
+            1
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("launchctl kickstart -k gui/"), "{calls}");
     }
 
     #[test]

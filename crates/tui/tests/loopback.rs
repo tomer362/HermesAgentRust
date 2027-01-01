@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hermes_contracts::{Message, TokenUsage, ToolCall, TurnEvent};
 use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
 use hermes_rpc::transport::serve_websocket;
-use hermes_rpc::{RpcError, RpcServer, serve_stdio};
+use hermes_rpc::{BatteryBackend, BatteryReading, RpcError, RpcServer, serve_stdio};
 use hermes_runtime::clock::FakeClock;
 use hermes_runtime::subagent::{
     BackgroundDispatchOptions, BackgroundRunRequest, BackgroundSubagentRegistry,
@@ -2219,5 +2219,197 @@ async fn app_driver_skin_personality_quick_alias_and_skill_commands_against_rpc(
             .iter()
             .any(|entry| entry.text.contains("Using skill demo-skill"))
     );
+    harness.client.close();
+}
+
+struct FixtureBattery;
+
+impl BatteryBackend for FixtureBattery {
+    fn read(&self) -> BatteryReading {
+        BatteryReading {
+            available: true,
+            percent: Some(44),
+            plugged: Some(false),
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_driver_battery_status_and_save_formats_against_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "text", "chunks": ["saved reply"]}}
+        ]"#,
+    );
+    let state_dir = dir.path().join("state");
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture)
+        .with_battery_backend(Arc::new(FixtureBattery));
+    let (client, incoming) = stdio_client(server);
+    let app = App::with_options(hermes_tui::AppOptions {
+        state_dir: Some(state_dir.clone()),
+        ..hermes_tui::AppOptions::interactive()
+    });
+    let mut harness = Harness::with_app(app, client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    let sid = harness.app.session_id.clone().unwrap();
+
+    // Battery preference toggles, polls the injected system.battery seam live.
+    type_text(&mut harness.app, "/statusbar battery on");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.battery.is_some())
+        .await;
+    let rendered = render_app_to_string(&harness.app, 140, 24);
+    assert!(
+        rendered.contains("🔋") && rendered.contains("44%"),
+        "{rendered}"
+    );
+    assert_eq!(
+        harness
+            .client
+            .request("config.get", json!({"key": "battery"}))
+            .await
+            .unwrap()["value"],
+        "on"
+    );
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.notice.as_deref() == Some("battery indicator on")
+        })
+        .await;
+
+    type_text(&mut harness.app, "/statusbar battery status");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript.iter().any(|entry| {
+                entry
+                    .text
+                    .contains("battery indicator on — currently 🔋 44%")
+            })
+        })
+        .await;
+
+    // Indicator preference syncs through config.set/get too.
+    type_text(&mut harness.app, "/statusbar indicator kaomoji");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.indicator_style == hermes_tui::dock::IndicatorStyle::Kaomoji
+        })
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let indicator = harness
+            .client
+            .request("config.get", json!({"key": "indicator"}))
+            .await
+            .unwrap();
+        if indicator["value"] == "kaomoji" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "indicator config never synced: {indicator}"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Persist a turn so the session has a stored export snapshot.
+    type_text(&mut harness.app, "hello");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text.contains("saved reply"))
+        })
+        .await;
+
+    // /save renders through session.export on the gateway and writes locally.
+    type_text(&mut harness.app, "/save json");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.starts_with("conversation saved to:"))
+        })
+        .await;
+    let json_save = harness
+        .local
+        .iter()
+        .find_map(|action| match action {
+            LocalAction::WriteSaveFile { path, content } => Some((path.clone(), content.clone())),
+            _ => None,
+        })
+        .expect("json save action");
+    assert!(
+        json_save.0.starts_with(
+            &state_dir
+                .join("sessions")
+                .join("saved")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "{:?}",
+        json_save.0
+    );
+    let parsed: Value = serde_json::from_str(&json_save.1).expect("valid saved json");
+    assert_eq!(parsed["id"], sid);
+
+    let html_path = dir.path().join("custom.html");
+    type_text(
+        &mut harness.app,
+        &format!("/save html {} redact", html_path.display()),
+    );
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript.iter().any(|entry| {
+                entry
+                    .text
+                    .contains(&format!("conversation saved to: {}", html_path.display()))
+            })
+        })
+        .await;
+    let html_save = harness
+        .local
+        .iter()
+        .find_map(|action| match action {
+            LocalAction::WriteSaveFile { path, content }
+                if path == &html_path.to_string_lossy() =>
+            {
+                Some(content.clone())
+            }
+            _ => None,
+        })
+        .expect("html save content");
+    assert!(html_save.contains("<html"), "{html_save}");
     harness.client.close();
 }

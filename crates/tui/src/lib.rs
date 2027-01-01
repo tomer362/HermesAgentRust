@@ -24,6 +24,7 @@ pub mod paste;
 pub mod program_status;
 pub mod protocol;
 pub mod runtime;
+pub mod save;
 pub mod sidecar;
 pub mod skin;
 pub mod state;

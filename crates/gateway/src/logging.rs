@@ -67,7 +67,7 @@ pub fn append_with_limits(
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f");
     // Upstream RedactingFormatter: non-forced shape passes follow the routed profile's
     // `security.redact_secrets` / `HERMES_REDACT_SECRETS` policy while log URLs remain strict.
-    let policy = hermes_config::redaction::RedactionPolicy::for_profile(root);
+    let policy = hermes_config::redaction::RedactionPolicy::for_profile_cached(root);
     let message =
         hermes_tools::redact::redact_log_urls(&hermes_tools::redact::redact_sensitive_text_full(
             message,
@@ -166,6 +166,46 @@ mod tests {
         let text = fs::read_to_string(root.join("logs/gateway.log")).unwrap();
         assert!(!text.contains("abcdefghijklmnop"), "{text}");
         assert!(text.contains(" INFO gateway.run: "));
+    }
+
+    #[test]
+    fn routed_profile_policy_cache_invalidates_when_config_changes() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path().join("profiles/edited");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("config.yaml"),
+            "security:\n  redact_secrets: false\n",
+        )
+        .unwrap();
+        append(
+            &root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "token sk-Xy9zXy9zXy9zXy9zXy9zXy9z here",
+        )
+        .unwrap();
+        let off = fs::read_to_string(root.join("logs/gateway.log")).unwrap();
+        assert!(off.contains("sk-Xy9z"), "{off}");
+        // Rewrite with a different length so the metadata stamp changes even on coarse clocks.
+        fs::write(
+            root.join("config.yaml"),
+            "security:\n  redact_secrets: true\n# padded\n",
+        )
+        .unwrap();
+        append(
+            &root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            "token sk-Qw8vQw8vQw8vQw8vQw8vQw8v here",
+        )
+        .unwrap();
+        let on = fs::read_to_string(root.join("logs/gateway.log")).unwrap();
+        assert!(!on.contains("sk-Qw8v"), "{on}");
     }
 
     #[test]

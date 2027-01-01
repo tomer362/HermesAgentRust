@@ -15,6 +15,9 @@ use hermes_acp::provider_client::{
 };
 use serde_json::{Value, json};
 
+/// Serializes tests that share the process-wide ACP probe cache.
+static PROBE_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Behavior {
     Basic,
@@ -409,6 +412,9 @@ fn client_with(
 
 #[test]
 fn launch_profile_defaults_env_fallbacks_and_probe_contracts() {
+    let _probe_cache_guard = PROBE_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     struct VendorProfile;
     impl AcpProviderProfile for VendorProfile {
         fn default_command(&self) -> &str {
@@ -817,7 +823,11 @@ async fn openai_facade_streams_tool_call_deltas_and_reaps_concurrent_sessions() 
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn client_errors_cover_spawn_probe_auth_exit_timeout_and_cleanup() {
+    let _probe_cache_guard = PROBE_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let spawner = Arc::new(FakeSpawner::failing(io::ErrorKind::NotFound));
     let client = client_with(TestProfile::default(), spawner, dir.path());

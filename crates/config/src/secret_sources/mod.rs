@@ -19,6 +19,7 @@
 pub mod bitwarden;
 pub mod cache;
 pub mod command;
+pub mod lifecycle;
 pub mod onepassword;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,7 @@ use serde_json::{Map, Value};
 
 pub use bitwarden::BitwardenSource;
 pub use command::{CommandRunner, CommandSource, SystemCommandRunner};
+pub use lifecycle::{HydrationDelta, HydrationSnapshot};
 pub use onepassword::OnePasswordSource;
 
 pub const SECRET_SOURCE_API_VERSION: u32 = 1;
@@ -846,13 +848,14 @@ pub fn applied_secret_names(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Drop the applied snapshot for one profile.
+/// Drop the applied snapshot for one profile and its source bookkeeping.
 pub fn clear_applied_values(root: &Path) {
     let key = profile_key(root);
     let mut applied = APPLIED_VALUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     applied.remove(&key);
+    lifecycle::forget(root);
 }
 
 /// Clear every profile's applied snapshot (tests / process reset).
@@ -861,6 +864,31 @@ pub fn clear_all_applied_values() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    lifecycle::clear_all();
+}
+
+/// Revoke every externally applied value for one profile (overlay, redaction origin and source
+/// bookkeeping) and return the names that had been applied. Used when a profile is torn down or
+/// its sources are explicitly disabled.
+pub fn revoke_profile_secret_sources(root: &Path) -> Vec<String> {
+    let prior = applied_secret_names(root);
+    let mut revoked = lifecycle::forget(root);
+    if revoked.is_empty() {
+        revoked = prior;
+    }
+    publish_applied_values(root, BTreeMap::new());
+    crate::vault::publish_secret_source_values_for(
+        &profile_key(root),
+        "secret-sources",
+        &BTreeMap::new(),
+    );
+    revoked
+}
+
+/// Value-free snapshot of one profile's hydration bookkeeping (source names, applied names and
+/// last hydration timestamp).
+pub fn hydration_snapshot(root: &Path) -> Option<HydrationSnapshot> {
+    lifecycle::snapshot(root)
 }
 
 /// Build the profile-scoped environment view: process env overlaid with the profile dotenv layers
@@ -890,6 +918,7 @@ pub struct Hydration {
     pub report: ApplyReport,
     pub values: BTreeMap<String, String>,
     pub applied_names: Vec<String>,
+    pub delta: HydrationDelta,
 }
 
 /// Fetch and apply a profile's configured external sources without publishing overlay/redaction
@@ -929,13 +958,42 @@ pub fn hydrate_with_registry(
     only: Option<&str>,
 ) -> Hydration {
     let (report, values) = run_sources(root, registry, now_unix, only);
-    publish_applied_values(root, values.clone());
-    crate::vault::publish_secret_source_values_for(&profile_key(root), "secret-sources", &values);
+    let mut grouped: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (name, applied) in &report.provenance {
+        if let Some(value) = values.get(name) {
+            grouped
+                .entry(applied.source.clone())
+                .or_default()
+                .insert(name.clone(), value.clone());
+        }
+    }
+    let (merged, delta) = match only {
+        Some(source) => lifecycle::replace_single_source(
+            root,
+            source,
+            grouped.remove(source).unwrap_or_default(),
+            now_unix,
+        ),
+        None => lifecycle::replace_profile_sources(root, grouped, now_unix),
+    };
+    publish_applied_values(root, merged.clone());
+    crate::vault::publish_secret_source_values_for(&profile_key(root), "secret-sources", &merged);
     Hydration {
         applied_names: report.provenance.keys().cloned().collect(),
         report,
-        values,
+        values: merged,
+        delta,
     }
+}
+
+/// Full reconciliation pass: fetch every enabled source, publish the merged overlay/redaction set
+/// and revoke values a disabled/removed/failing source no longer supplies.
+pub fn reconcile_profile_secret_sources(
+    root: &Path,
+    registry: &SecretSourceRegistry,
+    now_unix: f64,
+) -> Hydration {
+    hydrate_with_registry(root, registry, now_unix, None)
 }
 
 /// Hydrate one profile using the bundled registry and the current clock.
@@ -1426,6 +1484,121 @@ mod tests {
             "stale-from-dotenv"
         );
         crate::vault::clear_secret_values_for(&root.canonicalize().unwrap().to_string_lossy());
+    }
+
+    #[test]
+    fn reconciliation_revokes_removed_sources_and_single_source_sync_preserves_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".env"), "").unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "secrets:\n  alpha:\n    enabled: true\n  beta:\n    enabled: true\n",
+        )
+        .unwrap();
+        let mut registry = SecretSourceRegistry::new();
+        registry
+            .register(source(
+                "alpha",
+                SourceShape::Mapped,
+                &[("ALPHA_API_KEY", "alpha-secret-value")],
+            ))
+            .unwrap();
+        registry
+            .register(source(
+                "beta",
+                SourceShape::Mapped,
+                &[("BETA_API_KEY", "beta-secret-value")],
+            ))
+            .unwrap();
+        let scope = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let hydration = reconcile_profile_secret_sources(root, &registry, 10.0);
+        assert_eq!(
+            hydration.delta.added,
+            vec!["ALPHA_API_KEY".to_owned(), "BETA_API_KEY".to_owned()]
+        );
+        let snapshot = hydration_snapshot(root).unwrap();
+        assert_eq!(
+            snapshot.sources,
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        assert_eq!(
+            snapshot.applied_names,
+            vec!["ALPHA_API_KEY".to_owned(), "BETA_API_KEY".to_owned()]
+        );
+        assert_eq!(
+            lookup_applied_secret(root, "ALPHA_API_KEY").as_deref(),
+            Some("alpha-secret-value")
+        );
+        assert!(
+            crate::vault::secret_source_values_for(&scope)
+                .contains(&"alpha-secret-value".to_owned())
+        );
+
+        // Disabling alpha revokes only alpha's value and redaction form; beta stays applied.
+        std::fs::write(
+            root.join("config.yaml"),
+            "secrets:\n  alpha:\n    enabled: false\n  beta:\n    enabled: true\n",
+        )
+        .unwrap();
+        let hydration = reconcile_profile_secret_sources(root, &registry, 20.0);
+        assert_eq!(hydration.delta.revoked, vec!["ALPHA_API_KEY".to_owned()]);
+        assert_eq!(lookup_applied_secret(root, "ALPHA_API_KEY"), None);
+        assert_eq!(
+            lookup_applied_secret(root, "BETA_API_KEY").as_deref(),
+            Some("beta-secret-value")
+        );
+        assert!(
+            !crate::vault::secret_source_values_for(&scope)
+                .contains(&"alpha-secret-value".to_owned())
+        );
+        assert!(
+            crate::vault::secret_source_values_for(&scope)
+                .contains(&"beta-secret-value".to_owned())
+        );
+
+        // Single-source sync against a fresh full hydration preserves the other source.
+        std::fs::write(
+            root.join("config.yaml"),
+            "secrets:\n  alpha:\n    enabled: true\n  beta:\n    enabled: true\n",
+        )
+        .unwrap();
+        reconcile_profile_secret_sources(root, &registry, 30.0);
+        let mut changed = SecretSourceRegistry::new();
+        changed
+            .register(source(
+                "alpha",
+                SourceShape::Mapped,
+                &[("ALPHA_API_KEY", "alpha-rotated-value")],
+            ))
+            .unwrap();
+        changed
+            .register(source(
+                "beta",
+                SourceShape::Mapped,
+                &[("BETA_API_KEY", "beta-secret-value")],
+            ))
+            .unwrap();
+        let single = hydrate_with_registry(root, &changed, 40.0, Some("alpha"));
+        assert_eq!(single.delta.changed, vec!["ALPHA_API_KEY".to_owned()]);
+        assert!(single.delta.revoked.is_empty());
+        assert_eq!(
+            lookup_applied_secret(root, "ALPHA_API_KEY").as_deref(),
+            Some("alpha-rotated-value")
+        );
+        assert_eq!(
+            lookup_applied_secret(root, "BETA_API_KEY").as_deref(),
+            Some("beta-secret-value")
+        );
+        let revoked = revoke_profile_secret_sources(root);
+        assert_eq!(
+            revoked,
+            vec!["ALPHA_API_KEY".to_owned(), "BETA_API_KEY".to_owned()]
+        );
+        assert!(applied_secret_names(root).is_empty());
+        assert!(hydration_snapshot(root).is_none());
+        assert!(crate::vault::secret_source_values_for(&scope).is_empty());
+        crate::vault::clear_secret_values_for(&scope);
     }
 
     #[test]

@@ -274,4 +274,108 @@ fn verify_records_workspace_evidence_when_ledger_enabled() {
         "targeted",
         "{status:?}"
     );
+
+    // A full run (no --skip-start and no --phase subset) records full-scope evidence.
+    let full_output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_HOME", &home)
+        .args(["verify", project.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(full_output.status.success(), "{}", stderr(&full_output));
+    let status =
+        hermes_sqlite::verification_evidence::verification_status(&home, "default", &project);
+    assert_eq!(status.status, "passed", "{status:?}");
+    assert_eq!(
+        status.evidence.as_ref().unwrap()["scope"],
+        "full",
+        "{status:?}"
+    );
+
+    // Failed runs append failed evidence without changing the CLI exit code contract.
+    let fail_command = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
+    std::fs::write(
+        project.join(".hermes/environment.json"),
+        serde_json::json!({
+            "recipe": {"name": "Failing", "kind": "custom", "test": [fail_command]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let failed_output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_HOME", &home)
+        .args([
+            "verify",
+            project.to_str().unwrap(),
+            "--json",
+            "--skip-start",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed_output.status.code(), Some(1));
+    let status =
+        hermes_sqlite::verification_evidence::verification_status(&home, "default", &project);
+    assert_eq!(status.status, "failed", "{status:?}");
+    assert_eq!(
+        status.evidence.as_ref().unwrap()["scope"],
+        "targeted",
+        "{status:?}"
+    );
+}
+
+#[test]
+fn detected_recipe_merges_project_facts_verify_commands_in_cli_output() {
+    let temporary = TempDir::new().unwrap();
+    let project = temporary.path().join("facts");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"scripts":{"test":"echo js-test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(project.join("pytest.ini"), "[pytest]\n").unwrap();
+    std::fs::write(project.join("Makefile"), "check:\n\techo make-check\n").unwrap();
+    let output = cli(&[
+        "verify",
+        project.to_str().unwrap(),
+        "--detect-only",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let payload: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let tests = payload["recipe"]["test"].as_array().unwrap();
+    let tests: Vec<&str> = tests.iter().filter_map(serde_json::Value::as_str).collect();
+    assert!(tests.contains(&"npm run test"), "{tests:?}");
+    assert!(tests.contains(&"pytest"), "{tests:?}");
+    assert!(tests.contains(&"make check"), "{tests:?}");
+
+    // A saved manifest is the source of truth: no project-facts merge is applied.
+    let saved = cli(&[
+        "verify",
+        project.to_str().unwrap(),
+        "--detect-only",
+        "--save",
+        "--json",
+    ]);
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    std::fs::write(
+        project.join(".hermes/environment.json"),
+        serde_json::json!({
+            "recipe": {"name": "Manual", "kind": "custom", "test": ["echo manual"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manifest = cli(&[
+        "verify",
+        project.to_str().unwrap(),
+        "--detect-only",
+        "--json",
+    ]);
+    assert!(manifest.status.success(), "{}", stderr(&manifest));
+    let payload: serde_json::Value = serde_json::from_str(stdout(&manifest).trim()).unwrap();
+    assert_eq!(payload["source"], "manifest");
+    assert_eq!(
+        payload["recipe"]["test"],
+        serde_json::json!(["echo manual"])
+    );
 }

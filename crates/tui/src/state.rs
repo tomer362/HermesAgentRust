@@ -35,6 +35,12 @@ pub struct TuiState {
     /// Footer placement (`top` / `bottom`); missing means bottom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar_position: Option<String>,
+    /// Busy-indicator style (`ascii` / `emoji` / `kaomoji` / `unicode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indicator: Option<String>,
+    /// Host battery indicator enabled in the footer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<bool>,
 }
 
 fn state_version() -> u32 {
@@ -49,6 +55,8 @@ impl TuiState {
             queues: BTreeMap::new(),
             status_bar: None,
             status_bar_position: None,
+            indicator: None,
+            battery: None,
         }
     }
 
@@ -92,6 +100,22 @@ impl TuiState {
 
     pub fn set_status_bar_position(&mut self, position: &str) {
         self.status_bar_position = Some(position.to_owned());
+    }
+
+    pub fn indicator_style(&self) -> Option<&str> {
+        self.indicator.as_deref()
+    }
+
+    pub fn set_indicator(&mut self, style: &str) {
+        self.indicator = Some(style.to_owned());
+    }
+
+    pub fn battery_enabled(&self) -> Option<bool> {
+        self.battery
+    }
+
+    pub fn set_battery_enabled(&mut self, enabled: bool) {
+        self.battery = Some(enabled);
     }
 
     pub fn queue_for(&self, key: &str) -> Vec<String> {
@@ -242,9 +266,14 @@ mod tests {
         state.set_queue("sess-a", &["one".to_owned(), "two".to_owned()]);
         state.set_queue("sess-b", &[]);
         state.save(dir.path()).unwrap();
+        state.set_indicator("kaomoji");
+        state.set_battery_enabled(true);
+        state.save(dir.path()).unwrap();
         let loaded = TuiState::load(dir.path());
         assert_eq!(loaded.theme_name(), Some(ThemeName::Light));
         assert_eq!(loaded.status_bar_mode(), Some("compact"));
+        assert_eq!(loaded.indicator_style(), Some("kaomoji"));
+        assert_eq!(loaded.battery_enabled(), Some(true));
         assert_eq!(loaded.queue_for("sess-a"), vec!["one", "two"]);
         assert!(loaded.queue_for("sess-b").is_empty());
         assert!(!loaded.queues.contains_key("sess-b"));

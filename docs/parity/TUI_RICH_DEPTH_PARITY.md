@@ -395,15 +395,72 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   `detect_light_mode_with_defaults`. `terminal_defaults_for` returns the OSC
   11/10 paint pair for a skin/theme.
 
+### Slice 3: OSC color probes, ANSI-256 quantization, activity chrome, save formats and search depth
+
+- `crates/tui/src/terminal.rs`: upstream `parseOscColor` port (`rgb:`/`rgba:`
+  1–4 digit channels scaled to 8 bits, `#rgb`/`#rrggbb`/12-digit forms),
+  `polarityBackgroundFromForeground` tiebreaker, OSC 10/11 query builders
+  (BEL-terminated, tmux/screen passthrough wrapped through
+  `clipboard::wrap_osc_sequence`), and a streaming `OscColorProbe` with
+  first-writer-wins slots, BEL/ST terminators, interleaved-input tolerance and
+  an injectable deadline/timeout. `main.rs` probes both colors once before the
+  input thread starts on TTYs with a bounded 150 ms timeout and feeds answers to
+  `App::apply_terminal_color_probe`; pure-black background answers are
+  distrusted and the foreground supplies the transparent-profile polarity
+  tiebreaker. Explicit `HERMES_TUI_LIGHT` / `HERMES_TUI_THEME` pins still win.
+- `crates/tui/src/theme.rs`: limited-palette Apple Terminal path
+  (`should_normalize_ansi_light_terminal`, `rich_eight_bit_color_number`,
+  `normalize_rgb_to_ansi256`, `normalize_for_ansi_light_terminal`):
+  xterm-256 cube/gray quantization with the readability ceiling search for
+  bright foregrounds and muted bucket 245 for dim roles, applied when
+  Terminal.app is in light mode without explicit truecolor/opt-in. Truecolor
+  env plans remain pure (the crate forbids `unsafe` process-env mutation).
+- `crates/tui/src/dock.rs` + `ui.rs`: busy indicator styles `ascii`
+  (100 ms), `emoji` (600 ms), `kaomoji` (upstream English faces, 2500 ms) and
+  the preserved `unicode` braille default; `/statusbar indicator
+  [ascii|emoji|kaomoji|unicode]` reads/writes `config.get/set indicator`
+  (`display.tui_status_indicator`) and persists locally in `tui-state.json`.
+  `/statusbar battery [on|off|status]` persists, sends `config.set battery`,
+  polls `system.battery` every 30 s through `on_tick`, keeps the last good
+  reading across transient RPC errors, and renders the category-coloured
+  `⚡/🔋 N%` badge. `App` also tracks the prompt-cache deadline
+  (`prompt_cache_warm_until` or stored `prompt_cache.guaranteed/estimated`
+  window with rewritten-reason cold handling) rendered as `● live 4m` / `○
+  cold`, plus the idle-since-last-response `✓ 4s` clock.
+- `crates/tui/src/save.rs` + `app.rs` + `main.rs`: upstream
+  `/save [json|md|html] [filename] [redact|--redact]` (default `json`) routes
+  through `session.export` and writes the returned content locally on the
+  client: named files resolve against the session/launch cwd with `~`
+  expansion, default names land under the profile state root's
+  `sessions/saved/`, and server filenames are basenamed. New
+  `LocalAction::WriteSaveFile` reports upstream `conversation saved to:
+  <path>` / `failed to save: <error>` copy. Legacy `/save <path>` markdown
+  export and `/export [path]` remain unchanged.
+- Transcript search (`app.rs`/`ui.rs`/`protocol.rs`): `tool.start` parses
+  `args_text` or serialized `args` into `ToolTrace.args`; search haystacks now
+  cover entry text, tool name/args/result detail, and the live streaming turn
+  (text, reasoning, tool traces) as a virtual match at `transcript.len()`.
+  Jumping to the virtual match scrolls to the live turn; panels preview tool
+  args and streaming text.
+- Session picker (`app.rs`/`ui.rs`): non-grouped picks use lazy
+  `visible_count`/`visible_at` access and `dock::picker_window` so only the
+  visible window of very large lists is formatted per frame (5,000-row test),
+  while lineage-grouped ordering keeps its existing ordering path.
+- `crates/rpc/src/server.rs`: `config.get`/`config.set` cover `indicator`
+  (`display.tui_status_indicator`, default `kaomoji`, invalid values refused
+  with 4002) and `battery` (`display.battery`, on/off report), backing the
+  TUI display-preference sync.
+
 ## Remaining gaps (explicitly bounded)
 
-- Full upstream theme/skin pipeline extras remain unported: live OSC 10/11
-  terminal probes with timeouts, actual truecolor env forcing / limited-palette
-  ansi256 quantization for Apple Terminal, built-in skin color derivation
-  engine and i18n catalogs (local `tui-state.json` persistence,
-  `display.tui_theme`/`display.skin` config sync, resolved profile skin YAML
-  payloads, gateway skin colors/branding parsing, OSC 10/11 default color
-  painting and pure truecolor policy/plans are implemented).
+- Full upstream theme/skin pipeline extras still unported: built-in skin color
+  derivation engine and i18n catalogs/locale selection; process-env mutation
+  for truecolor forcing is impossible without `unsafe` (plans stay pure), while
+  live OSC 10/11 probes with timeouts, Apple Terminal ANSI-256 foreground
+  quantization, local `tui-state.json` persistence, `display.tui_theme`/
+  `display.skin` config sync, resolved profile skin YAML payloads, gateway skin
+  colors/branding parsing, OSC 10/11 default color painting and pure truecolor
+  policy/plans are implemented.
 - Dynamic catalog discovery still lacks plugin command discovery/execution
   server-side, bundles, and retired-alias handling beyond palette hiding;
   quick commands and skill bodies execute through RPC, while plugin command
@@ -417,12 +474,13 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   wired).
 - OSC 52 clipboard fallback is wired for `/copy` (when native tools fail or
   `HERMES_TUI_FORCE_OSC52=1`) and `/paste` queries OSC 52 with a bounded
-  terminal response timeout; clipboard-image attachment and JSON/HTML/redact
-  `/save` formats remain unported.
-- Session picker still cannot virtualize very large lists beyond the rendered
-  window or apply canonical revision-fenced `session.mutate` delete; lineage
-  grouping depends on gateway fields (`hermes-rpc` still emits
-  `_lineage_root_id: null`/no parent id).
+  terminal response timeout; JSON/HTML/redact `/save` formats are wired through
+  `session.export`, while clipboard-image attachment and startup images remain
+  unported.
+- Session picker uses lazy windowed access for large non-grouped lists and
+  canonical revision-fenced `session.mutate` delete remains unported (picker
+  delete still sends `session.delete`); lineage grouping depends on gateway
+  fields (`hermes-rpc` still emits `_lineage_root_id: null`/no parent id).
 - Approval history is client-local per session (not durable/server-shared),
   long-command paging is a fixed 10-line window, and smart-deny copy is
   explanatory only (the server still computes smart-deny stance).
@@ -430,9 +488,9 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   clarify-specific tool trail/result presentation beyond the settled and
   abandoned system lines remains generic, and `timed_out` outcome handling
   relies on request.cancel/tool.complete/message.complete signals.
-- Transcript search scans rendered transcript text only (not tool args or
-  streaming deltas) and help/search panels are viewport-bounded without their
-  own scrollbars; inline transcript selection/mouse copy remains unported.
+- Transcript search covers rendered entries, tool args/details and the live
+  streaming turn, but help/search panels are viewport-bounded without their own
+  scrollbars; inline transcript selection/mouse copy remains unported.
 - Server-queued `prompt.cancel` rows and full server-side busy-admission
   destination migration remain unported; queue persistence covers the local
   client queue only.
@@ -441,16 +499,16 @@ is preserved; no `unsafe` is used, no vendor dependencies were added, and
   `HERMES_TUI_AUTO_RESUME_RECENT`) and the `HERMES_TUI_PROGRAM_STATUS` opt-out;
   `/terminal-setup` writes IDE keybindings from inside the TUI, while startup
   parity hints are appended as system lines rather than an activity overlay.
-- Activity chrome is a bounded braille/ASCII spinner + rotating verbs; upstream
-  kaomoji faces, battery (`system.battery` RPC unported), prompt-cache timers
-  and server-queued `prompt.cancel` admission rows remain unported. Statusbar
+- Activity chrome now wires kaomoji/emoji/ASCII/braille styles, the battery
+  indicator (`system.battery` polled with an injectable RPC backend and
+  `display.battery` config sync), prompt-cache live/cold timers and the idle
+  clock; server-queued `prompt.cancel` admission rows remain unported. Statusbar
   placement and git/MCP/version chrome and background-session cards are wired.
   Todo updates arrive at turn completion (`todo.updated`) and from
   `session.create`/`resume` snapshots; per-tool live snapshots mid-turn await
   runtime `TurnEvent` enrichment. Subagent polling uses the client ticker
   (1.5 s list / 5 s stats/active) and pure tests call `App::on_tick(now_ms)`
-  explicitly. Clipboard image attachments and JSON/HTML/redact `/save` formats
-  remain unported.
+  explicitly. Clipboard image attachments remain unported.
 
 ## Verification
 
@@ -460,9 +518,17 @@ covers program status derivation/encoding from App events and prompts,
 markdown emoji normalization snapshots, `/terminal-setup` local actions,
 `HERMES_TUI_BACKGROUND`/skin terminal-default paint contracts and status
 tracker frames; unit tests cover terminal mode reset/OSC 10/11 slots/truecolor
-policy, OSC 7501 encoding/control stripping/UTF-8 cap/settling, IDE keybinding
-planning/JSONC/conflicts/backups/parity hints, emoji normalization and the
-pure client runtime timers. `cargo test -p hermes-rpc --test
+policy plus OSC color parsing/probe streaming/deadline and ANSI-256
+quantization, OSC 7501 encoding/control stripping/UTF-8 cap/settling, IDE
+keybinding planning/JSONC/conflicts/backups/parity hints, emoji normalization,
+`/save` argument/path resolution, battery/prompt-cache parsing and the pure
+client runtime timers. `crates/tui/tests/app_tests.rs` adds deterministic
+coverage for indicator styles, battery polling/status copy, prompt-cache and
+idle timers, `/save` json/html/redact writes, tool-arg/streaming search and
+5,000-row picker windowing; `crates/tui/tests/loopback.rs` covers injected
+`system.battery`, indicator/battery config round-trips and real
+`session.export`-backed `/save` writes. `cargo test -p hermes-rpc --test
 session_methods --test method_coverage --test server_requests --test
-todo_projection --test subagents --test tui_completion_config` covers the RPC projections, subagent RPC controls, todo
-projection and completion/config methods.
+todo_projection --test subagents --test tui_completion_config` covers the RPC
+projections, subagent RPC controls, todo projection and completion/config
+methods (including `indicator`/`battery`).

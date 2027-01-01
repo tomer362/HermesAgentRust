@@ -7,6 +7,7 @@ mod auth_cmd;
 mod backup_archive;
 mod backup_cmd;
 mod backup_external;
+mod backup_holders;
 mod backup_messaging_off;
 mod backup_restore;
 mod browser_cmd;
@@ -5650,8 +5651,12 @@ async fn run() -> Result<()> {
                     dry_run,
                     keep_host,
                     messaging_off,
+                    proc_root: None,
                 },
             )?;
+            if !dry_run {
+                gateway_service::revive_gateway_after_restore(profiles.state_root(), &root);
+            }
         }
         Action::Uninstall {
             full,

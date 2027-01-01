@@ -142,6 +142,241 @@ pub fn clear_native_frame_sequence(tty: bool) -> Option<&'static str> {
     tty.then_some(CLEAR_FRAME_SEQUENCE)
 }
 
+/// Bounded timeout for live OSC 10/11 color probes (injectable clock seam).
+pub const OSC_COLOR_PROBE_TIMEOUT_MS: u64 = 150;
+
+/// OSC 10 (foreground) / OSC 11 (background) query sequence, BEL-terminated.
+pub fn osc_color_query(osc: u8) -> String {
+    format!("\x1b]{osc};?\x07")
+}
+
+/// Both startup color queries in one write (upstream App.tsx startup batch).
+pub fn osc_color_queries() -> String {
+    format!("{}{}", osc_color_query(10), osc_color_query(11))
+}
+
+/// Both queries wrapped for tmux/screen DCS passthrough when active.
+pub fn osc_color_queries_wrapped(tmux: bool, screen: bool) -> String {
+    crate::clipboard::wrap_osc_sequence(&osc_color_queries(), tmux, screen)
+}
+
+fn scale_osc_channel(component: &str) -> Option<u8> {
+    if component.is_empty()
+        || component.len() > 4
+        || !component.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let value = u32::from_str_radix(component, 16).ok()?;
+    let max = 16u32.pow(component.len() as u32) - 1;
+    Some(((value as f64 / max as f64) * 255.0).round() as u8)
+}
+
+/// Parse an OSC 10/11 color reply payload into `#rrggbb` (upstream
+/// `parseOscColor`): `rgb:`/`rgba:` with 1-4 hex digits per channel (alpha
+/// ignored), or plain `#rgb`/`rgb`/`rrggbb`/`rrrrggggbbbb` forms.
+pub fn parse_osc_color(data: &str) -> Option<String> {
+    let value = data.trim().to_ascii_lowercase();
+    if let Some(rest) = value
+        .strip_prefix("rgba:")
+        .or_else(|| value.strip_prefix("rgb:"))
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if !(3..=4).contains(&parts.len()) {
+            return None;
+        }
+        if let Some(alpha) = parts.get(3)
+            && (alpha.is_empty()
+                || alpha.len() > 4
+                || !alpha.chars().all(|ch| ch.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        let r = scale_osc_channel(parts[0])?;
+        let g = scale_osc_channel(parts[1])?;
+        let b = scale_osc_channel(parts[2])?;
+        return Some(format!("#{r:02x}{g:02x}{b:02x}"));
+    }
+    let hex = value.strip_prefix('#').unwrap_or(&value);
+    if !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let chars: Vec<char> = hex.chars().collect();
+            Some(format!(
+                "#{}{}{}{}{}{}",
+                chars[0], chars[0], chars[1], chars[1], chars[2], chars[2]
+            ))
+        }
+        6 => Some(format!("#{hex}")),
+        12 => Some(format!("#{}{}{}", &hex[0..2], &hex[4..6], &hex[8..10])),
+        _ => None,
+    }
+}
+
+fn srgb_channel_luminance(channel: u8) -> f64 {
+    let normalized = f64::from(channel) / 255.0;
+    if normalized <= 0.03928 {
+        normalized / 12.92
+    } else {
+        ((normalized + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG relative luminance for a `#rgb`/`#rrggbb` color, `None` when unparseable.
+pub fn relative_luminance_hex(color: &str) -> Option<f64> {
+    let normalized = parse_osc_color(color)?;
+    let bytes = normalized.as_bytes();
+    let parse = |range: std::ops::Range<usize>| -> Option<u8> {
+        std::str::from_utf8(bytes.get(range)?)
+            .ok()
+            .and_then(|text| u8::from_str_radix(text, 16).ok())
+    };
+    let r = parse(1..3)?;
+    let g = parse(3..5)?;
+    let b = parse(5..7)?;
+    Some(
+        0.2126 * srgb_channel_luminance(r)
+            + 0.7152 * srgb_channel_luminance(g)
+            + 0.0722 * srgb_channel_luminance(b),
+    )
+}
+
+/// Infer the terminal's polarity from its reported OSC 10 foreground
+/// (upstream `polarityBackgroundFromForeground`): transparent profiles
+/// misreport the background as pure black while reporting the theme's real
+/// foreground. Mid-gray and unset-default fingerprints return `None`.
+pub fn polarity_background_from_foreground(hex: &str) -> Option<&'static str> {
+    let normalized = parse_osc_color(hex)?;
+    if normalized == "#000000" || normalized == "#ffffff" {
+        return None;
+    }
+    let luminance = relative_luminance_hex(&normalized)?;
+    if luminance >= 0.45 {
+        Some("#1e1e1e")
+    } else if luminance <= 0.2 {
+        Some("#ffffff")
+    } else {
+        None
+    }
+}
+
+/// Streaming OSC 10/11 probe with first-writer-wins slots and an injectable
+/// deadline (no wall-clock reads inside the state machine).
+#[derive(Clone, Debug)]
+pub struct OscColorProbe {
+    buffer: Vec<u8>,
+    deadline_ms: u64,
+    timeout_ms: u64,
+    background: Option<String>,
+    foreground: Option<String>,
+}
+
+impl OscColorProbe {
+    pub fn new(now_ms: u64, timeout_ms: u64) -> Self {
+        Self {
+            buffer: Vec::new(),
+            deadline_ms: now_ms.saturating_add(timeout_ms),
+            timeout_ms,
+            background: None,
+            foreground: None,
+        }
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    pub fn expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.deadline_ms
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.background.is_some() && self.foreground.is_some()
+    }
+
+    pub fn background(&self) -> Option<&str> {
+        self.background.as_deref()
+    }
+
+    pub fn foreground(&self) -> Option<&str> {
+        self.foreground.as_deref()
+    }
+
+    /// Feed terminal bytes and extract completed OSC 10/11 replies (BEL or ST
+    /// terminated). Non-color OSC/CSI sequences and interleaved keystroke text
+    /// are ignored; a partial sequence is retained across calls.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<(u8, String)> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() > 8192 {
+            let keep_from = self.buffer.len().saturating_sub(4096);
+            self.buffer.drain(..keep_from);
+        }
+        let mut replies = Vec::new();
+        loop {
+            let Some(start) = self.buffer.windows(2).position(|window| window == b"\x1b]") else {
+                // Keep a trailing ESC: it may be the first byte of a split OSC.
+                if self.buffer.last() == Some(&0x1b) {
+                    self.buffer.drain(..self.buffer.len().saturating_sub(1));
+                } else {
+                    self.buffer.clear();
+                }
+                break;
+            };
+            if start > 0 {
+                self.buffer.drain(..start);
+            }
+            let body_start = 2;
+            let terminator =
+                self.buffer[body_start..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, byte)| {
+                        if *byte == 0x07 {
+                            Some((body_start + index, 1usize))
+                        } else if *byte == 0x1b
+                            && self.buffer.get(body_start + index + 1) == Some(&b'\\')
+                        {
+                            Some((body_start + index, 2usize))
+                        } else {
+                            None
+                        }
+                    });
+            let Some((end, term_len)) = terminator else {
+                break;
+            };
+            let body = String::from_utf8_lossy(&self.buffer[body_start..end]).into_owned();
+            self.buffer.drain(..end + term_len);
+            let Some((code, payload)) = body.split_once(';') else {
+                continue;
+            };
+            let osc = match code {
+                "10" => 10u8,
+                "11" => 11u8,
+                _ => continue,
+            };
+            let Some(color) = parse_osc_color(payload) else {
+                continue;
+            };
+            let slot = if osc == 10 {
+                &mut self.foreground
+            } else {
+                &mut self.background
+            };
+            if slot.is_none() {
+                *slot = Some(color.clone());
+                replies.push((osc, color));
+            }
+        }
+        replies
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TruecolorEnvPlan {
     pub set_colorterm_truecolor: bool,
@@ -341,5 +576,90 @@ mod tests {
         ]));
         assert!(!forced_existing.set_colorterm_truecolor);
         assert!(forced_existing.set_force_color_3);
+    }
+
+    #[test]
+    fn osc_color_parser_matches_upstream_rgb_scaling_and_hex_forms() {
+        assert_eq!(
+            parse_osc_color("rgb:1e1e/2a2a/3f3f").as_deref(),
+            Some("#1e2a3f")
+        );
+        assert_eq!(
+            parse_osc_color("rgb:ffff/ffff/ffff").as_deref(),
+            Some("#ffffff")
+        );
+        assert_eq!(
+            parse_osc_color("rgb:0000/0000/0000").as_deref(),
+            Some("#000000")
+        );
+        assert_eq!(parse_osc_color("rgb:f/f/f").as_deref(), Some("#ffffff"));
+        assert_eq!(parse_osc_color("rgb:ff/ff/ff").as_deref(), Some("#ffffff"));
+        assert_eq!(
+            parse_osc_color("rgb:fff/fff/fff").as_deref(),
+            Some("#ffffff")
+        );
+        assert_eq!(parse_osc_color("rgb:8/0/0").as_deref(), Some("#880000"));
+        assert_eq!(
+            parse_osc_color("rgba:1e1e/2a2a/3f3f/ffff").as_deref(),
+            Some("#1e2a3f")
+        );
+        assert_eq!(parse_osc_color("#1e2a3f").as_deref(), Some("#1e2a3f"));
+        assert_eq!(parse_osc_color("1e2a3f").as_deref(), Some("#1e2a3f"));
+        assert_eq!(parse_osc_color("#abc").as_deref(), Some("#aabbcc"));
+        assert_eq!(parse_osc_color("#1e1e2a2a3f3f").as_deref(), Some("#1e2a3f"));
+        for junk in ["", "rgb:zz/zz/zz", "rgb:1e1e/2a2a", "notacolor"] {
+            assert_eq!(parse_osc_color(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn osc_color_probe_streams_replies_handles_bel_st_and_times_out() {
+        assert_eq!(osc_color_query(11), "\x1b]11;?\x07");
+        assert_eq!(osc_color_queries(), "\x1b]10;?\x07\x1b]11;?\x07");
+        let wrapped = osc_color_queries_wrapped(true, false);
+        assert!(wrapped.starts_with("\x1bPtmux;"), "{wrapped:?}");
+
+        let mut probe = OscColorProbe::new(1_000, 150);
+        assert_eq!(probe.deadline_ms(), 1_150);
+        assert!(!probe.expired(1_149));
+        assert!(probe.expired(1_150));
+        // Reply split across reads, ST terminator, interleaved keystrokes ignored.
+        assert!(probe.feed(b"keystroke\x1b]11;rgb:1e1e/").is_empty());
+        let replies = probe.feed(b"1e1e/2e2e\x1b\\more\x1b]10;rgb:cccc/cccc/cccc\x07");
+        assert_eq!(
+            replies,
+            vec![(11, "#1e1e2e".to_owned()), (10, "#cccccc".to_owned())]
+        );
+        assert!(probe.is_complete());
+        assert_eq!(probe.background(), Some("#1e1e2e"));
+        assert_eq!(probe.foreground(), Some("#cccccc"));
+        // First writer wins on a re-probe; unrelated OSC payloads are ignored.
+        assert!(
+            probe
+                .feed(b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b]2;title\x07")
+                .is_empty()
+        );
+        assert_eq!(probe.background(), Some("#1e1e2e"));
+        let mut partial = OscColorProbe::new(0, 100);
+        assert!(partial.feed(b"\x1b]10;rgb:1234").is_empty());
+        assert_eq!(partial.foreground(), None);
+        assert!(!partial.is_complete());
+    }
+
+    #[test]
+    fn foreground_polarity_tiebreak_matches_upstream() {
+        assert_eq!(
+            polarity_background_from_foreground("#cccccc"),
+            Some("#1e1e1e")
+        );
+        assert_eq!(
+            polarity_background_from_foreground("#333333"),
+            Some("#ffffff")
+        );
+        assert_eq!(polarity_background_from_foreground("#000000"), None);
+        assert_eq!(polarity_background_from_foreground("#ffffff"), None);
+        assert_eq!(polarity_background_from_foreground("#808080"), None);
+        assert_eq!(polarity_background_from_foreground("not-a-color"), None);
+        assert!(relative_luminance_hex("#ffffff").unwrap() > 0.99);
     }
 }

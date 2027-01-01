@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::{StatusCode, header};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::tests::{
     ScriptedRunner, dashboard, no_redirect_client, spawn_gateway, test_root, test_state,
@@ -198,4 +198,81 @@ fn login_rate_limiter_caps_buckets_and_evicts_least_recently_active_ip() {
     assert!(buckets.contains_key("203.0.113.250"));
     assert!(!buckets.contains_key("198.51.100.1"));
     drop(buckets);
+}
+
+#[tokio::test]
+async fn drain_secret_provider_registers_token_route_and_audits() {
+    let (_dir, root) = test_root();
+    let dashboard: Arc<DashboardState> = dashboard(None);
+    let strong = "Xq3v9L2mN7pR4sT8uW1yZ6aB0cD5eFgH2jK7lM9nP3qR6sV8x";
+    super::drain_auth::register_from_profile_with_env(&dashboard, &root, |name| {
+        (name == "HERMES_DASHBOARD_DRAIN_SECRET").then(|| strong.to_owned())
+    })
+    .unwrap();
+    let state = test_state(&root, Arc::clone(&dashboard), Arc::new(ScriptedRunner));
+    let (base, server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    let drained = client
+        .post(format!("{base}/api/gateway/drain"))
+        .header(header::AUTHORIZATION, format!("Bearer {strong}"))
+        .json(&json!({"action": "drain", "suppress_notification": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained.status(), StatusCode::OK);
+    let payload: Value = drained.json().await.unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["action"], "drain");
+
+    let wrong = client
+        .post(format!("{base}/api/gateway/drain"))
+        .header(header::AUTHORIZATION, "Bearer wrong-secret")
+        .json(&json!({"action": "cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let missing = client
+        .post(format!("{base}/api/gateway/drain"))
+        .json(&json!({"action": "cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    // Another gateway route is not token-authable through the drain secret.
+    let other = client
+        .post(format!("{base}/api/gateway/stop"))
+        .header(header::AUTHORIZATION, format!("Bearer {strong}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::UNAUTHORIZED);
+
+    let audit = std::fs::read_to_string(root.join("logs/dashboard-auth.log")).unwrap();
+    assert!(
+        audit.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|row| {
+                row["event"] == "token_auth_success"
+                    && row["provider"] == "drain-secret"
+                    && row["path"] == "/api/gateway/drain"
+            })
+        }),
+        "{audit}"
+    );
+    assert!(
+        audit.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|row| {
+                row["event"] == "token_auth_failure"
+                    && row["reason"] == "no_provider_recognises_token"
+                    && row["path"] == "/api/gateway/drain"
+            })
+        }),
+        "{audit}"
+    );
+    assert!(!audit.contains(strong));
+    dashboard.clear_token_routes();
+    dashboard.clear_token_providers();
+    server.abort();
 }

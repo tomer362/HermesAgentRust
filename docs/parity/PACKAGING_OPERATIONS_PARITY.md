@@ -507,46 +507,137 @@ CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/target \
 Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
 --all-targets -- -D warnings`, and `cargo test --workspace`.
 
+### Depth 3 operational slice (restore safety, setup consent/repair, uninstall cleanup, verify evidence)
+
+- **Backup/restore**:
+  - `crates/cli/src/backup_holders.rs` (new) ports the Linux `/proc/<pid>/fd`
+    foreign database-holder scan (excluding self; matching `(deleted)` inodes and
+    `-wal`/`-shm` sidecars; injectable `proc_root` for deterministic tests). Full
+    `hermes import` refuses before any write when an archived SQLite database's
+    destination path or sidecars are held by another process (including a
+    deleted-but-still-open generation), naming the PIDs; `restore_quick_snapshot`
+    preflights the same holders before touching files.
+  - `crates/cli/src/backup_cmd.rs` excludes host-managed root trees
+    (`portal-recovery/`, `lost+found/` only at the Hermes root), root/profile
+    `SECRET_CACHE_FILES`, gateway sockets, provider-plugin snapshots, bridge logs,
+    cron ticker files and root-only backup/cache rules; `import_skipped` also skips
+    host-managed root trees and PM runtime roots (`installs/`, `tools/`, `cache/`)
+    at each profile home root. `keep_host_skips` is applied only under `--keep-host`
+    so normal imports keep upstream restoration behavior.
+  - `crates/cli/src/backup_restore.rs` implements bounded `--keep-host` replace/delete
+    semantics: destination files absent from the archive are removed in the root
+    and in archive-carried profiles while destination-only profiles, logs, runtime
+    state, databases, `workspace/`/`home/`, non-Hermes root dotfiles, host-owned root
+    config/env/auth and profile auth stores are preserved; if the archive omits root
+    `config.yaml`/`.env`/`auth.json` or an archive-carried profile's `auth.json`,
+    only the destination's host-owned config sections/env names/Nous rows are kept.
+    Symlinked root config/env/auth and linked folders are refused before any write.
+  - Keep-host imports create an undo point (`backups/pre-transfer-<timestamp>-<rand>.zip`
+    with `.keep-host-profiles.json` and existing `_external/` targets), print
+    `Undo point: ...`, reuse an unfinished `.transfer-unfinished` marker on retry,
+    prune old undo points to three, and keep the marker/guidance on partial failure.
+    Restoring an undo point removes profiles the transfer brought under the released
+    reservation, writes `profiles/.deleted/<name>` tombstones (`incomplete\n` during
+    removal, then `deleted\n`), and reports `Removed profile <name> (the transfer
+    brought it).`; `--messaging-off` switches off bots from archive-carried/root
+    configs using archive `.env` tokens (host env only for host-only absent configs),
+    synthesizes off configs for env-only carried profiles, and preserves tokens.
+  - Full restore rollback covers files/symlinks/SQLite sidecars published before a
+    failure; quick snapshot restore now journals prior files and rolls them back when
+    a later write/refusal fails.
+  - `crates/cli/src/gateway_service/runtime.rs` exposes
+    `revive_gateway_after_restore` / `start_gateway_services_for_state_with_home`:
+    after a non-dry-run import restarts installed matching launchd/systemd gateway
+    definitions through the injectable service runner when no live gateway PID owns
+    the profile, printing `Gateway did not start again: ...` guidance on failure.
+- **Gateway setup/repair**:
+  - `crates/cli/src/gateway_service/cli.rs` adds `SetupConsole` with a production
+    stdin/stdout implementation and injectable test console, asks upstream
+    `SERVICE_INSTALL_QUESTION` when `gateway setup` runs on a TTY with no recorded
+    choice, records `gateway.service_install_choice` (`install`/`decline`) and
+    honours saved choices; non-TTY behavior stays status-only.
+  - `crates/cli/src/gateway_service/mod.rs` adds `definition_is_current`,
+    `plan_refresh` (stale systemd/launchd/Windows/s6 definitions produce explicit
+    write+reload repair plans, refusing foreign pinned homes), prepends refresh steps
+    in `plan_start`, and prints `↻ Repairing outdated ...` during non-forced installs.
+    `gateway setup` status reports `Outdated: yes/no`.
+  - Windows install plans fall back to the Startup-folder launcher
+    (`plan_windows_startup_fallback`) when `schtasks` fails with localized
+    access-denied/timed-out output, with UAC guidance and JSON `fallback_from`.
+- **Uninstall cleanup**:
+  - `crates/cli/src/uninstall_cleanup.rs` `remove_path_force` retries permission
+    failures after clearing read-only bits recursively, unlinks symlinks without
+    touching targets, and removes Windows directory reparse points/junctions without
+    traversing them; used by home/code/GUI removal.
+  - `crates/cli/src/uninstall_gui.rs` refreshes Linux desktop menu caches after a
+    `.desktop` entry removal through an injectable `CommandRunner`
+    (`update-desktop-database`, `kbuildsycoca6`/`5` best effort), and GUI removal
+    paths print UAC/administrator guidance for Windows failures and the
+    package-manager hint for Linux packages.
+- **Verify**:
+  - `crates/cli/src/verify_cmd.rs` merges `detect_project_facts(root).verify_commands`
+    into detected recipes as a de-duplicated test-command union (never into saved
+    manifests); `hermes verify` records full/targeted/failed runs in the
+    `verification_evidence.db` ledger with phase/start tails; readiness probes accept
+    any valid HTTP status line (`100..=599`, including 4xx/5xx) and reject malformed
+    non-HTTP replies.
+- Tests: `backup_cli.rs` adds host-managed/secret/runtime exclusion + import checks,
+  keep-host stale profile pruning/root env reduction, archive-env messaging-off,
+  linked-folder refusal and undo/profile-removal/tombstone round-trip;
+  `backup_holders.rs`/`backup_restore.rs` add fake-`/proc` deleted-holder refusal for
+  full and quick restores and quick-restore write rollback;
+  `gateway_service/{mod,cli}.rs` cover refresh/repair plans, TTY consent install/decline,
+  saved-choice auto-install, non-TTY status and Windows UAC Startup fallback;
+  `uninstall_cleanup.rs`/`uninstall_gui.rs` cover read-only/symlink removal and
+  injected Linux menu-cache refresh; `verify_cmd.rs`/`verify_cli.rs` cover facts merge,
+  manifest precedence, readiness HTTP-error/malformed handling and ledger full/failed
+  scopes.
+
 ## Known gaps / not ported yet
 
-- **Gateway service management**: `gateway setup` is non-interactive (no platform
-  setup wizard generation, no TTY consent prompt); systemd linger auto-enable, unit refresh/repair
-  on every start, legacy unit auto-removal during install (install now only warns; `migrate-legacy`
-  removes them), launchd osascript Local Network wrapper and deferred reload helpers, Windows
-  UAC/elevated handoff, startup-fallback install when `schtasks` is denied, and legacy launcher
-  pruning are not ported; s6 registration uses a direct plan/apply instead of root-owned
-  staging/skeleton seeding and does not dispatch existing `gateway start|stop|restart` through s6
-  (pid-file lifecycle behavior is preserved). `gateway status` still reports the manual pid-file
-  gateway; installed-service status is shown by `gateway setup`. `--system` preflight checks uid
-  only (no `/etc` writability probe), and dry-run still plans without root.
+- **Gateway service management**: `gateway setup` is a bounded status/consent/install
+  flow, not the full platform setup wizard (no per-platform messaging setup
+  generation); systemd linger auto-enable, legacy unit auto-removal during install
+  (install now only warns; `migrate-legacy` removes them), launchd osascript Local
+  Network wrapper and deferred reload helpers, full Windows UAC `ShellExecute`
+  elevated handoff (access-denied falls back to the Startup-folder plan with
+  guidance, not an interactive elevation prompt), and legacy launcher pruning are
+  not ported; s6 registration uses a direct plan/apply instead of root-owned
+  staging/skeleton seeding and does not dispatch existing `gateway start|stop|restart`
+  through s6 (pid-file lifecycle behavior is preserved); `gateway setup` consent does
+  not implement the full wizard's platform loop or start-now/start-on-login prompts.
+  `gateway status` still reports the manual pid-file gateway; installed-service
+  status is shown by `gateway setup`. `--system` preflight checks uid only (no
+  `/etc` writability probe), and dry-run still plans without root.
 - **Backup/restore**: memory-provider `_external/` paths are discovered from
   declarative plugin manifests, `memory.<provider>` config values and the
   `~/.<provider>` convention rather than executing Python `backup_paths()`;
   plugin-declared single-use OAuth refresh providers beyond the four built-ins
-  are not merged; quick snapshot restore still does not roll back already
-  restored files when a later file is refused; archives are still built/decoded
-  in memory (bounded to 250k members, 8 GiB/member, 16 GiB expanded); restore
-  does not implement full `--keep-host` replace semantics (destination-only
-  files/profiles/extra auth rows or comments are not deleted/rewritten, no undo point/messaging-off
-  gateway-pause/revive; `--messaging-off` now switches archive-carried/root-host and env-only
-  profile bots off but does not tombstone/remove profiles or fully implement undo/revive), does not implement `--keep-host`
-  for whole-tree deletion, does not scan foreign DB holders or runtime-epoch
-  floors (SQLite restore uses backup-API page copy + sidecar-cleaning atomic
-  fallback and relies on the profile gateway.lock reservation), does not
-  implement `--deleted-holder` checks, does not collect full host-watch/socket
-  runtime state, and does not auto-revive/install a gateway service after import
-  (restore only recreates profile alias wrappers).
+  are not merged; archives are still built/decoded in memory (bounded to 250k
+  members, 8 GiB/member, 16 GiB expanded); foreign/deleted DB holder detection is
+  a Linux `/proc` scan (non-Linux returns unknown; no cross-platform store-admin
+  holder scan or runtime-epoch floor), and full/quick restore still relies on the
+  profile `gateway.lock` reservation rather than the storage backend's store-admin
+  epoch/restore hooks; s6 gateway pause/drain (`pause-for-update` control socket +
+  run-once slot) around restore is not ported; restore does not collect full
+  host-watch/socket runtime state; gateway revive only starts already-installed
+  matching service definitions (it does not install a new service or revive s6
+  slots); keep-host messaging-off synth/test coverage is bounded to the port's
+  platform inventory and does not implement the dashboard undo action protocol
+  beyond the upstream `Undo point:`/`Messaging switched off:` lines.
 - **Uninstall**: code checkout removal only targets explicit
   `HERMES_INSTALL_ROOT` or `<state-root>/hermes-agent` (no auto-detection of an
   arbitrary running checkout or Python venv/store layout); legacy runtime trees
   only match `node/` and `bin/uv(.exe)`; Windows cleanup covers HKCU User PATH,
-  `HERMES_HOME`/`HERMES_GIT_BASH_PATH`, managed `bin` launchers and
-  `git/node/gateway-service` tooling but not read-only/chmod forcing,
-  junctions or UAC elevation; launchd dashboard/serve sweep is limited to the
-  user's LaunchAgents (system `/Library/LaunchAgents`/`LaunchDaemons` not
-  swept), system-scope systemd units need euid 0, and Linux desktop cleanup
-  does not refresh application menu caches or advise package-manager removal;
-  Python `--mode` compatibility is the CLI flag mapping only (no Python
+  `HERMES_HOME`/`HERMES_GIT_BASH_PATH`, managed `bin` launchers,
+  `git/node/gateway-service` tooling, read-only clearing and junction/symlink-safe
+  removal, and prints UAC guidance on GUI failures, but does not launch an elevated
+  helper or handle Windows ACL ownership; launchd dashboard/serve sweep is limited
+  to the user's LaunchAgents (system `/Library/LaunchAgents`/`LaunchDaemons` not
+  swept), system-scope systemd units need euid 0; Linux desktop cleanup refreshes
+  `update-desktop-database`/`kbuildsycoca6|5` and advises package-manager removal
+  best-effort through an injectable runner, but does not clean desktop package
+  caches; Python `--mode` compatibility is the CLI flag mapping only (no Python
   `-m hermes_cli.uninstall` interpreter), shell rc cleanup remains textual, and
   default root `--full --yes` preserves `profiles/` unless `--remove-profiles`
   is explicit.
@@ -577,10 +668,11 @@ Workspace checks run cleanly: `cargo fmt --all`, `cargo clippy --workspace
   mac feed/stamp provenance/local candidate manifest receipts, but not full
   candidate assembly/publishing, Windows MSIX bundle/AppInstaller parsing,
   Termux deb extraction, R2 uploads or channel alias state.
-- **Verify**: no `detect_project_facts` command merge; no verification-evidence
-  ledger; readiness poll is a minimal IPv4 HTTP probe; no streaming phase output;
-  start teardown relies on Unix process-group kill (direct child fallback on
-  other platforms); compose guard only probes `docker compose ps`.
+- **Verify**: `detect_project_facts` command merging and the verification-evidence
+  ledger are ported for `hermes verify`, but readiness polling is still a bounded
+  IPv4 loopback HTTP probe (no IPv6/TLS/custom headers); no streaming phase output;
+  start teardown relies on Unix process-group kill (Windows `taskkill` tree kill,
+  direct child fallback elsewhere); compose guard only probes `docker compose ps`.
 - **Security**: no Python venv scan (`--skip-venv` is accepted as a no-op for
   the standalone binary); vulnerability detail lookups are sequential rather
   than parallel; `pyproject.toml` pin extraction is a bounded textual heuristic;
