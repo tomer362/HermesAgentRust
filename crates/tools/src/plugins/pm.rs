@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use hermes_config::document as doc;
 
@@ -41,6 +42,7 @@ pub const DEFAULT_PM_TIMEOUT_SECONDS: u64 = 300;
 pub const MAX_PM_TIMEOUT_SECONDS: u64 = 3600;
 /// Verification sentinel printed by the Python dependency probe.
 pub const PM_VERIFY_SENTINEL: &str = "HERMES_PM_VERIFY_JSON:";
+const STATE_VERSION: u32 = 1;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_REQUIREMENT_CHARS: usize = 512;
 
@@ -893,6 +895,7 @@ fn read_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHan
 pub enum PmAction {
     Plan,
     Install,
+    Update,
     Remove,
     Admit,
     Verify,
@@ -903,6 +906,8 @@ pub struct PmOptions {
     pub offline: bool,
     pub allow_network: bool,
     pub confirmed: bool,
+    /// Pass `--upgrade` to pip install/update operations.
+    pub upgrade: bool,
     pub timeout: Duration,
     pub interpreter: Option<PathBuf>,
     pub ambient_env: Option<BTreeMap<String, String>>,
@@ -914,6 +919,7 @@ impl Default for PmOptions {
             offline: false,
             allow_network: true,
             confirmed: false,
+            upgrade: false,
             timeout: Duration::from_secs(DEFAULT_PM_TIMEOUT_SECONDS),
             interpreter: None,
             ambient_env: None,
@@ -930,6 +936,12 @@ impl PmOptions {
             confirmed,
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_upgrade(mut self, upgrade: bool) -> Self {
+        self.upgrade = upgrade;
+        self
     }
 
     /// Resolve `HERMES_PM_TIMEOUT_SECONDS` with the same bounded clamping as plugin timeouts.
@@ -993,8 +1005,55 @@ pub struct PmState {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PmOwnerState {
     pub requirements: Vec<String>,
+    #[serde(default)]
     pub verified: bool,
     pub environment: PathBuf,
+    /// Deterministic SHA-256 digest of the sorted requirement set (lock integrity marker).
+    #[serde(default)]
+    pub requirements_hash: String,
+}
+
+/// Durable requirement lock artifact (`<profile>/pm/lock.json`), mirroring the state owners.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PmLock {
+    pub version: u32,
+    #[serde(default)]
+    pub owners: BTreeMap<String, PmLockOwner>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PmLockOwner {
+    pub requirements: Vec<String>,
+    pub requirements_hash: String,
+}
+
+/// Deterministic hash of a requirement set (normalized names sorted, original specs included).
+pub fn requirement_set_hash(requirements: &[String]) -> String {
+    let mut entries: Vec<(String, String)> = requirements
+        .iter()
+        .map(|raw| {
+            (
+                normalized_requirement_name(raw).unwrap_or_else(|| raw.trim().to_ascii_lowercase()),
+                raw.trim().to_owned(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries.dedup();
+    let mut hasher = Sha256::new();
+    for (name, raw) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(raw.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 pub fn pm_root(profile: &Path) -> PathBuf {
@@ -1016,6 +1075,14 @@ pub fn pm_venv_python(profile: &Path) -> PathBuf {
 
 pub fn pm_state_path(profile: &Path) -> PathBuf {
     pm_root(profile).join("state.json")
+}
+
+pub fn pm_lock_path(profile: &Path) -> PathBuf {
+    pm_root(profile).join("lock.json")
+}
+
+pub fn pm_cache_dir(profile: &Path) -> PathBuf {
+    profile.join("cache").join("pm")
 }
 
 fn interpreter_override(options: &PmOptions) -> Option<PathBuf> {
@@ -1091,9 +1158,7 @@ pub fn build_pm_env(
     );
     env.insert(
         "PIP_CACHE_DIR".to_owned(),
-        profile
-            .join("cache")
-            .join("pm")
+        pm_cache_dir(profile)
             .join("pip")
             .to_string_lossy()
             .into_owned(),
@@ -1174,7 +1239,11 @@ fn build_plan(
     let mut needs_confirmation = false;
     let mut needs_network = false;
 
-    if matches!(action, PmAction::Install | PmAction::Plan) && !requirements.is_empty() {
+    if matches!(
+        action,
+        PmAction::Install | PmAction::Plan | PmAction::Update
+    ) && !requirements.is_empty()
+    {
         needs_confirmation = true;
         needs_network = true;
         if !override_interpreter && !pm_venv_python(profile).is_file() {
@@ -1203,6 +1272,9 @@ fn build_plan(
         ];
         if options.offline {
             args.push("--no-index".to_owned());
+        }
+        if options.upgrade {
+            args.push("--upgrade".to_owned());
         }
         args.extend(requirements.iter().cloned());
         steps.push(step(
@@ -1445,7 +1517,7 @@ fn read_state(profile: &Path) -> Result<PmState, PmError> {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PmState {
-                version: 1,
+                version: STATE_VERSION,
                 owners: BTreeMap::new(),
             });
         }
@@ -1458,8 +1530,101 @@ fn read_state(profile: &Path) -> Result<PmState, PmError> {
     };
     let mut state: PmState = serde_json::from_str(&text)
         .map_err(|error| PmError::State(format!("parse PM state {}: {error}", path.display())))?;
-    state.version = 1;
+    if state.version > STATE_VERSION {
+        return Err(PmError::State(format!(
+            "PM state {} uses unsupported version {} (this build supports up to {STATE_VERSION})",
+            path.display(),
+            state.version
+        )));
+    }
+    state.version = STATE_VERSION;
+    for owner in state.owners.values_mut() {
+        if owner.requirements_hash.is_empty() {
+            owner.requirements_hash = requirement_set_hash(&owner.requirements);
+        }
+    }
     Ok(state)
+}
+
+/// Read all recorded PM owners (for `hermes pm list` and lock inspection).
+pub fn list_pm_owners(profile: &Path) -> Result<BTreeMap<String, PmOwnerState>, PmError> {
+    Ok(read_state(profile)?.owners)
+}
+
+/// Read the requirement lock artifact, returning an empty lock when no PM state exists yet.
+pub fn read_pm_lock(profile: &Path) -> Result<PmLock, PmError> {
+    let path = pm_lock_path(profile);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PmLock {
+                version: STATE_VERSION,
+                owners: BTreeMap::new(),
+            });
+        }
+        Err(error) => {
+            return Err(PmError::State(format!(
+                "read PM lock {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let mut lock: PmLock = serde_json::from_str(&text)
+        .map_err(|error| PmError::State(format!("parse PM lock {}: {error}", path.display())))?;
+    if lock.version > STATE_VERSION {
+        return Err(PmError::State(format!(
+            "PM lock {} uses unsupported version {} (this build supports up to {STATE_VERSION})",
+            path.display(),
+            lock.version
+        )));
+    }
+    lock.version = STATE_VERSION;
+    Ok(lock)
+}
+
+fn lock_from_state(state: &PmState) -> PmLock {
+    PmLock {
+        version: STATE_VERSION,
+        owners: state
+            .owners
+            .iter()
+            .map(|(owner, entry)| {
+                (
+                    owner.clone(),
+                    PmLockOwner {
+                        requirements: entry.requirements.clone(),
+                        requirements_hash: entry.requirements_hash.clone(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn write_lock(profile: &Path, lock: &PmLock) -> Result<(), PmError> {
+    let root = pm_root(profile);
+    fs::create_dir_all(&root)
+        .map_err(|error| PmError::State(format!("create PM state dir: {error}")))?;
+    let path = pm_lock_path(profile);
+    let temporary = root.join(format!(
+        ".lock.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let encoded = serde_json::to_vec_pretty(lock)
+        .map_err(|error| PmError::State(format!("encode PM lock: {error}")))?;
+    fs::write(&temporary, encoded)
+        .map_err(|error| PmError::State(format!("write PM lock: {error}")))?;
+    if fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(PmError::State(format!(
+            "publish PM lock {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn write_state(profile: &Path, state: &PmState) -> Result<(), PmError> {
@@ -1485,7 +1650,7 @@ fn write_state(profile: &Path, state: &PmState) -> Result<(), PmError> {
             path.display()
         )));
     }
-    Ok(())
+    write_lock(profile, &lock_from_state(state))
 }
 
 fn update_owner_state(
@@ -1497,12 +1662,14 @@ fn update_owner_state(
     let mut state = read_state(profile)?;
     match requirements {
         Some(requirements) => {
+            let requirements_hash = requirement_set_hash(&requirements);
             state.owners.insert(
                 owner.to_owned(),
                 PmOwnerState {
                     requirements,
                     verified,
                     environment: pm_environment_dir(profile),
+                    requirements_hash,
                 },
             );
         }
@@ -1522,6 +1689,7 @@ fn check_gates(plan: &PmPlan, options: &PmOptions) -> Result<(), PmError> {
             "Python package changes require explicit confirmation (pass --yes / confirmed=true) before {}",
             match plan.action {
                 PmAction::Install => "installing requirements",
+                PmAction::Update => "updating requirements",
                 PmAction::Remove => "removing requirements",
                 _ => "running PM",
             }
@@ -1615,7 +1783,82 @@ pub fn install_requirements(
     )?;
     let validated = plan.requirements.clone();
     let outcome = execute_plan(profile, &options, &plan, runner)?;
-    update_owner_state(profile, owner, Some(validated), true)?;
+    let merged = merge_owner_requirements(profile, owner, validated)?;
+    update_owner_state(profile, owner, Some(merged), true)?;
+    Ok(outcome)
+}
+
+fn merge_owner_requirements(
+    profile: &Path,
+    owner: &str,
+    new_requirements: Vec<String>,
+) -> Result<Vec<String>, PmError> {
+    let existing = read_state(profile)?
+        .owners
+        .get(owner)
+        .map(|entry| entry.requirements.clone())
+        .unwrap_or_default();
+    let new_names: BTreeSet<String> = new_requirements
+        .iter()
+        .filter_map(|spec| normalized_requirement_name(spec))
+        .collect();
+    let mut merged: Vec<String> = existing
+        .into_iter()
+        .filter(|spec| {
+            normalized_requirement_name(spec).is_none_or(|name| !new_names.contains(&name))
+        })
+        .collect();
+    merged.extend(new_requirements);
+    Ok(merged)
+}
+
+/// Update arbitrary requirements for an owner label (`cli` or a plugin id): pip runs with
+/// `--upgrade` and the recorded lock hash is refreshed.
+pub fn update_requirements(
+    profile: &Path,
+    owner: &str,
+    requirements: &[String],
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_upgrade(true).with_env_timeout();
+    let plan = plan_requirements(
+        profile,
+        PmAction::Update,
+        Some(owner),
+        requirements,
+        &options,
+    )?;
+    let validated = plan.requirements.clone();
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    let merged = merge_owner_requirements(profile, owner, validated)?;
+    update_owner_state(profile, owner, Some(merged), true)?;
+    Ok(outcome)
+}
+
+/// Update one plugin's declared requirements (pip `--upgrade`; same admission/gates as install).
+pub fn update_plugin_dependencies(
+    profile: &Path,
+    plugin: &str,
+    plugin_dir: &Path,
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<PmOutcome, PmError> {
+    let options = options.clone().with_upgrade(true).with_env_timeout();
+    let declaration = read_python_declaration(plugin_dir)?;
+    let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
+    let plan = build_plan(
+        profile,
+        PmAction::Update,
+        Some(plugin),
+        &requirements,
+        &options,
+        admission.warnings.clone(),
+    )?;
+    let outcome = execute_plan(profile, &options, &plan, runner)?;
+    if !plan.no_op || declaration.installs_packages() {
+        update_owner_state(profile, plugin, Some(requirements), true)?;
+    }
     Ok(outcome)
 }
 
@@ -1666,7 +1909,31 @@ pub fn remove_requirements(
     )?;
     let outcome = execute_plan(profile, &options, &plan, runner)?;
     if let Some(owner) = owner {
-        update_owner_state(profile, owner, None, false)?;
+        if packages.is_empty() {
+            update_owner_state(profile, owner, None, false)?;
+        } else {
+            let state = read_state(profile)?;
+            if let Some(entry) = state.owners.get(owner) {
+                let removed: BTreeSet<String> = requirements
+                    .iter()
+                    .filter_map(|spec| normalized_requirement_name(spec))
+                    .collect();
+                let remaining: Vec<String> = entry
+                    .requirements
+                    .iter()
+                    .filter(|spec| {
+                        normalized_requirement_name(spec)
+                            .is_none_or(|name| !removed.contains(&name))
+                    })
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    update_owner_state(profile, owner, None, false)?;
+                } else {
+                    update_owner_state(profile, owner, Some(remaining), false)?;
+                }
+            }
+        }
     }
     Ok(outcome)
 }
