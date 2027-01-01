@@ -1089,3 +1089,56 @@ fn refresh_configured_catalogs_refreshes_local_mirrors_only() {
         &default_config
     ));
 }
+
+#[test]
+fn cache_writers_serialize_on_cross_process_lock_files() {
+    use hermes_providers::live_catalog::{
+        self, CatalogCacheEntry, load_provider_cache, store_cache_entry,
+    };
+    let root = tempdir().unwrap();
+    let workers: Vec<_> = ["deepseek", "openrouter", "nous", "groq"]
+        .into_iter()
+        .map(|provider| {
+            let path = root.path().to_path_buf();
+            std::thread::spawn(move || {
+                store_cache_entry(
+                    &path,
+                    provider,
+                    CatalogCacheEntry {
+                        fp: format!("fp-{provider}"),
+                        at: 10.0,
+                        models: vec![format!("{provider}-model")],
+                        fallback: false,
+                    },
+                );
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let cache = load_provider_cache(root.path());
+    assert_eq!(cache.len(), 4);
+    let cache_path = live_catalog::provider_cache_path(root.path());
+    let cache_lock = hermes_providers::auth_store::store_lock_path(&cache_path);
+    assert!(cache_lock.exists(), "{}", cache_lock.display());
+
+    let registry =
+        json!({"openai": {"models": {"local-model": {"id": "local-model", "tool_call": true}}}});
+    assert!(hermes_providers::models_dev::write_models_dev_cache(
+        root.path(),
+        &registry
+    ));
+    assert!(hermes_providers::models_dev::write_models_dev_etag(
+        root.path(),
+        "\"etag-1\""
+    ));
+    let models_lock = hermes_providers::auth_store::store_lock_path(
+        &hermes_providers::models_dev::models_dev_cache_path(root.path()),
+    );
+    assert!(models_lock.exists(), "{}", models_lock.display());
+    assert_eq!(
+        hermes_providers::models_dev::read_models_dev_etag(root.path()).as_deref(),
+        Some("\"etag-1\"")
+    );
+}
