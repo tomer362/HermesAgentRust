@@ -82,6 +82,33 @@ impl SecretCaptureResponse {
 
 pub type SecretCapture = Arc<dyn Fn(&SecretCaptureRequest) -> SecretCaptureResponse + Send + Sync>;
 
+/// Build a ready-to-attach [`SecretCapture`] callback over an injectable prompt function: the
+/// returned value is trimmed (empty/`None` skips setup), persisted to the profile `.env` through
+/// the shared atomic env writer, and reported as stored. Headless surfaces simply attach no
+/// callback, keeping the existing fail-closed `setup_needed` path.
+pub fn secret_capture_with_prompt<F>(profile: &Path, prompt: F) -> SecretCapture
+where
+    F: Fn(&SecretCaptureRequest) -> Option<String> + Send + Sync + 'static,
+{
+    let profile = profile.to_path_buf();
+    Arc::new(move |request| {
+        let Some(raw) = prompt(request) else {
+            return SecretCaptureResponse::skipped();
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            return SecretCaptureResponse::skipped();
+        }
+        match hermes_config::env_file::set_env_value(&profile, &request.name, value) {
+            Ok(()) => SecretCaptureResponse::stored(),
+            Err(_) => SecretCaptureResponse {
+                success: false,
+                skipped: false,
+            },
+        }
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadinessResult {
     pub required_environment_variables: Vec<RequiredEnv>,
@@ -631,5 +658,52 @@ mod tests {
                 .unwrap()
                 .contains("missing file missing-cred.json")
         );
+    }
+
+    #[test]
+    fn secret_capture_with_prompt_persists_trimmed_values_and_skips_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let prompt = |request: &SecretCaptureRequest| match request.name.as_str() {
+            "RDM_PROMPT_KEY" => Some("  stored-from-prompt  ".to_owned()),
+            "RDM_EMPTY_KEY" => Some("   ".to_owned()),
+            _ => None,
+        };
+        let capture = secret_capture_with_prompt(profile, prompt);
+        let stored = capture(&SecretCaptureRequest {
+            skill_name: "demo".to_owned(),
+            name: "RDM_PROMPT_KEY".to_owned(),
+            prompt: "Key".to_owned(),
+            help: None,
+            required_for: None,
+        });
+        assert_eq!(stored, SecretCaptureResponse::stored());
+        let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+        assert!(
+            env_text.contains("RDM_PROMPT_KEY=stored-from-prompt"),
+            "{env_text}"
+        );
+        let skipped = capture(&SecretCaptureRequest {
+            skill_name: "demo".to_owned(),
+            name: "RDM_EMPTY_KEY".to_owned(),
+            prompt: "Key".to_owned(),
+            help: None,
+            required_for: None,
+        });
+        assert_eq!(skipped, SecretCaptureResponse::skipped());
+        let cancelled = capture(&SecretCaptureRequest {
+            skill_name: "demo".to_owned(),
+            name: "RDM_CANCELLED_KEY".to_owned(),
+            prompt: "Key".to_owned(),
+            help: None,
+            required_for: None,
+        });
+        assert_eq!(cancelled, SecretCaptureResponse::skipped());
+        let frontmatter = map(json!({
+            "required_environment_variables": ["RDM_PROMPT_KEY"]
+        }));
+        let ready = resolve_readiness(profile, "demo", &frontmatter, Some(&capture));
+        assert!(!ready.setup_needed);
+        assert_eq!(ready.readiness_status, AVAILABLE);
     }
 }

@@ -5,9 +5,10 @@
 use std::path::Path;
 
 use hermes_tools::curator::{
-    CuratorReviewRequest, CuratorReviewRunner, CuratorRunOptions, LlmReviewMeta, ToolCallRecord,
-    classify_removed_skills, diff_and_classify, parse_structured_summary, reconcile_classification,
-    run_curator_review,
+    CuratorBackgroundSpawner, CuratorReviewRequest, CuratorReviewRunner, CuratorRunOptions,
+    LlmReviewMeta, ToolCallRecord, classify_removed_skills, diff_and_classify,
+    parse_structured_summary, reconcile_classification, run_curator_review,
+    run_curator_review_background,
 };
 use hermes_tools::curator_backup;
 use hermes_tools::skill_manage::SkillManage;
@@ -446,4 +447,96 @@ fn completion_runner_panics_are_isolated() {
         Some("review runner panicked")
     );
     assert!(result.report_dir.is_some());
+}
+
+struct RecordingSpawner {
+    tasks: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl RecordingSpawner {
+    fn new() -> Self {
+        Self {
+            tasks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.tasks.lock().unwrap().len()
+    }
+
+    fn run_all(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in tasks {
+            task();
+        }
+    }
+}
+
+impl CuratorBackgroundSpawner for RecordingSpawner {
+    fn spawn(&self, name: &str, task: Box<dyn FnOnce() + Send + 'static>) {
+        assert_eq!(name, "curator-review");
+        self.tasks.lock().unwrap().push(task);
+    }
+}
+
+#[test]
+fn background_run_returns_after_auto_transitions_and_finishes_report_via_spawner() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    config(
+        profile,
+        "curator:\n  enabled: true\n  consolidate: true\n  backup:\n    keep: 4\n",
+    );
+    for (name, body) in [
+        ("alpha", "Alpha instructions."),
+        ("beta", "Beta instructions."),
+        ("existing", "Existing instructions."),
+    ] {
+        seed_managed(profile, name, body);
+    }
+    let spawner = RecordingSpawner::new();
+    let result = run_curator_review_background(
+        profile,
+        &CuratorRunOptions {
+            dry_run: false,
+            consolidate: Some(true),
+        },
+        Some(std::sync::Arc::new(FakeConsolidationRunner)),
+        &spawner,
+    );
+    assert!(result.background);
+    assert_eq!(result.summary_so_far, "no changes");
+    assert!(result.final_summary.is_empty());
+    assert!(result.report_dir.is_none());
+    assert!(result.snapshot.is_some());
+    assert_eq!(spawner.pending(), 1);
+    assert!(profile.join("skills/alpha/SKILL.md").is_file());
+    assert!(!profile.join("skills/umbrella").exists());
+    let state = hermes_tools::curator::load_state(profile);
+    assert_eq!(state["run_count"], 1);
+    assert_eq!(state["last_run_summary"], "auto: no changes");
+    assert!(
+        state.get("last_report_path").is_none_or(Value::is_null),
+        "{state}"
+    );
+
+    spawner.run_all();
+    assert!(profile.join("skills/umbrella/SKILL.md").is_file());
+    assert!(profile.join("skills/.archive/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/.archive/beta/SKILL.md").is_file());
+    let state = hermes_tools::curator::load_state(profile);
+    assert!(
+        state["last_run_summary"]
+            .as_str()
+            .unwrap()
+            .contains("llm: 2 consolidated"),
+        "{state}"
+    );
+    let report_dir = state["last_report_path"].as_str().unwrap().to_owned();
+    let payload: Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(&report_dir).join("run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["counts"]["consolidated_this_run"], 2);
+    assert_eq!(payload["archived"], json!(["alpha", "beta"]));
 }

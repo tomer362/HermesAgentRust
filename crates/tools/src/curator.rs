@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use regex::Regex;
@@ -406,8 +406,25 @@ impl LlmReviewMeta {
 /// Injectable auxiliary-model review pass. A runner receives the built prompt + candidate list
 /// and returns its final text plus the `skill_manage` tool calls it made (mutations happen
 /// through the normal ledgered `skill_manage` paths while the runner executes).
-pub trait CuratorReviewRunner {
+pub trait CuratorReviewRunner: Send + Sync {
     fn run_review(&self, request: &CuratorReviewRequest) -> LlmReviewMeta;
+}
+
+/// Injectable executor for the asynchronous `curator run --background` LLM/report phase.
+/// Production spawns a detached thread; tests capture the closure and run it deterministically.
+pub trait CuratorBackgroundSpawner: Send + Sync {
+    fn spawn(&self, name: &str, task: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// Default spawner: one named detached background thread (upstream `threading.Thread(daemon=True)`).
+pub struct ThreadCuratorSpawner;
+
+impl CuratorBackgroundSpawner for ThreadCuratorSpawner {
+    fn spawn(&self, name: &str, task: Box<dyn FnOnce() + Send + 'static>) {
+        let _ = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(task);
+    }
 }
 
 fn disabled_names(profile: &Path) -> std::collections::HashSet<String> {
@@ -1434,6 +1451,9 @@ pub struct CuratorRunResult {
     pub llm_meta: LlmReviewMeta,
     pub report_dir: Option<PathBuf>,
     pub snapshot: Option<PathBuf>,
+    /// True when the LLM/report phase was handed to a background spawner; `final_summary` and
+    /// `report_dir` stay empty until that phase finishes and writes `.curator_state`.
+    pub background: bool,
 }
 
 fn rename_summary(
@@ -1493,13 +1513,19 @@ fn run_runner(runner: &dyn CuratorReviewRunner, request: &CuratorReviewRequest) 
     }
 }
 
-/// Execute one curator review pass: automatic transitions (no LLM), optional consolidation pass
-/// through the injected runner, `.curator_state` update and per-run report files.
-pub fn run_curator_review(
-    profile: &Path,
-    options: &CuratorRunOptions,
-    runner: Option<&dyn CuratorReviewRunner>,
-) -> CuratorRunResult {
+struct PreparedCuratorRun {
+    start: DateTime<Utc>,
+    dry_run: bool,
+    consolidate: bool,
+    counts: Map<String, Value>,
+    auto_summary: String,
+    prefix: &'static str,
+    before_report: Vec<Map<String, Value>>,
+    before_names: BTreeSet<String>,
+    snapshot: Option<PathBuf>,
+}
+
+fn prepare_curator_run(profile: &Path, options: &CuratorRunOptions) -> PreparedCuratorRun {
     let consolidate = options
         .consolidate
         .unwrap_or_else(|| get_consolidate(profile));
@@ -1564,6 +1590,35 @@ pub fn run_curator_review(
     save_state(profile, &state);
     let before_report = skill_usage::curated_report(profile);
     let before_names: BTreeSet<String> = by_name(&before_report).keys().cloned().collect();
+    PreparedCuratorRun {
+        start,
+        dry_run: options.dry_run,
+        consolidate,
+        counts,
+        auto_summary,
+        prefix,
+        before_report,
+        before_names,
+        snapshot,
+    }
+}
+
+fn finish_curator_run(
+    profile: &Path,
+    prepared: PreparedCuratorRun,
+    runner: Option<&dyn CuratorReviewRunner>,
+) -> CuratorRunResult {
+    let PreparedCuratorRun {
+        start,
+        dry_run,
+        consolidate,
+        counts,
+        auto_summary,
+        prefix,
+        before_report,
+        before_names,
+        snapshot,
+    } = prepared;
     let (final_summary, llm_meta) = if consolidate {
         let candidates = candidate_report(profile);
         let candidate_list = render_candidate_list(profile);
@@ -1578,7 +1633,7 @@ pub fn run_curator_review(
                 CURATOR_REVIEW_PROMPT
                     .replace("{desc_limit}", &skill_desc_limit(profile).to_string())
             );
-            let prompt = if options.dry_run {
+            let prompt = if dry_run {
                 format!("{CURATOR_DRY_RUN_BANNER}\n\n{prompt}")
             } else {
                 prompt
@@ -1590,7 +1645,7 @@ pub fn run_curator_review(
                         profile: profile.to_path_buf(),
                         prompt,
                         candidates: candidates.into_iter().map(Value::Object).collect(),
-                        dry_run: options.dry_run,
+                        dry_run,
                     },
                 ),
                 None => LlmReviewMeta::failed("no curator review runner configured"),
@@ -1653,5 +1708,51 @@ pub fn run_curator_review(
         llm_meta,
         report_dir,
         snapshot,
+        background: false,
+    }
+}
+
+/// Execute one curator review pass: automatic transitions (no LLM), optional consolidation pass
+/// through the injected runner, `.curator_state` update and per-run report files.
+pub fn run_curator_review(
+    profile: &Path,
+    options: &CuratorRunOptions,
+    runner: Option<&dyn CuratorReviewRunner>,
+) -> CuratorRunResult {
+    let prepared = prepare_curator_run(profile, options);
+    finish_curator_run(profile, prepared, runner)
+}
+
+/// Execute the deterministic half of a curator pass synchronously, then hand the LLM/report
+/// phase to `spawner` and return immediately (upstream `run_curator_review(synchronous=False)`).
+/// `.curator_state` already records the automatic transitions + `run_count`; the background phase
+/// writes the report and final summary when it finishes.
+pub fn run_curator_review_background(
+    profile: &Path,
+    options: &CuratorRunOptions,
+    runner: Option<Arc<dyn CuratorReviewRunner>>,
+    spawner: &dyn CuratorBackgroundSpawner,
+) -> CuratorRunResult {
+    let prepared = prepare_curator_run(profile, options);
+    let started_at = prepared.start.to_rfc3339_opts(SecondsFormat::Micros, true);
+    let counts = prepared.counts.clone();
+    let summary_so_far = prepared.auto_summary.clone();
+    let snapshot = prepared.snapshot.clone();
+    let profile = profile.to_path_buf();
+    spawner.spawn(
+        "curator-review",
+        Box::new(move || {
+            let _ = finish_curator_run(&profile, prepared, runner.as_deref());
+        }),
+    );
+    CuratorRunResult {
+        started_at,
+        auto_transitions: counts,
+        summary_so_far,
+        final_summary: String::new(),
+        llm_meta: LlmReviewMeta::skipped("running in background"),
+        report_dir: None,
+        snapshot,
+        background: true,
     }
 }
