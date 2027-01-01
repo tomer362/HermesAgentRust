@@ -4880,7 +4880,9 @@ fn save_formats_use_session_export_and_write_local_files() {
     assert_eq!(
         path,
         state
-            .join("sessions/saved/hermes_session_example.json")
+            .join("sessions")
+            .join("saved")
+            .join("hermes_session_example.json")
             .to_string_lossy()
     );
     assert_eq!(content, "{\"messages\":[]}");
@@ -4910,7 +4912,10 @@ fn save_formats_use_session_export_and_write_local_files() {
     else {
         panic!("expected save write effect: {effects:?}");
     };
-    assert_eq!(path, &cwd.join("reports/session.html").to_string_lossy());
+    assert_eq!(
+        path,
+        &cwd.join("reports").join("session.html").to_string_lossy()
+    );
     assert_eq!(content, "<html>ok</html>");
 
     // Server-side errors surface upstream copy and no write.
