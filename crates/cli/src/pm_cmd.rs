@@ -30,6 +30,14 @@ pub(crate) enum PmAction {
         #[arg(long)]
         json: bool,
     },
+    /// List recorded PM owners and their locked requirements.
+    List {
+        /// Limit output to one plugin/owner id.
+        #[arg(long)]
+        plugin: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Install admitted requirements into the profile-local PM environment.
     Install {
         #[arg(long)]
@@ -45,7 +53,21 @@ pub(crate) enum PmAction {
         #[arg(long)]
         json: bool,
     },
+    /// Upgrade recorded requirements (pip --upgrade) and refresh the lock hash.
+    Update {
+        #[arg(long)]
+        plugin: Option<String>,
+        #[arg(long = "package")]
+        packages: Vec<String>,
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove recorded or explicit requirements.
+    #[command(visible_alias = "uninstall")]
     Remove {
         #[arg(long)]
         plugin: Option<String>,
@@ -173,6 +195,42 @@ fn print_plan(plan: &PmPlan, json: bool) -> Result<()> {
 
 pub(crate) fn run(root: &Path, action: PmAction) -> Result<()> {
     match action {
+        PmAction::List { plugin, json } => {
+            let owners = pm::list_pm_owners(root).map_err(plugin_pm::format_pm_error)?;
+            let selected: std::collections::BTreeMap<_, _> = if let Some(plugin) = plugin {
+                let wanted = plugin.trim();
+                owners
+                    .into_iter()
+                    .filter(|(owner, _)| owner == wanted)
+                    .collect()
+            } else {
+                owners
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&selected)?);
+            } else if selected.is_empty() {
+                println!("No PM-managed requirements recorded.");
+            } else {
+                for (owner, entry) in &selected {
+                    println!(
+                        "{}: {} (verified={}, hash={})",
+                        owner,
+                        if entry.requirements.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            entry.requirements.join(", ")
+                        },
+                        entry.verified,
+                        if entry.requirements_hash.is_empty() {
+                            "(none)"
+                        } else {
+                            entry.requirements_hash.as_str()
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
         PmAction::Plan {
             plugin,
             packages,
@@ -228,6 +286,56 @@ pub(crate) fn run(root: &Path, action: PmAction) -> Result<()> {
             } else {
                 println!(
                     "\u{2713} PM install complete: {} requirement(s), steps: {}",
+                    outcome.requirements.len(),
+                    if outcome.executed_steps.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        outcome.executed_steps.join(", ")
+                    }
+                );
+                for warning in &outcome.warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            Ok(())
+        }
+        PmAction::Update {
+            plugin,
+            packages,
+            yes,
+            offline,
+            json,
+        } => {
+            let confirmed = confirm("Update these Python packages with PM? [y/N]: ", yes)?;
+            if !confirmed {
+                bail!(
+                    "PM update requires explicit confirmation (pass --yes, or run interactively)."
+                );
+            }
+            let opts = options(root, offline, true);
+            let (owner, requirements) = combine_requirements(root, &plugin, &packages)?;
+            let runner = plugin_pm::default_runner();
+            let outcome = if let Some(plugin_arg) = &plugin
+                && packages.is_empty()
+            {
+                let (name, dir) = plugin_pm::resolve_plugin_dir(root, plugin_arg)?;
+                pm::update_plugin_dependencies(root, &name, &dir, &opts, &runner)
+                    .map_err(plugin_pm::format_pm_error)?
+            } else {
+                pm::update_requirements(
+                    root,
+                    owner.as_deref().unwrap_or("cli"),
+                    &requirements,
+                    &opts,
+                    &runner,
+                )
+                .map_err(plugin_pm::format_pm_error)?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!(
+                    "\u{2713} PM update complete: {} requirement(s), steps: {}",
                     outcome.requirements.len(),
                     if outcome.executed_steps.is_empty() {
                         "(none)".to_owned()

@@ -783,7 +783,7 @@ enum Action {
         #[command(subcommand)]
         action: MemoryAction,
     },
-    /// Plan, install, remove, admit or verify Python dependencies through bounded PM.
+    /// Plan, install, update, remove, list, admit or verify Python dependencies through bounded PM.
     Pm {
         #[command(subcommand)]
         action: pm_cmd::PmAction,

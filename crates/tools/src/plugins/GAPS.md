@@ -131,6 +131,27 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   256 KiB cap, atomic writes); `ctx.subscribe`/`ctx.emit` plus `PluginHost::emit_event` provide a
   bounded in-worker event bus; unsupported ctx methods fail with explicit reasons and
   `register_cli_command` is a warned no-op like upstream's host boundary.
+- **Host config write and LLM facades** (`config_facade.rs`, `llm.rs`): `ctx.set_config(key,
+  value)` validates plugin-relative keys exactly like upstream `_plugin_relative_segments`
+  (traversal, slash/backslash, reserved `model`/`plugins`/`security`/`settings` roots refused;
+  `ctx.get_config` uses the same validation), refuses managed installs/managed keys, serializes
+  writes across threads/processes (`<profile>/.config.yaml.plugin.lock`), merges into
+  `plugins.entries.<plugin>.settings.*` atomically with comment-preserving edits, fails closed on
+  malformed `config.yaml` without modifying it, and updates the host's in-memory snapshot.
+  `ctx.llm.complete` / `complete_structured` and async siblings route through host request
+  `llm_complete`: per-plugin `plugins.entries.<id>.llm` trust flags/allowlists gate provider,
+  model, agent-id and profile overrides independently, auxiliary `task` routing allows the
+  plugin's own registered tasks and built-in keys only with `allow_task_override`, structured
+  inputs encode text/image blocks (bytes as data URLs), structured output strips code fences and
+  validates against optional `jsonschema`, and every call goes to an injectable async
+  `PluginLlmBackend` behind a bounded timeout. Backend failures/timeouts and missing backends fail
+  closed; result shapes carry text/provider/model/agent_id/usage/audit and never credentials.
+- **Native media provider bridge** (`media_bridge.rs`): `PluginHost::register_media_providers`
+  adapts validated image/video/TTS/transcription object-provider descriptors into native
+  `MediaProviderRegistry` trait objects (`generate`, `synthesize`, `transcribe` argument
+  mapping; `success=false` envelopes and worker failures become `ProviderFailure`), while
+  preserving built-in collision rejection. Robust `__dict__` scalar/JSON attributes (capabilities,
+  models, display_name, availability, voice_compatible) are captured in the provider descriptor.
 - **Process-group cleanup and timeout-disable semantics**: the external plugin worker and shell
   hooks run in their own Unix process group (`process_group(0)`) and timeout/shutdown cleanup
   signals SIGTERM then SIGKILL to the group (Windows hard kill uses `taskkill /T /F`), reaping
@@ -246,13 +267,14 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   and their Rust equivalents are not loaded through this runtime. Project and entry-point
   discovery seams exist in the host; `hermes plugins list` includes entry-point metadata but not
   project plugins.
-- **Full bidirectional host protocol**: object providers are registered as validated descriptors
-  and can be invoked through `PluginHost::call_object_provider`, and `ctx.state`/events work, but
-  class/ABC adaptation and direct wiring of plugin provider objects into the native media/web/
-  browser/secret/memory/delegation registries are not implemented; callable references, `ctx.llm`,
-  `ctx.set_config`, session RPC, `spawn_task`, `call_mcp`, message injection, cards and approval
-  transports are not implemented; the worker rejects unsupported `ctx` attributes with a clear
-  error. `ctx.dispatch_tool` supports hosted plugin tools or an injected `HostToolDispatch` native
+- **Full bidirectional host protocol**: object providers are registered as validated descriptors,
+  can be invoked through `PluginHost::call_object_provider`, and media providers now bridge into
+  the native `MediaProviderRegistry`; class/ABC adaptation and direct wiring of plugin provider
+  objects into the native web/browser/secret/memory/delegation registries remain unimplemented
+  (their native traits are synchronous or closed enums). `ctx.llm` and `ctx.set_config` are
+  implemented with injected backend/config seams; callable references, session RPC, `spawn_task`,
+  `call_mcp`, message injection, cards and approval transports remain unimplemented; the worker
+  rejects unsupported `ctx` attributes with a clear error. `ctx.dispatch_tool` supports hosted plugin tools or an injected `HostToolDispatch` native
   seam; no production host currently installs a native dispatcher (the seam is tested), and
   `tool_execution`/`llm_execution` middleware plus `llm_request` middleware application to
   provider request bodies remain host APIs without a native provider call site (`tool_request`
@@ -263,7 +285,8 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   package skills/MCP adaptation and `register_automation_blueprint` remain unported. Ported
   registration surfaces include redaction patterns, `register_auxiliary_task`,
   `register_system_prompt_section`, middleware, commands, skills, data providers, object provider
-  descriptors, `ctx.state`/events and `ctx.get_config`/`ctx.dispatch_tool`. Plugin static isolation
+  descriptors, `ctx.state`/events, `ctx.get_config`/`ctx.set_config`, `ctx.llm` and
+  `ctx.dispatch_tool`. Plugin static isolation
   audit is line-based (no Python AST) and cannot report unparseable Python files like upstream's
   SyntaxError note; unload cleanup of redaction patterns and per-plugin host unload are ported
   (`PluginHost::unload_plugin`), while live class/ABC adaptation of provider proxies remains
@@ -284,11 +307,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `--accept-hooks` auto-consent is process-local (not persisted to the allowlist). Desktop is
   covered through the RPC `ProfileBackend` seam; there is no standalone desktop shell host.
 - **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
-  subset (declaration admission, plan/install/remove/admit/verify over `<profile>/pm/venv`,
-  profile-local state, offline/confirmation/safe-env gates, pip-based commands) is implemented;
-  upstream uv workspace members/generation environments, core lock closure/`uv.lock` sync,
-  plugin package installs from `pyproject.toml`, Node sidecar `npm ci`, PyPI mirror/release-age
-  policy, eviction/rollback generations and PM receipts/doctor/gc/update/bundle remain gaps.
+  subset (declaration admission, plan/install/update/remove/list/admit/verify over
+  `<profile>/pm/venv`, profile-local state + `lock.json` requirement hashes, offline/confirmation/
+  safe-env gates, pip-based commands) is implemented; upstream uv workspace members/generation
+  environments, core lock closure/`uv.lock` sync, plugin package installs from `pyproject.toml`,
+  Node sidecar `npm ci`, PyPI mirror/release-age policy, eviction/rollback generations and PM
+  receipts/doctor/gc/bundle remain gaps.
   Full upstream security scanner patterns, capability consent UI, auto-update gateway
   cadence/auto-apply ticks beyond the boot pass, full upstream scanner context heuristics, a
   default remote catalog URL remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`). The

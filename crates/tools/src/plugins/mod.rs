@@ -30,13 +30,19 @@
 //! * data-only provider profiles integrated with the provider registry, read-only plugin skills
 //!   in `skills_list`/`skill_view` and plugin slash commands in interactive chat.
 //!
-//! Out-of-process provider object proxies/classes, bundled plugin translation, dashboard routes,
-//! full LLM/state/delegation facades, event-bus emit/subscribe and the remote Git/catalog package
-//! manager remain recorded gaps in `GAPS.md`.
+//! The host also exposes a trust-gated `ctx.llm` facade backed by an injectable
+//! `PluginLlmBackend`, atomic `ctx.set_config` writes with plugin-relative key containment, and
+//! bridging of media object providers into the native `MediaProviderRegistry`. Out-of-process
+//! provider class/ABC adaptation for the remaining native registries, bundled plugin translation,
+//! dashboard routes, session RPC/callable references and the remote Git/catalog package manager
+//! remain recorded gaps in `GAPS.md`.
+mod config_facade;
 pub mod host;
 pub mod in_process;
 pub mod isolation;
+pub mod llm;
 pub mod manifest;
+pub mod media_bridge;
 pub mod pm;
 mod process;
 pub mod runtime;
@@ -57,6 +63,7 @@ pub use in_process::{
     IN_PROCESS_ENV_MARKER, IN_PROCESS_PROTOCOL, InProcessRuntimeStatus, build_in_process_env,
 };
 pub use isolation::{IsolationReport, IsolationVerdict, audit_plugin_dir};
+pub use llm::{PluginLlmBackend, PluginLlmCall, PluginLlmResponse, PluginLlmUsage};
 pub use manifest::{
     PluginDependency, PluginDiscoveryOptions, PluginManifest, ValidationCheck, ValidationReport,
     current_platform, dedupe_manifests, discover_entrypoint_manifests, discover_plugins,
@@ -65,12 +72,14 @@ pub use manifest::{
     validate_plugin_dir,
 };
 pub use pm::{
-    PmAction, PmAdmission, PmCommand, PmCommandOutput, PmError, PmOptions, PmOutcome, PmPlan,
-    PmPlanStep, PmRunner, PmState, ProcessPmRunner, PythonDeclaration, RequirementPolicy,
-    admit_plugin, admit_plugin_dir, admit_requirements, build_pm_env, install_plugin_dependencies,
-    install_requirements, normalized_requirement_name, plan_plugin_install, plan_plugin_verify,
-    plan_requirements, pm_environment_dir, pm_root, pm_state_path, pm_venv_python,
-    read_python_declaration, remove_requirements, validate_requirement_spec,
+    PmAction, PmAdmission, PmCommand, PmCommandOutput, PmError, PmLock, PmLockOwner, PmOptions,
+    PmOutcome, PmOwnerState, PmPlan, PmPlanStep, PmRunner, PmState, ProcessPmRunner,
+    PythonDeclaration, RequirementPolicy, admit_plugin, admit_plugin_dir, admit_requirements,
+    build_pm_env, install_plugin_dependencies, install_requirements, list_pm_owners,
+    normalized_requirement_name, plan_plugin_install, plan_plugin_verify, plan_requirements,
+    pm_cache_dir, pm_environment_dir, pm_lock_path, pm_root, pm_state_path, pm_venv_python,
+    read_pm_lock, read_python_declaration, remove_requirements, requirement_set_hash,
+    update_plugin_dependencies, update_requirements, validate_requirement_spec,
     verify_plugin_dependencies, verify_requirements_only,
 };
 pub use process::process_exists;

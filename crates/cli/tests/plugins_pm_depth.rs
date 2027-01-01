@@ -469,3 +469,109 @@ fn hermes_pm_plan_install_remove_admit_verify_gates_and_fake_runner() {
     let state_json: Value = serde_json::from_str(&state_text).unwrap();
     assert!(state_json["owners"]["cli"].is_null(), "{state_json}");
 }
+
+#[test]
+fn hermes_pm_list_update_uninstall_and_lock_hash_edges() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let (script, log, env_log) = fake_pm_interpreter(temp.path());
+    let envs = [
+        ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+        ("FAKE_PM_LOG", log.to_str().unwrap()),
+        ("FAKE_PM_ENV_LOG", env_log.to_str().unwrap()),
+    ];
+
+    let installed = cli_env(
+        &state,
+        &["pm", "install", "--package", "demo-pkg>=1,<2", "--yes"],
+        &envs,
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+    let env_text = fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_text.contains("PIP_CACHE_DIR=") && env_text.contains("cache/pm/pip"),
+        "{env_text}"
+    );
+    let second = cli_env(
+        &state,
+        &["pm", "install", "--package", "other-pkg==1", "--yes"],
+        &envs,
+    );
+    assert!(second.status.success(), "{}", stderr(&second));
+
+    let listed = cli_env(&state, &["pm", "list", "--json"], &envs);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let listed_json: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(
+        listed_json["cli"]["requirements"],
+        serde_json::json!(["demo-pkg>=1,<2", "other-pkg==1"]),
+        "{listed_json}"
+    );
+    let hash = listed_json["cli"]["requirements_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64, "{hash}");
+    assert_eq!(listed_json["cli"]["verified"], true, "{listed_json}");
+
+    let state_json: Value =
+        serde_json::from_str(&fs::read_to_string(profile.join("pm/state.json")).unwrap()).unwrap();
+    assert_eq!(state_json["owners"]["cli"]["requirements_hash"], hash);
+    let lock_json: Value =
+        serde_json::from_str(&fs::read_to_string(profile.join("pm/lock.json")).unwrap()).unwrap();
+    assert_eq!(lock_json["version"], 1);
+    assert_eq!(lock_json["owners"]["cli"]["requirements_hash"], hash);
+    assert_eq!(
+        lock_json["owners"]["cli"]["requirements"],
+        serde_json::json!(["demo-pkg>=1,<2", "other-pkg==1"])
+    );
+
+    let updated = cli_env(
+        &state,
+        &["pm", "update", "--package", "demo-pkg>=1,<2", "--yes"],
+        &envs,
+    );
+    assert!(
+        updated.status.success(),
+        "{}\n{}",
+        stdout(&updated),
+        stderr(&updated)
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("--upgrade"), "{log_text}");
+
+    let partial = cli_env(
+        &state,
+        &["pm", "remove", "--package", "demo-pkg>=1,<2", "--yes"],
+        &envs,
+    );
+    assert!(partial.status.success(), "{}", stderr(&partial));
+    let remaining: Value =
+        serde_json::from_str(&fs::read_to_string(profile.join("pm/lock.json")).unwrap()).unwrap();
+    assert_eq!(
+        remaining["owners"]["cli"]["requirements"],
+        serde_json::json!(["other-pkg==1"]),
+        "{remaining}"
+    );
+
+    let removed = cli_env(
+        &state,
+        &["pm", "uninstall", "--package", "other-pkg==1", "--yes"],
+        &envs,
+    );
+    assert!(
+        removed.status.success(),
+        "{}\n{}",
+        stdout(&removed),
+        stderr(&removed)
+    );
+    let emptied: Value =
+        serde_json::from_str(&fs::read_to_string(profile.join("pm/lock.json")).unwrap()).unwrap();
+    assert!(emptied["owners"].get("cli").is_none(), "{emptied}");
+    let listed = cli_env(&state, &["pm", "list"], &envs);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("No PM-managed requirements recorded."));
+}
