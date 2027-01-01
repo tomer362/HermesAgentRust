@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,10 +8,11 @@ use async_trait::async_trait;
 use hermes_contracts::{Message, ModelReply, SessionId, ToolCall};
 use hermes_runtime::clock::FakeClock;
 use hermes_runtime::subagent::{
-    BackgroundDispatchOptions, BackgroundRunRequest, BackgroundSubagentRegistry,
-    BackgroundSubagentRunner, ChildAgent, ChildRequest, CompletionDelivery, DelegationLimits,
-    HostBackgroundRunner, RecordingDelivery, SubagentHost, SubagentJournal, SubagentStatusRecord,
-    SubagentTask,
+    AUTO_RESUME_MESSAGE, AutoResumePolicy, BackgroundChildActivity, BackgroundDispatchOptions,
+    BackgroundRunRequest, BackgroundSubagentRegistry, BackgroundSubagentRunner, ChildAgent,
+    ChildRequest, CompletionDelivery, DelegationLimits, DeliveryOutcome, HostBackgroundRunner,
+    RecordingDelivery, StallConfig, SubagentCompletionRecord, SubagentHost, SubagentJournal,
+    SubagentStatusRecord, SubagentTask,
 };
 
 // Durable journal test helpers above implement `load`/`list` on `MemoryJournal`.
@@ -38,6 +40,7 @@ async fn wait_flag(mut receiver: watch::Receiver<bool>) {
 #[derive(Default)]
 struct MemoryJournal {
     records: Mutex<Vec<SubagentStatusRecord>>,
+    completions: Mutex<Vec<SubagentCompletionRecord>>,
 }
 
 impl SubagentJournal for MemoryJournal {
@@ -63,11 +66,40 @@ impl SubagentJournal for MemoryJournal {
         }
         latest.into_values().collect()
     }
+
+    fn record_completion(&self, record: &SubagentCompletionRecord) {
+        let mut completions = self.completions.lock().unwrap();
+        if let Some(existing) = completions
+            .iter_mut()
+            .find(|existing| existing.delegation_id == record.delegation_id)
+        {
+            *existing = record.clone();
+        } else {
+            completions.push(record.clone());
+        }
+    }
+
+    fn load_completion(&self, delegation_id: &str) -> Option<SubagentCompletionRecord> {
+        self.completions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|record| record.delegation_id == delegation_id)
+            .cloned()
+    }
+
+    fn list_completions(&self) -> Vec<SubagentCompletionRecord> {
+        self.completions.lock().unwrap().clone()
+    }
 }
 
 impl MemoryJournal {
     fn records(&self) -> Vec<SubagentStatusRecord> {
         self.records.lock().unwrap().clone()
+    }
+
+    fn completions(&self) -> Vec<SubagentCompletionRecord> {
+        self.completions.lock().unwrap().clone()
     }
 }
 
@@ -966,4 +998,426 @@ async fn limits_and_depth_fail_before_background_spawn() {
         )
         .unwrap_err();
     assert!(error.contains("Too many tasks: 3"), "{error}");
+}
+
+struct RetryThenAcceptDelivery {
+    attempts: AtomicUsize,
+    accepted: Mutex<Vec<Value>>,
+}
+
+impl RetryThenAcceptDelivery {
+    fn new() -> Self {
+        Self {
+            attempts: AtomicUsize::new(0),
+            accepted: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn accepted(&self) -> Vec<Value> {
+        self.accepted.lock().unwrap().clone()
+    }
+}
+
+impl CompletionDelivery for RetryThenAcceptDelivery {
+    fn deliver(&self, event: Value) {
+        self.accepted.lock().unwrap().push(event);
+    }
+
+    fn deliver_event(&self, event: Value) -> DeliveryOutcome {
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+        if attempt == 0 {
+            DeliveryOutcome::Retry
+        } else {
+            self.accepted.lock().unwrap().push(event);
+            DeliveryOutcome::Accepted
+        }
+    }
+}
+
+#[tokio::test]
+async fn durable_completion_claim_retry_and_restart_replay_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Arc::new(MemoryJournal::default());
+    let first_delivery = Arc::new(RetryThenAcceptDelivery::new());
+    let registry = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::new(ImmediateRunner::new("durable completion")),
+            Arc::new(FakeClock::new(100.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_delivery(Arc::clone(&first_delivery) as Arc<dyn CompletionDelivery>)
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>),
+    );
+    let handle = registry
+        .dispatch(
+            Some("parent-durable".to_owned()),
+            vec![task("deliver durably")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    let delegation_id = handle["delegation_id"].as_str().unwrap().to_owned();
+    let entry = registry.wait_for_terminal(&id).await;
+    assert_eq!(entry["status"], json!("completed"));
+    assert!(first_delivery.accepted().is_empty());
+    let pending = registry.completion_record(&delegation_id).unwrap();
+    assert_eq!(pending.delivery_state, "pending");
+    assert_eq!(pending.delivery_attempts, 1);
+    assert!(pending.claim_id.is_none());
+    assert_eq!(journal.completions().len(), 1);
+    assert!(!registry.complete_completion_delivery(&delegation_id, "bogus"));
+
+    // A fresh registry after restart replays the pending durable row and acknowledges it.
+    let second_delivery = Arc::new(RetryThenAcceptDelivery::new());
+    second_delivery.attempts.store(1, Ordering::Relaxed);
+    let restarted = BackgroundSubagentRegistry::new(
+        Arc::new(ImmediateRunner::new("unused")),
+        Arc::new(FakeClock::new(120.0)),
+        dir.path().to_path_buf(),
+    )
+    .with_delivery(Arc::clone(&second_delivery) as Arc<dyn CompletionDelivery>)
+    .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>);
+    assert_eq!(
+        restarted.replay_pending_completions(),
+        vec![delegation_id.clone()]
+    );
+    let accepted = second_delivery.accepted();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["delegation_id"], json!(delegation_id));
+    let delivered = restarted.completion_record(&delegation_id).unwrap();
+    assert_eq!(delivered.delivery_state, "delivered");
+    assert_eq!(delivered.delivery_attempts, 2);
+    assert!(delivered.delivered_at.is_some());
+    assert!(!restarted.claim_completion_delivery(&delegation_id, "claim-after-delivered"));
+}
+
+struct BatchGateRunner {
+    release: watch::Receiver<bool>,
+}
+
+#[async_trait]
+impl BackgroundSubagentRunner for BatchGateRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request
+            .activity
+            .set_child_session_id(&format!("child-{}", request.task_index));
+        if request.task_index == 0 {
+            return Ok(json!({
+                "task_index": 0,
+                "status": "failed",
+                "summary": null,
+                "error": "Bearer abcdefghijklmnop child failed",
+                "exit_reason": "error",
+                "model": "fake-model",
+            }));
+        }
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|value| *value).await;
+        Ok(json!({
+            "task_index": request.task_index,
+            "status": "completed",
+            "summary": "slow sibling done",
+            "exit_reason": "completed",
+            "model": "fake-model",
+        }))
+    }
+}
+
+#[tokio::test]
+async fn early_per_task_failure_notice_is_interim_and_not_durable_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let delivery = Arc::new(RecordingDelivery::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (release_tx, release_rx) = watch::channel(false);
+    let registry = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::new(BatchGateRunner {
+                release: release_rx,
+            }),
+            Arc::new(FakeClock::new(50.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_delivery(Arc::clone(&delivery) as Arc<dyn CompletionDelivery>)
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>),
+    );
+    let handle = registry
+        .dispatch(
+            Some("parent-batch-failure".to_owned()),
+            vec![task("failing child"), task("slow sibling")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let delegation_id = handle["delegation_id"].as_str().unwrap().to_owned();
+    let first_id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    let second_id = handle["subagent_ids"][1].as_str().unwrap().to_owned();
+    let failed = registry.wait_for_terminal(&first_id).await;
+    assert_eq!(failed["status"], json!("failed"));
+    let events = delivery.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let notice = &events[0];
+    assert_eq!(notice["task_failure_notice"], json!(true));
+    assert_eq!(notice["status"], json!("running"));
+    assert_eq!(notice["delegation_id"], json!(delegation_id));
+    assert_eq!(notice["n_tasks"], json!(2));
+    assert_eq!(notice["results"][0]["task_index"], json!(0));
+    assert!(
+        !notice["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("abcdefghijklmnop")
+    );
+    // Interim notice never created a durable completion row.
+    assert!(
+        registry
+            .completion_record(&delegation_id)
+            .as_ref()
+            .is_none_or(|record| !record.is_pending())
+    );
+    assert!(journal.completions().is_empty());
+
+    release_tx.send_replace(true);
+    let _ = registry.wait_for_terminal(&second_id).await;
+    let events = delivery.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[1].get("task_failure_notice").is_none());
+    assert_eq!(events[1]["is_batch"], json!(true));
+    assert_eq!(
+        events[1]["results"][1]["summary"],
+        json!("slow sibling done")
+    );
+    let durable = registry.completion_record(&delegation_id).unwrap();
+    assert!(durable.event.get("task_failure_notice").is_none());
+    assert_eq!(durable.delivery_state, "delivered");
+}
+
+struct StuckRunner {
+    started: watch::Sender<bool>,
+    release: watch::Receiver<bool>,
+    activity: Mutex<Option<Arc<BackgroundChildActivity>>>,
+}
+
+#[async_trait]
+impl BackgroundSubagentRunner for StuckRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request.activity.set_child_session_id("child-stuck");
+        *self.activity.lock().unwrap() = Some(Arc::clone(&request.activity));
+        self.started.send_replace(true);
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|value| *value).await;
+        Ok(json!({
+            "task_index": request.task_index,
+            "status": "completed",
+            "summary": "late return ignored",
+            "exit_reason": "completed",
+            "model": "fake-model",
+        }))
+    }
+}
+
+#[tokio::test]
+async fn stale_runner_sweep_tracks_heartbeat_marks_stalling_and_force_finalizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(100.0));
+    let (started_tx, started_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+    let runner = Arc::new(StuckRunner {
+        started: started_tx,
+        release: release_rx,
+        activity: Mutex::new(None),
+    });
+    let delivery = Arc::new(RecordingDelivery::new());
+    let registry = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::clone(&runner) as Arc<dyn BackgroundSubagentRunner>,
+            Arc::clone(&clock) as Arc<dyn hermes_runtime::clock::Clock>,
+            dir.path().to_path_buf(),
+        )
+        .with_delivery(Arc::clone(&delivery) as Arc<dyn CompletionDelivery>)
+        .with_stall_config(StallConfig {
+            idle_seconds: 10.0,
+            in_tool_seconds: 20.0,
+            grace_seconds: 5.0,
+        }),
+    );
+    let handle = registry
+        .dispatch(
+            Some("parent-stall".to_owned()),
+            vec![task("wedged child")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    wait_flag(started_rx).await;
+
+    clock.advance(7.0);
+    assert!(registry.sweep_stalled().newly_stalling.is_empty());
+    let activity = runner.activity.lock().unwrap().clone().unwrap();
+    activity.touch();
+    clock.advance(4.0);
+    // A heartbeat refreshes progress instead of counting toward the quiet threshold.
+    assert!(registry.sweep_stalled().newly_stalling.is_empty());
+    clock.advance(9.0);
+    assert!(registry.sweep_stalled().newly_stalling.is_empty());
+    clock.advance(2.0);
+    let report = registry.sweep_stalled();
+    assert_eq!(report.newly_stalling, vec![id.clone()]);
+    let listed = registry.list(Some("parent-stall"));
+    let entry = &listed["subagents"][0];
+    assert_eq!(entry["status"], json!("stalling"));
+    assert_eq!(entry["stall_phase"], json!("idle"));
+    assert_eq!(entry["stall_threshold_seconds"], json!(10.0));
+    assert!(entry["seconds_since_progress"].as_f64().unwrap() >= 11.0);
+
+    clock.advance(4.0);
+    assert!(registry.sweep_stalled().force_finalized.is_empty());
+    clock.advance(2.0);
+    let report = registry.sweep_stalled();
+    assert_eq!(report.force_finalized, vec![id.clone()]);
+    let terminal = registry.wait_for_terminal(&id).await;
+    assert_eq!(terminal["status"], json!("stalled"));
+    assert_eq!(terminal["exit_reason"], json!("stalled"));
+    assert_eq!(terminal["stall_phase"], json!("idle"));
+    assert_eq!(terminal["stall_grace_seconds"], json!(5.0));
+    let event = delivery.last().unwrap();
+    assert_eq!(event["status"], json!("stalled"));
+    let delegation_id = handle["delegation_id"].as_str().unwrap().to_owned();
+    let durable = registry.completion_record(&delegation_id).unwrap();
+    assert_eq!(durable.delivery_state, "delivered");
+    assert_eq!(durable.event["status"], json!("stalled"));
+    release_tx.send_replace(true);
+}
+
+struct InterruptibleRunner {
+    started: watch::Sender<bool>,
+}
+
+#[async_trait]
+impl BackgroundSubagentRunner for InterruptibleRunner {
+    async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
+        request.activity.set_child_session_id("child-auto");
+        self.started.send_replace(true);
+        request.cancel.cancelled().await;
+        Ok(json!({
+            "task_index": request.task_index,
+            "status": "interrupted",
+            "summary": "Operation interrupted.",
+            "error": "Operation interrupted.",
+            "exit_reason": "interrupted",
+            "model": "fake-model",
+        }))
+    }
+}
+
+#[tokio::test]
+async fn restart_auto_resume_scheduler_continues_persisted_resumable_records_and_gives_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Arc::new(MemoryJournal::default());
+    let first_runner = Arc::new(InterruptibleRunner {
+        started: watch::channel(false).0,
+    });
+    let registry = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::clone(&first_runner) as Arc<dyn BackgroundSubagentRunner>,
+            Arc::new(FakeClock::new(100.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>),
+    );
+    let mut started = first_runner.started.subscribe();
+    let handle = registry
+        .dispatch(
+            Some("parent-auto".to_owned()),
+            vec![task("resume after restart")],
+            BackgroundDispatchOptions::default(),
+        )
+        .unwrap();
+    let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
+    let _ = started.wait_for(|value| *value).await;
+    assert_eq!(registry.mark_resumable_shutdown(), 1);
+    let _ = registry.wait_for_terminal(&id).await;
+    let persisted = journal.load(&id).expect("resumable record");
+    assert!(persisted.resumable);
+    assert!(persisted.resume.is_some());
+    assert_eq!(persisted.status, "interrupted");
+
+    let restarted_runner = Arc::new(ImmediateRunner::new("auto resumed"));
+    let restarted_delivery = Arc::new(RecordingDelivery::new());
+    let restarted = Arc::new(
+        BackgroundSubagentRegistry::new(
+            Arc::clone(&restarted_runner) as Arc<dyn BackgroundSubagentRunner>,
+            Arc::new(FakeClock::new(200.0)),
+            dir.path().to_path_buf(),
+        )
+        .with_journal(Arc::clone(&journal) as Arc<dyn SubagentJournal>)
+        .with_delivery(Arc::clone(&restarted_delivery) as Arc<dyn CompletionDelivery>)
+        .with_auto_resume_policy(AutoResumePolicy::enabled()),
+    );
+    // Disabled policy would not schedule; enabled policy resumes and counts the attempt.
+    let report = restarted.auto_resume_tick();
+    assert_eq!(report.resumed, vec![id.clone()]);
+    let resumed = restarted.wait_for_terminal(&id).await;
+    assert_eq!(resumed["summary"], json!("auto resumed"));
+    let requests = restarted_runner.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests,
+        vec![(
+            id.clone(),
+            Some("child-auto".to_owned()),
+            AUTO_RESUME_MESSAGE.to_owned()
+        )]
+    );
+    let latest = journal.load(&id).unwrap();
+    assert_eq!(latest.auto_attempts, 1);
+    assert_eq!(latest.status, "completed");
+
+    // Record whose automatic attempts are spent converges to one failed completion.
+    let spent = SubagentStatusRecord {
+        subagent_id: "sa-0-spent".to_owned(),
+        delegation_id: "deleg_spent".to_owned(),
+        task_index: 0,
+        parent_session_id: Some("parent-auto".to_owned()),
+        child_session_id: Some("child-spent".to_owned()),
+        goal: "spent child".to_owned(),
+        model: Some("fake-model".to_owned()),
+        depth: 1,
+        status: "interrupted".to_owned(),
+        exit_reason: Some("interrupted".to_owned()),
+        started_at: 100.0,
+        updated_at: 101.0,
+        completed_at: Some(101.0),
+        live_transcript: None,
+        transcript_tail: None,
+        summary: None,
+        error: None,
+        resume: Some(hermes_runtime::subagent::BackgroundResumeSpec {
+            subagent_id: "sa-0-spent".to_owned(),
+            child_session_id: "child-spent".to_owned(),
+            task_index: 0,
+            goal: "spent child".to_owned(),
+            context: None,
+            model: Some("fake-model".to_owned()),
+            output_schema: None,
+            images: Vec::new(),
+        }),
+        missed_steer: None,
+        root: None,
+        resumable: true,
+        auto_attempts: 2,
+        first_stopped_at: Some(100.0),
+    };
+    journal.record(&spent);
+    let gave_up = restarted.auto_resume_tick();
+    assert_eq!(gave_up.gave_up, vec!["sa-0-spent".to_owned()]);
+    let events = restarted_delivery.events();
+    let last = events.last().unwrap();
+    assert_eq!(last["status"], json!("failed"));
+    assert!(
+        last["error"]
+            .as_str()
+            .unwrap()
+            .contains("automatic resume gave up")
+    );
+    let spent_latest = journal.load("sa-0-spent").unwrap();
+    assert!(!spent_latest.resumable);
+    assert_eq!(spent_latest.status, "failed");
 }

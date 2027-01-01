@@ -3294,15 +3294,29 @@ async fn run() -> Result<()> {
                 let runner = Arc::new(hermes_runtime::subagent::HostBackgroundRunner::new(
                     Arc::clone(&host_dyn),
                 ));
+                let auto_resume_policy =
+                    hermes_config::delegation::DelegationConfig::parse_for_profile(
+                        &root,
+                        &profiles::read_config(&root).unwrap_or_default(),
+                    )
+                    .unwrap_or_default();
                 let registry = Arc::new(
                     hermes_runtime::subagent::BackgroundSubagentRegistry::new(
                         runner,
                         Arc::new(hermes_runtime::clock::SystemClock),
                         root.clone(),
                     )
-                    .with_journal(Arc::new(
-                        hermes_sqlite::SqliteSubagentJournal::new(root.clone()),
-                    )),
+                    .with_journal(Arc::new(hermes_sqlite::SqliteSubagentJournal::new(
+                        root.clone(),
+                    )))
+                    .with_auto_resume_policy(
+                        hermes_runtime::subagent::AutoResumePolicy {
+                            enabled: auto_resume_policy.auto_resume,
+                            deadline_seconds: auto_resume_policy.auto_resume_deadline_minutes
+                                * 60.0,
+                            ..hermes_runtime::subagent::AutoResumePolicy::default()
+                        },
+                    ),
                 );
                 tools = tools.with_subagent_registry(Arc::clone(&registry));
                 interactive_subagents = Some(registry);

@@ -289,6 +289,106 @@ impl Default for ImageKreaConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImageProviderEndpointConfig {
+    pub model: String,
+    pub base_url: String,
+}
+
+impl ImageProviderEndpointConfig {
+    fn parse(section: Option<&Yaml<'_>>) -> Self {
+        Self {
+            model: string_or(section.and_then(|node| field(node, "model")), ""),
+            base_url: string_or(section.and_then(|node| field(node, "base_url")), ""),
+        }
+    }
+}
+
+/// xAI Imagine storage settings shared by the image and video providers
+/// (`image_gen.xai.storage` / `video_gen.xai.storage`). Storage is on by default so xAI
+/// returns permanent public URLs instead of minutes-long temporary CDN links.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XaiStorageConfig {
+    pub enabled: bool,
+    pub public_url: bool,
+    pub expires_after: Option<u64>,
+}
+
+pub const DEFAULT_XAI_STORAGE_EXPIRES_AFTER_SECONDS: u64 = 2 * 24 * 60 * 60;
+pub const MAX_XAI_STORAGE_EXPIRES_AFTER_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+impl Default for XaiStorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_url: true,
+            expires_after: None,
+        }
+    }
+}
+
+impl XaiStorageConfig {
+    fn parse(section: Option<&Yaml<'_>>) -> Self {
+        let Some(storage) = section.filter(|node| node.is_mapping()) else {
+            return Self::default();
+        };
+        Self {
+            enabled: bool_or(field(storage, "enabled"), true),
+            public_url: bool_or(field(storage, "public_url"), true),
+            expires_after: field(storage, "expires_after")
+                .and_then(|node| scalar(node))
+                .and_then(|scalar| match scalar {
+                    Scalar::String(text) => {
+                        let lower = text.trim().to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "" | "default"
+                                | "none"
+                                | "null"
+                                | "never"
+                                | "permanent"
+                                | "forever"
+                                | "0"
+                        ) {
+                            None
+                        } else {
+                            lower
+                                .parse::<u64>()
+                                .map(|value| value.min(MAX_XAI_STORAGE_EXPIRES_AFTER_SECONDS))
+                                .unwrap_or(DEFAULT_XAI_STORAGE_EXPIRES_AFTER_SECONDS)
+                                .into()
+                        }
+                    }
+                    Scalar::Integer(number) => {
+                        if number <= 0 {
+                            None
+                        } else {
+                            Some((number as u64).min(MAX_XAI_STORAGE_EXPIRES_AFTER_SECONDS))
+                        }
+                    }
+                    Scalar::FloatingPoint(number) => {
+                        let value = number.into_inner();
+                        if !value.is_finite() || value <= 0.0 {
+                            None
+                        } else {
+                            Some((value as u64).min(MAX_XAI_STORAGE_EXPIRES_AFTER_SECONDS))
+                        }
+                    }
+                    Scalar::Boolean(_) | Scalar::Null => {
+                        Some(DEFAULT_XAI_STORAGE_EXPIRES_AFTER_SECONDS)
+                    }
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImageXaiConfig {
+    pub model: String,
+    pub base_url: String,
+    pub storage: XaiStorageConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageGenConfig {
     pub provider: String,
     pub model: String,
@@ -296,6 +396,10 @@ pub struct ImageGenConfig {
     pub openai: ImageOpenAiConfig,
     pub fal: ImageFalConfig,
     pub krea: ImageKreaConfig,
+    pub openrouter: ImageProviderEndpointConfig,
+    pub xai: ImageXaiConfig,
+    pub deepinfra: ImageProviderEndpointConfig,
+    pub meta_ai: ImageProviderEndpointConfig,
 }
 
 impl ImageGenConfig {
@@ -306,6 +410,10 @@ impl ImageGenConfig {
         let openai = mapping(section, "openai");
         let fal = mapping(section, "fal");
         let krea = mapping(section, "krea");
+        let openrouter = mapping(section, "openrouter");
+        let xai = mapping(section, "xai");
+        let deepinfra = mapping(section, "deepinfra");
+        let meta_ai = mapping(section, "meta-ai").or_else(|| mapping(section, "meta_ai"));
         Self {
             provider: string_or(field(section, "provider"), ""),
             model: string_or(field(section, "model"), ""),
@@ -329,6 +437,14 @@ impl ImageGenConfig {
                     true,
                 ),
             },
+            openrouter: ImageProviderEndpointConfig::parse(openrouter),
+            xai: ImageXaiConfig {
+                model: string_or(xai.and_then(|node| field(node, "model")), ""),
+                base_url: string_or(xai.and_then(|node| field(node, "base_url")), ""),
+                storage: XaiStorageConfig::parse(xai.and_then(|node| mapping(node, "storage"))),
+            },
+            deepinfra: ImageProviderEndpointConfig::parse(deepinfra),
+            meta_ai: ImageProviderEndpointConfig::parse(meta_ai),
         }
     }
 }
@@ -340,11 +456,23 @@ pub struct VideoFalConfig {
     pub download_output: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VideoXaiConfig {
     pub model: String,
     pub base_url: String,
     pub download_output: bool,
+    pub storage: XaiStorageConfig,
+}
+
+impl Default for VideoXaiConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            base_url: String::new(),
+            download_output: true,
+            storage: XaiStorageConfig::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -384,6 +512,7 @@ impl VideoGenConfig {
                 model: string_or(xai.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(xai.and_then(|node| field(node, "base_url")), ""),
                 download_output: bool_or(xai.and_then(|node| field(node, "download_output")), true),
+                storage: XaiStorageConfig::parse(xai.and_then(|node| mapping(node, "storage"))),
             },
             openrouter: VideoOpenRouterConfig {
                 model: string_or(openrouter.and_then(|node| field(node, "model")), ""),
@@ -1380,5 +1509,55 @@ stt:
         assert_eq!(fake_stt.language.as_deref(), Some("es"));
         assert!(fake_stt.normalize);
         assert!(config.stt.providers.get("legacy-stt").unwrap().is_command());
+    }
+
+    #[test]
+    fn parses_external_image_provider_endpoints_and_xai_storage() {
+        let document = r#"
+image_gen:
+  provider: xai
+  openrouter:
+    model: openai/gpt-image-2
+    base_url: http://127.0.0.1:1/or
+  xai:
+    model: grok-imagine-image-2.0
+    base_url: http://127.0.0.1:2/xai
+    storage:
+      enabled: false
+      public_url: false
+      expires_after: 120
+  deepinfra:
+    model: vendor/img
+    base_url: http://127.0.0.1:3/di
+  meta-ai:
+    model: muse-image-1.0
+    base_url: http://127.0.0.1:4/meta
+video_gen:
+  xai:
+    storage:
+      expires_after: definitely-not-a-duration
+"#;
+        let config = MediaConfig::parse(document).unwrap();
+        assert_eq!(config.image_gen.openrouter.model, "openai/gpt-image-2");
+        assert_eq!(
+            config.image_gen.openrouter.base_url,
+            "http://127.0.0.1:1/or"
+        );
+        assert_eq!(config.image_gen.xai.model, "grok-imagine-image-2.0");
+        assert_eq!(config.image_gen.xai.base_url, "http://127.0.0.1:2/xai");
+        assert!(!config.image_gen.xai.storage.enabled);
+        assert!(!config.image_gen.xai.storage.public_url);
+        assert_eq!(config.image_gen.xai.storage.expires_after, Some(120));
+        assert_eq!(config.image_gen.deepinfra.model, "vendor/img");
+        assert_eq!(config.image_gen.meta_ai.base_url, "http://127.0.0.1:4/meta");
+        assert!(config.video_gen.xai.storage.enabled);
+        assert!(config.video_gen.xai.storage.public_url);
+        assert_eq!(
+            config.video_gen.xai.storage.expires_after,
+            Some(DEFAULT_XAI_STORAGE_EXPIRES_AFTER_SECONDS)
+        );
+        let defaults = MediaConfig::parse("").unwrap();
+        assert!(defaults.image_gen.xai.storage.enabled);
+        assert_eq!(defaults.image_gen.xai.storage.expires_after, None);
     }
 }

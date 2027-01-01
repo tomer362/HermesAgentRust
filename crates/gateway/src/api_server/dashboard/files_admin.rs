@@ -4,30 +4,35 @@
 //! `/api/chat/image-upload` route from that file: `GET /api/fs/list`, `GET /api/fs/read-text`,
 //! `POST /api/fs/write-text`, `GET /api/fs/read-data-url`, `GET`/`HEAD /api/fs/download`,
 //! `GET /api/fs/git-root`, `GET /api/fs/default-cwd`, `GET /api/media` and
-//! `POST /api/chat/image-upload`, with profile-scoped path resolution, `file:` URL decoding,
-//! credential/sensitive-file denial, hidden-directory filtering, regular-file-only and size
-//! bounds, atomic writes and git-branch probing from `.git/HEAD` (no subprocess). Managed-root
-//! `/api/files/*`, media proxying, SSH workspaces, tickets and session sandbox translation
-//! remain explicit gaps in `DASHBOARD_PARITY.md`.
+//! `POST /api/chat/image-upload`, with profile- and session-scoped path resolution (`session_id`
+//! resolves against that session's stored cwd), `file:` URL decoding, credential/sensitive-file
+//! denial, hidden-directory filtering, regular-file-only and size bounds, ETag/304 validators on
+//! `read-data-url`, single-range downloads, atomic writes and git-branch probing from `.git/HEAD`
+//! (no subprocess). Managed-root `/api/files/*` lives in `managed_files_admin.rs`; SSH
+//! workspaces and session-sandbox path translation remain explicit gaps in `DASHBOARD_PARITY.md`.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::super::GatewayState;
+use super::file_http;
 use super::fs_safety;
 use super::{json_error, read_config, scope};
 use hermes_config::document;
+use hermes_sqlite::{SessionTargetLookup, dashboard_session_detail, lookup_session_target};
 
 const HIDDEN_NAMES: [&str; 13] = [
     ".git",
@@ -87,31 +92,46 @@ const PREVIEW_LANGUAGE_BY_EXT: [(&str, &str); 32] = [
     (".yml", "yaml"),
     (".zsh", "shell"),
 ];
-const MIME_TYPES: [(&str, &str); 24] = [
+const MIME_TYPES: [(&str, &str); 39] = [
     (".avi", "video/x-msvideo"),
     (".bmp", "image/bmp"),
+    (".css", "text/css"),
+    (".csv", "text/csv"),
     (".flac", "audio/flac"),
     (".gif", "image/gif"),
+    (".gz", "application/gzip"),
+    (".htm", "text/html"),
+    (".html", "text/html"),
     (".jpeg", "image/jpeg"),
     (".jpg", "image/jpeg"),
+    (".js", "application/javascript"),
+    (".json", "application/json"),
+    (".jsx", "text/jsx"),
     (".m4a", "audio/mp4"),
+    (".md", "text/markdown"),
+    (".mjs", "application/javascript"),
     (".mkv", "video/x-matroska"),
     (".mov", "video/quicktime"),
     (".mp3", "audio/mpeg"),
     (".mp4", "video/mp4"),
     (".ogg", "audio/ogg"),
     (".opus", "audio/ogg; codecs=opus"),
+    (".pdf", "application/pdf"),
     (".png", "image/png"),
+    (".py", "text/x-python"),
+    (".rs", "text/x-rust"),
+    (".sh", "text/x-shellscript"),
     (".svg", "image/svg+xml"),
+    (".toml", "application/toml"),
+    (".ts", "text/typescript"),
+    (".tsx", "text/tsx"),
+    (".txt", "text/plain"),
     (".wav", "audio/wav"),
     (".webm", "video/webm"),
     (".webp", "image/webp"),
-    (".pdf", "application/pdf"),
+    (".xml", "application/xml"),
+    (".yaml", "application/yaml"),
     (".zip", "application/zip"),
-    (".gz", "application/gzip"),
-    (".txt", "text/plain"),
-    (".json", "application/json"),
-    (".html", "text/html"),
 ];
 
 fn extension_lower(path: &str) -> String {
@@ -166,6 +186,48 @@ fn profile_root_and_query(
     Ok((root, cwd))
 }
 
+/// Resolve `?profile=` plus an optional `session_id` for the `/api/fs/*` routes. A named session
+/// must belong to the scoped profile (blank/unknown/absent fail closed 404); its stored `cwd`
+/// becomes the base for relative paths, matching upstream session-workspace resolution.
+fn fs_context(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+    session_id: Option<&str>,
+) -> Result<PathBuf, Response> {
+    let scope = scope::resolve_query(state, query, true)?;
+    let mut cwd = default_cwd(&scope.root);
+    if let Some(raw_session) = session_id {
+        let trimmed = raw_session.trim();
+        if trimmed.is_empty() {
+            return Err(json_error(StatusCode::NOT_FOUND, "Session not found"));
+        }
+        let resolved = match lookup_session_target(&scope.root, trimmed) {
+            Ok(SessionTargetLookup::Resolved(id)) => id,
+            _ => return Err(json_error(StatusCode::NOT_FOUND, "Session not found")),
+        };
+        let detail = match dashboard_session_detail(&scope.root, &resolved, &scope.name) {
+            Ok(Some(detail)) => detail,
+            _ => return Err(json_error(StatusCode::NOT_FOUND, "Session not found")),
+        };
+        if let Some(session_cwd) = detail
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            cwd = PathBuf::from(session_cwd);
+        }
+    }
+    Ok(cwd)
+}
+
+fn fs_query_context(
+    state: &GatewayState,
+    query: &HashMap<String, String>,
+) -> Result<PathBuf, Response> {
+    fs_context(state, query, query.get("session_id").map(String::as_str))
+}
+
 fn non_placeholder_cwd(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "." | "auto" | "cwd") {
@@ -196,15 +258,7 @@ pub(super) fn default_cwd(profile_root: &Path) -> PathBuf {
 }
 
 fn ensure_not_sensitive(target: &Path) -> Result<(), Response> {
-    if fs_safety::is_sensitive_path(target) {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "Access to sensitive files is not allowed",
-        ));
-    }
-    if let Ok(canonical) = target.canonicalize()
-        && fs_safety::is_sensitive_path(&canonical)
-    {
+    if fs_safety::is_resolved_sensitive_path(target) {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             "Access to sensitive files is not allowed",
@@ -247,7 +301,7 @@ fn list_entries(target: &Path) -> Value {
             continue;
         }
         let path = target.join(&name);
-        if fs_safety::is_sensitive_path(&path) {
+        if fs_safety::is_resolved_sensitive_path(&path) {
             continue;
         }
         let is_directory = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
@@ -323,8 +377,8 @@ pub(super) async fn fs_list(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (_, cwd) = match profile_root_and_query(&state, &query) {
-        Ok(value) => value,
+    let cwd = match fs_context(&state, &query, None) {
+        Ok(cwd) => cwd,
         Err(response) => return response,
     };
     let raw = match required_query(&query, "path") {
@@ -367,8 +421,8 @@ pub(super) async fn fs_read_text(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (_, cwd) = match profile_root_and_query(&state, &query) {
-        Ok(value) => value,
+    let cwd = match fs_query_context(&state, &query) {
+        Ok(cwd) => cwd,
         Err(response) => return response,
     };
     let raw = match required_query(&query, "path") {
@@ -451,12 +505,20 @@ pub(super) async fn fs_write_text(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (_, cwd) = match profile_root_and_query(&state, &query) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    if let Err(response) = profile_root_and_query(&state, &query) {
+        return response;
+    }
     let payload = match json_object(&body) {
         Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let session_id = match payload.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "session_id must be a string"),
+    };
+    let cwd = match fs_context(&state, &query, session_id.as_deref()) {
+        Ok(cwd) => cwd,
         Err(response) => return response,
     };
     let Some(raw) = payload.get("path").and_then(Value::as_str) else {
@@ -467,9 +529,17 @@ pub(super) async fn fs_write_text(
     };
     let raw = raw.to_owned();
     let content = content.to_owned();
+    if fs_safety::is_nt_namespace_path(&raw) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Access to sensitive files is not allowed",
+        );
+    }
     let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
         let target = resolve_param(&raw, &cwd)?;
-        if fs_safety::is_sensitive_path(&target) {
+        if fs_safety::is_resolved_sensitive_path(&target)
+            || fs_safety::has_sensitive_link_chain(&target)
+        {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
                 "Access to sensitive files is not allowed",
@@ -484,8 +554,7 @@ pub(super) async fn fs_write_text(
         if let Ok(parent) = target
             .parent()
             .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Invalid path"))
-            && let Ok(canonical_parent) = parent.canonicalize()
-            && fs_safety::is_sensitive_path(&canonical_parent)
+            && fs_safety::is_resolved_sensitive_path(parent)
         {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -537,7 +606,7 @@ pub(super) async fn fs_write_text(
             ));
         }
         if let Some(parent) = target.parent() {
-            if fs_safety::is_sensitive_path(parent) {
+            if fs_safety::is_resolved_sensitive_path(parent) {
                 return Err(json_error(
                     StatusCode::FORBIDDEN,
                     "Access to sensitive files is not allowed",
@@ -579,33 +648,109 @@ pub(super) async fn fs_write_text(
 pub(super) async fn fs_read_data_url(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    let (_, cwd) = match profile_root_and_query(&state, &query) {
-        Ok(value) => value,
+    let cwd = match fs_query_context(&state, &query) {
+        Ok(cwd) => cwd,
         Err(response) => return response,
     };
     let raw = match required_query(&query, "path") {
         Ok(raw) => raw,
         Err(response) => return response,
     };
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, Response> {
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let result = tokio::task::spawn_blocking(move || -> Result<DataUrlOutcome, Response> {
         let target = resolve_param(&raw, &cwd)?;
-        let (size, _) = regular_file(&target)?;
+        let (size, metadata) = regular_file(&target)?;
         if size > DATA_URL_MAX_BYTES {
             return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
+        }
+        let etag = fs_etag(&target, &metadata);
+        if if_none_match
+            .as_deref()
+            .is_some_and(|value| if_none_match_hits(value, &etag))
+        {
+            return Ok(DataUrlOutcome::NotModified(etag));
         }
         let data = read_prefix(&target, size)?;
         let ext = preview_ext(&raw, &target);
         let mime = mime_for_ext(&ext).unwrap_or("application/octet-stream");
-        Ok(json!({
-            "dataUrl": format!("data:{mime};base64,{}", BASE64.encode(data)),
-        }))
+        Ok(DataUrlOutcome::Payload {
+            etag,
+            body: json!({
+                "dataUrl": format!("data:{mime};base64,{}", BASE64.encode(data)),
+            }),
+        })
     })
     .await;
     match result {
-        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Ok(DataUrlOutcome::NotModified(etag))) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            add_data_url_headers(response.headers_mut(), &etag);
+            response
+        }
+        Ok(Ok(DataUrlOutcome::Payload { etag, body })) => {
+            let mut response = Json(body).into_response();
+            add_data_url_headers(response.headers_mut(), &etag);
+            response
+        }
         Ok(Err(response)) => response,
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file"),
+    }
+}
+
+enum DataUrlOutcome {
+    NotModified(String),
+    Payload { etag: String, body: Value },
+}
+
+fn fs_etag(target: &Path, metadata: &fs::Metadata) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(target.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(metadata.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(metadata.dev().to_le_bytes());
+        hasher.update(metadata.ino().to_le_bytes());
+        hasher.update(metadata.mtime().to_le_bytes());
+        hasher.update(metadata.mtime_nsec().to_le_bytes());
+    }
+    if let Ok(modified) = metadata.modified()
+        && let Ok(elapsed) = modified.duration_since(UNIX_EPOCH)
+    {
+        hasher.update(elapsed.as_secs().to_le_bytes());
+        hasher.update(elapsed.subsec_nanos().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\"{hex}\"")
+}
+
+fn if_none_match_hits(header_value: &str, etag: &str) -> bool {
+    header_value.split(',').any(|tag| {
+        let tag = tag.trim();
+        let tag = tag.strip_prefix("W/").unwrap_or(tag);
+        tag == "*" || tag == etag
+    })
+}
+
+fn add_data_url_headers(headers: &mut HeaderMap, etag: &str) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
     }
 }
 
@@ -860,7 +1005,7 @@ pub(super) async fn chat_image_upload(
     };
     let stem = sanitize_stem(filename);
     let root = scope.root;
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
         let images = image_dir(&root);
         fs::create_dir_all(&images)
             .map_err(|error| format!("Could not create image directory: {error}"))?;
@@ -888,19 +1033,32 @@ pub(super) async fn chat_image_upload(
         let mut file = options
             .open(&target)
             .map_err(|error| format!("Could not write image: {error}"))?;
-        file.write_all(&data)
-            .map_err(|error| format!("Could not write image: {error}"))?;
-        Ok(json!({
+        if let Err(error) = file
+            .write_all(&data)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(format!("Could not write image: {error}"));
+        }
+        drop(file);
+        if !root.is_dir() {
+            let _ = fs::remove_file(&target);
+            return Ok(None);
+        }
+        Ok(Some(json!({
             "ok": true,
             "path": target.display().to_string(),
             "name": name,
             "bytes": data.len(),
             "mime_type": mime,
-        }))
+        })))
     })
     .await;
     match result {
-        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Ok(Some(body))) => Json(body).into_response(),
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "Profile was deleted during upload"),
         Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write image"),
     }
@@ -931,32 +1089,25 @@ fn media_roots(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn content_disposition(filename: &str) -> String {
-    let mut encoded = String::new();
-    for byte in filename.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(*byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    format!("attachment; filename*=UTF-8''{encoded}")
-}
-
 /// `GET` / `HEAD /api/fs/download`.
 pub(super) async fn fs_download(
     State(state): State<GatewayState>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     method: Method,
 ) -> Response {
-    let (_, cwd) = match profile_root_and_query(&state, &query) {
-        Ok(value) => value,
+    let cwd = match fs_query_context(&state, &query) {
+        Ok(cwd) => cwd,
         Err(response) => return response,
     };
     let raw = match required_query(&query, "path") {
         Ok(raw) => raw,
         Err(response) => return response,
     };
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let head = method == Method::HEAD;
     let result = tokio::task::spawn_blocking(move || {
         let target = resolve_param(&raw, &cwd)?;
@@ -964,39 +1115,28 @@ pub(super) async fn fs_download(
         if size > DOWNLOAD_MAX_BYTES {
             return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "File too large"));
         }
-        let data = if head {
-            Vec::new()
-        } else {
-            read_prefix(&target, size)?
-        };
         let ext = preview_ext(&raw, &target);
         let mime = mime_for_ext(&ext).unwrap_or("application/octet-stream");
-        let filename = target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("download")
-            .to_owned();
-        Ok::<(Vec<u8>, &'static str, String, u64), Response>((data, mime, filename, size))
+        Ok::<(PathBuf, &'static str), Response>((target, mime))
     })
     .await;
-    let (data, mime, filename, size) = match result {
+    let (target, mime) = match result {
         Ok(Ok(value)) => value,
         Ok(Err(response)) => return response,
         Err(_) => {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file");
         }
     };
-    let mut response = Response::new(Body::from(data));
-    *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(mime) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&content_disposition(&filename)) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    headers.insert(
+    let mut response = file_http::file_response(
+        &target,
+        mime,
+        "attachment",
+        head,
+        range.as_deref(),
+        false,
+        false,
+    );
+    response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-cache"),
     );
