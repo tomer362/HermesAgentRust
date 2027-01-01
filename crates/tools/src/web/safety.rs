@@ -420,6 +420,31 @@ pub fn pinned_client_builder_with_lookup(
     )))
 }
 
+/// Blocking counterpart of [`pinned_client_builder`] for synchronous fetch seams (validates and
+/// pins every DNS answer at TCP-connect time while preserving `Host`/SNI).
+pub fn pinned_blocking_client_builder(
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder().dns_resolver(Arc::new(PinnedResolver::new(
+        allow_private,
+        fake_ip_ranges.to_vec(),
+    )))
+}
+
+/// Blocking pinned client builder with an injectable DNS lookup (tests/embedders).
+pub fn pinned_blocking_client_builder_with_lookup(
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+    lookup: DnsLookup,
+) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder().dns_resolver(Arc::new(PinnedResolver::with_lookup(
+        allow_private,
+        fake_ip_ranges.to_vec(),
+        lookup,
+    )))
+}
+
 const TRUSTED_PRIVATE_HOSTS: &[&str] = &["multimedia.nt.qq.com.cn"];
 
 #[cfg(test)]

@@ -61,45 +61,206 @@ fn guest_allowed(profile: Option<&Path>) -> bool {
     }
 }
 
-/// The profile's Nous identity state, split into the outbound gateway bearer and the portal
-/// account snapshot token (`get_nous_portal_account_info` / `peek_nous_access_token`).
+/// The profile's configured Nous identity state, split into the outbound gateway bearer and the
+/// portal account snapshot token (`get_nous_portal_account_info` / `peek_nous_access_token`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NousState {
     /// `TOOL_GATEWAY_USER_TOKEN` override or the stored account token; used by free fast search.
     pub(crate) token: Option<String>,
     /// The stored logged-in account token only (no override); used for entitlement checks.
+    #[allow(dead_code)]
     pub(crate) account_token: Option<String>,
-    /// The `providers.nous` block, for its `portal_base_url`.
+}
+
+/// The normalized Nous account snapshot backing entitlement probes, mirroring the source
+/// fallbacks of upstream `hermes_cli/nous_account.py::get_nous_portal_account_info`: the
+/// `providers.nous` login state, then a `credential_pool.nous` portal-OAuth row, then an
+/// inference-key-only row (unknown entitlement; `portal_oauth_missing`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NousAccountSnapshot {
+    pub(crate) logged_in: bool,
+    pub(crate) source: &'static str,
+    pub(crate) token: Option<String>,
     pub(crate) portal_state: Option<Value>,
+    pub(crate) portal_base_url: Option<String>,
+    pub(crate) credential_source: Option<String>,
+    pub(crate) inference_credential_present: bool,
+    pub(crate) inference_base_url: Option<String>,
+    pub(crate) error: Option<&'static str>,
+}
+
+fn provider_account_token(profile: Option<&Path>, portal_state: Option<&Value>) -> Option<String> {
+    let state = portal_state?;
+    let guest = state.get("auth_method").and_then(Value::as_str) == Some("anonymous");
+    if guest && !guest_allowed(profile) {
+        return None;
+    }
+    if let Some(token) = nonempty(state.get("access_token")) {
+        return Some(token);
+    }
+    if guest {
+        return nonempty(
+            state
+                .get("connectors_token")
+                .and_then(|token| token.get("access_token")),
+        );
+    }
+    None
 }
 
 pub(crate) fn nous_state(profile: Option<&Path>) -> NousState {
     let explicit = hermes_config::credentials::secret("TOOL_GATEWAY_USER_TOKEN");
     let portal_state = read_auth_store(profile)
         .and_then(|store| store.get("providers").and_then(|p| p.get("nous")).cloned());
-    let account_token = portal_state.as_ref().and_then(|state| {
-        let guest = state.get("auth_method").and_then(Value::as_str) == Some("anonymous");
-        if guest && !guest_allowed(profile) {
-            return None;
-        }
-        if let Some(token) = nonempty(state.get("access_token")) {
-            return Some(token);
-        }
-        if guest {
-            return nonempty(
-                state
-                    .get("connectors_token")
-                    .and_then(|token| token.get("access_token")),
-            );
-        }
-        None
-    });
+    let account_token = provider_account_token(profile, portal_state.as_ref());
     let token = explicit.or_else(|| account_token.clone());
     NousState {
         token,
         account_token,
-        portal_state,
     }
+}
+
+fn pool_timestamp(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().filter(|value| *value > 0.0).unwrap_or(0.0),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if let Ok(number) = text.parse::<f64>() {
+                return if number > 0.0 { number } else { 0.0 };
+            }
+            chrono::DateTime::parse_from_rfc3339(&text.replace(' ', "T"))
+                .ok()
+                .map_or(0.0, |at| at.timestamp_millis() as f64 / 1000.0)
+        }
+        _ => 0.0,
+    }
+}
+
+fn nous_pool_entries_from_store(store: Option<&Value>) -> Vec<hermes_providers::pool::Credential> {
+    let Some(rows) = store
+        .and_then(|store| store.get("credential_pool"))
+        .and_then(|pools| pools.get("nous"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|row| row.is_object())
+        .filter_map(|row| serde_json::from_value(row.clone()).ok())
+        .collect()
+}
+
+/// `_select_nous_pool_entry`: latest `agent_key_expires_at`, then latest `expires_at`, then
+/// lowest priority. Tiering on the expiry keys keeps a live inference grant ahead of a stale row
+/// even when a higher-priority row is listed first.
+fn select_nous_pool_entry(
+    entries: &[hermes_providers::pool::Credential],
+) -> Option<&hermes_providers::pool::Credential> {
+    entries.iter().max_by(|left, right| {
+        let key = |entry: &hermes_providers::pool::Credential| {
+            let agent = pool_timestamp(entry.extra.get("agent_key_expires_at"));
+            let access = entry
+                .expires_at
+                .as_ref()
+                .map(|value| pool_timestamp(Some(&Value::String(value.clone()))))
+                .unwrap_or(0.0);
+            let priority = -(entry.priority as f64);
+            (agent, access, priority)
+        };
+        key(left)
+            .partial_cmp(&key(right))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+fn pool_entry_is_portal_oauth(entry: &hermes_providers::pool::Credential) -> bool {
+    !entry.access_token.trim().is_empty()
+        && (entry
+            .auth_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("oauth")
+            || entry
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty()))
+}
+
+/// `get_nous_portal_account_info` snapshot with an injectable auth-store value (tests/embedders).
+pub(crate) fn nous_account_snapshot_from(
+    profile: Option<&Path>,
+    store: Option<&Value>,
+) -> NousAccountSnapshot {
+    let portal_state = store
+        .and_then(|store| store.get("providers"))
+        .and_then(|providers| providers.get("nous"))
+        .filter(|state| state.is_object())
+        .cloned();
+    if let Some(token) = provider_account_token(profile, portal_state.as_ref()) {
+        return NousAccountSnapshot {
+            logged_in: true,
+            source: "auth_store",
+            token: Some(token),
+            portal_state,
+            portal_base_url: None,
+            credential_source: Some("auth_store".to_owned()),
+            inference_credential_present: false,
+            inference_base_url: None,
+            error: None,
+        };
+    }
+    if let Some(entry) = select_nous_pool_entry(&nous_pool_entries_from_store(store)) {
+        let label = entry.label.trim();
+        let credential_source = Some(format!(
+            "pool:{}",
+            if label.is_empty() { "unknown" } else { label }
+        ));
+        let portal_base_url = nonempty(entry.extra.get("portal_base_url"));
+        let inference_base_url = entry.runtime_base_url("nous");
+        if pool_entry_is_portal_oauth(entry) {
+            return NousAccountSnapshot {
+                logged_in: true,
+                source: "oauth_pool",
+                token: Some(entry.access_token.trim().to_owned()),
+                portal_state,
+                portal_base_url,
+                credential_source,
+                inference_credential_present: true,
+                inference_base_url,
+                error: None,
+            };
+        }
+        if !entry.runtime_key().trim().is_empty() || !entry.access_token.trim().is_empty() {
+            return NousAccountSnapshot {
+                logged_in: false,
+                source: "inference_key",
+                token: None,
+                portal_state,
+                portal_base_url,
+                credential_source,
+                inference_credential_present: true,
+                inference_base_url,
+                error: Some("portal_oauth_missing"),
+            };
+        }
+    }
+    NousAccountSnapshot {
+        logged_in: false,
+        source: "none",
+        token: None,
+        portal_state,
+        portal_base_url: None,
+        credential_source: None,
+        inference_credential_present: false,
+        inference_base_url: None,
+        error: None,
+    }
+}
+
+/// [`nous_account_snapshot_from`] reading the profile's `auth.json`.
+pub(crate) fn nous_account_snapshot(profile: Option<&Path>) -> NousAccountSnapshot {
+    let store = read_auth_store(profile);
+    nous_account_snapshot_from(profile, store.as_ref())
 }
 
 /// `peek_nous_access_token`: a cheap token probe, no expiry check and no refresh.
