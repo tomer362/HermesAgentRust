@@ -13,6 +13,7 @@
 //! cron sessions draw their tools from.
 
 pub mod audit;
+pub mod blob_cache;
 pub mod cache;
 pub mod catalog;
 pub mod client;
@@ -30,13 +31,16 @@ pub mod lazy;
 pub mod manage;
 pub mod oauth;
 pub mod oauth_flow_store;
+pub mod oauth_lease;
 pub mod oauth_session;
+pub mod ownership;
 pub mod protocol;
 pub mod registry;
 pub mod sampling;
 pub mod schema;
 pub mod security;
 pub mod session;
+pub mod snapshot_hub;
 pub mod supervisor;
 pub mod transport;
 pub mod url_elicitation;
@@ -44,6 +48,10 @@ pub mod url_elicitation;
 #[cfg(test)]
 mod tests;
 
+pub use blob_cache::{
+    BlobKind, CACHE_AUDIO_SUBDIR, CACHE_DOCUMENTS_SUBDIR, CACHE_IMAGES_SUBDIR, CachedBlob,
+    FileBlobCache, McpBlobCache, MemoryBlobCache,
+};
 pub use cache::{
     CACHE_FILENAME, cache_path, config_fingerprint, get_cached_entry, tools_from_cache_entry,
     utility_tools_from_cache_entry, write_cache_entry,
@@ -68,7 +76,8 @@ pub use config::{
 };
 pub use content::{
     CallToolResult, MCP_MEDIA_MAX_B64_CHARS, MCP_MEDIA_MAX_BYTES, ValidatedMedia, base_media_mime,
-    sanitize_error, tool_error_json, validate_media_block, validate_resource_blob,
+    decode_media_block, sanitize_error, tool_error_json, validate_media_block,
+    validate_resource_blob,
 };
 pub use elicitation_form::{
     ElicitationConfig, FieldKind, FormField, FormOutcome, MAX_CHOICES, MAX_QUESTIONS, MAX_REASKS,
@@ -113,18 +122,23 @@ pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
     CallbackResult, DEVICE_GRANT, DevicePrompt, DevicePromptFn, HermesTokenStorage, LoginFlow,
     LoginOutcome, OAuthToken, PasteCallbackFn, TokenStorage, access_token,
-    apply_oauth_provider_defaults, cimd_eligible, discover_metadata, is_valid_cimd_url,
-    login_authorization_code, login_authorization_code_with_paste, login_device,
+    apply_oauth_provider_defaults, cimd_eligible, discover_metadata, humanize_oauth_error,
+    is_valid_cimd_url, login_authorization_code, login_authorization_code_with_paste, login_device,
     metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
 };
 pub use oauth_flow_store::{
     FileOAuthFlowStore, MAX_FLOW_RECORDS, MemoryOAuthFlowStore, OAUTH_FLOW_DIR, OAuthFlowRecord,
     OAuthFlowStore,
 };
+pub use oauth_lease::{
+    FileOAuthFlowLeaseStore, FlowLeaseError, FlowLeaseGuard, MemoryOAuthFlowLeaseStore,
+    OAUTH_LEASE_DIR, OAuthFlowLease, OAuthFlowLeaseStore,
+};
 pub use oauth_session::{
     CallbackDeliveryError, FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS,
     OAuthFlowRegistry, validate_client_redirect_uri, validate_dashboard_redirect_uri,
 };
+pub use ownership::{ConnectionOwnership, OwnershipChange, OwnershipError, OwnershipLedger};
 pub use protocol::{
     FrameTransport, InMemoryServer, InMemoryTransport, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION,
     ProtocolMode, STATELESS_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
@@ -146,6 +160,10 @@ pub use session::{
     McpSelection, SessionServerStatus, SessionTools, cached_session_statuses, server_name,
     session_tools, session_tools_with_context, session_tools_with_context_and_servers,
     shutdown_sessions,
+};
+pub use snapshot_hub::{
+    SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,
+    global_snapshot_hub,
 };
 pub use supervisor::{
     MaintenanceAction, McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorPolicy,

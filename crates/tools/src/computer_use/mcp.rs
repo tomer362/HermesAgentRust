@@ -9,7 +9,7 @@
 //! `hotkey`/`press_key`, `set_value`, `focus_app`, `list_apps`, `list_windows`, `end_session`)
 //! and lifts structured verdicts into [`ActionResult`]/[`CaptureResult`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -19,11 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::driver::{
     DriverRunner, SystemDriverRunner, permission_mode, resolve_mcp_invocation, sanitized_cua_env,
 };
+use super::parse::{parse_elements_from_tree, window_title_from_elements};
 use super::permissions::capability_manifest_path;
 use super::{ActionResult, CaptureResult, ClickOptions, ComputerUseBackend, UIElement};
 use hermes_config::browser::ComputerUseSettings;
@@ -378,6 +379,9 @@ impl<T: McpTransport> McpClient<T> {
 
 trait McpSession: Send {
     fn initialize(&mut self, timeout: Duration) -> Result<Value, String>;
+    fn list_tools(&mut self, _timeout: Duration) -> Result<Vec<Value>, String> {
+        Ok(Vec::new())
+    }
     fn call_tool(
         &mut self,
         name: &str,
@@ -390,6 +394,10 @@ trait McpSession: Send {
 impl<T: McpTransport + 'static> McpSession for McpClient<T> {
     fn initialize(&mut self, timeout: Duration) -> Result<Value, String> {
         McpClient::initialize(self, timeout)
+    }
+
+    fn list_tools(&mut self, timeout: Duration) -> Result<Vec<Value>, String> {
+        McpClient::list_tools(self, timeout)
     }
 
     fn call_tool(
@@ -412,6 +420,13 @@ pub struct CuaDriverMcpBackend {
     session_id: String,
     pub permission_mode: String,
     started: AtomicBool,
+    /// Per-tool capability strings from `tools/list` (e.g. `accessibility.element_tokens`).
+    capabilities: Mutex<HashMap<String, HashSet<String>>>,
+    /// Per-tool input schemas from `tools/list`; the live schema is the source of truth for
+    /// accepted action properties (`element_token`, `delivery_mode`, ...).
+    tool_schemas: Mutex<HashMap<String, Value>>,
+    /// Per-snapshot `element_index -> element_token` map, overwritten on every capture.
+    snapshot_tokens: Mutex<HashMap<usize, String>>,
 }
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -425,6 +440,68 @@ impl CuaDriverMcpBackend {
             session_id: format!("hermes-{}", &suffix[..12]),
             permission_mode: permission_mode.to_owned(),
             started: AtomicBool::new(false),
+            capabilities: Mutex::new(HashMap::new()),
+            tool_schemas: Mutex::new(HashMap::new()),
+            snapshot_tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn supports_capability(&self, capability: &str, tool: Option<&str>) -> bool {
+        let capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match tool {
+            Some(tool) => capabilities
+                .get(tool)
+                .is_some_and(|caps| caps.contains(capability)),
+            None => capabilities.values().any(|caps| caps.contains(capability)),
+        }
+    }
+
+    fn supports_input_property(&self, tool: &str, property: &str) -> bool {
+        let schemas = self
+            .tool_schemas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        schemas
+            .get(tool)
+            .and_then(|schema| schema.get("properties"))
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key(property))
+    }
+
+    fn record_capabilities(&self, tools: Vec<Value>) {
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut schemas = self
+            .tool_schemas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        capabilities.clear();
+        schemas.clear();
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let caps = tool
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<HashSet<_>>();
+            let schema = tool
+                .get("inputSchema")
+                .or_else(|| tool.get("input_schema"))
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or(Value::Null);
+            capabilities.insert(name.to_owned(), caps);
+            schemas.insert(name.to_owned(), schema);
         }
     }
 
@@ -465,8 +542,53 @@ impl CuaDriverMcpBackend {
         Value::Object(map)
     }
 
+    fn attach_element_token(
+        &self,
+        tool: &str,
+        args: &mut Map<String, Value>,
+    ) -> Option<ActionResult> {
+        let index = args.get("element_index").and_then(Value::as_u64)? as usize;
+        let token = self
+            .snapshot_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&index)
+            .cloned();
+        // A strict token-only schema drops `element_index` entirely (cua-driver 0.32+);
+        // older drivers accept both or only the index.
+        let token_only = self.supports_input_property(tool, "element_token")
+            && !self.supports_input_property(tool, "element_index");
+        if let Some(token) = token {
+            if self.supports_input_property(tool, "element_token")
+                || self.supports_capability("accessibility.element_tokens", Some(tool))
+            {
+                args.insert("element_token".to_owned(), json!(token));
+                if token_only {
+                    args.remove("element_index");
+                }
+            }
+        } else if token_only {
+            return Some(ActionResult::error(
+                tool,
+                "stale_element",
+                &format!(
+                    "element {index} has no token from the latest capture — call capture first"
+                ),
+            ));
+        }
+        None
+    }
+
     fn action(&self, tool: &str, arguments: Value) -> Result<ActionResult, String> {
-        let result = self.call(tool, self.action_args(arguments), ACTION_TIMEOUT)?;
+        let arguments = self.action_args(arguments);
+        let mut map = match arguments {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        if let Some(refusal) = self.attach_element_token(tool, &mut map) {
+            return Ok(refusal);
+        }
+        let result = self.call(tool, Value::Object(map), ACTION_TIMEOUT)?;
         Ok(parse_action_result(tool, &result))
     }
 }
@@ -567,6 +689,12 @@ fn parse_elements(value: Option<&Value>) -> Vec<UIElement> {
                     .to_owned(),
                 pid: map.get("pid").and_then(Value::as_i64).unwrap_or(0),
                 window_id: map.get("window_id").and_then(Value::as_i64).unwrap_or(0),
+                element_token: map
+                    .get("element_token")
+                    .or_else(|| map.get("elementToken"))
+                    .and_then(Value::as_str)
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_owned),
             })
         })
         .collect()
@@ -612,18 +740,35 @@ impl ComputerUseBackend for CuaDriverMcpBackend {
         if self.started.load(Ordering::SeqCst) {
             return Ok(());
         }
-        {
+        let tools = {
             let mut session = self
                 .session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            session.initialize(START_TIMEOUT)?;
+            let init = session.initialize(START_TIMEOUT)?;
+            // Capability discovery is a soft prerequisite: drivers that don't advertise the
+            // tools capability (or fail list_tools) keep empty maps (capability False).
+            let tools = if init
+                .get("capabilities")
+                .and_then(|caps| caps.get("tools"))
+                .is_some()
+            {
+                session.list_tools(START_TIMEOUT).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let _ = session.call_tool(
                 "start_session",
                 json!({"session": self.session_id}),
                 START_TIMEOUT,
             );
-        }
+            tools
+        };
+        self.record_capabilities(tools);
+        self.snapshot_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.started.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -641,6 +786,18 @@ impl ComputerUseBackend for CuaDriverMcpBackend {
             );
             session.close();
         }
+        self.capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.tool_schemas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.snapshot_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         Ok(())
     }
 
@@ -690,6 +847,39 @@ impl ComputerUseBackend for CuaDriverMcpBackend {
                     .map(|image| (image.width() as i64, image.height() as i64))
             })
             .unwrap_or((0, 0));
+        // Prefer canonical structuredContent.elements; fall back to the AX-tree markdown for
+        // drivers/builds that omit the structured array (bounds become [0,0,0,0]).
+        let mut elements = parse_elements(structured.get("elements"));
+        if elements.is_empty() && !result.text.trim().is_empty() {
+            let tree = result
+                .text
+                .split_once('\n')
+                .map(|(_, rest)| rest)
+                .unwrap_or(result.text.as_str());
+            elements = parse_elements_from_tree(tree);
+            if elements.is_empty() {
+                elements = parse_elements_from_tree(&result.text);
+            }
+        }
+        let window_title = structured
+            .get("window_title")
+            .or_else(|| structured.get("title"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| window_title_from_elements(&elements));
+        *self
+            .snapshot_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = elements
+            .iter()
+            .filter_map(|element| {
+                element
+                    .element_token
+                    .as_ref()
+                    .map(|token| (element.index, token.clone()))
+            })
+            .collect();
         Ok(CaptureResult {
             mode: structured
                 .get("mode")
@@ -705,19 +895,14 @@ impl ComputerUseBackend for CuaDriverMcpBackend {
                 .and_then(Value::as_i64)
                 .unwrap_or(decoded_height),
             png_b64: (mode != "ax").then_some(png_b64).flatten(),
-            elements: parse_elements(structured.get("elements")),
+            elements,
             app: structured
                 .get("app")
                 .and_then(Value::as_str)
                 .or(app)
                 .unwrap_or("")
                 .to_owned(),
-            window_title: structured
-                .get("window_title")
-                .or_else(|| structured.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            window_title,
             image_mime_type: Some(
                 structured
                     .get("screenshot_mime_type")
@@ -1029,6 +1214,140 @@ mod tests {
         backend.start().unwrap();
         backend.key("cmd+s", None, false).unwrap();
         backend.key("return", None, false).unwrap();
+    }
+
+    #[test]
+    fn capture_falls_back_to_ax_tree_markdown_when_structured_elements_absent() {
+        let transport = FakeMcpTransport::new(vec![
+            json!({"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}}),
+            json!({"content": [], "structuredContent": {"ok": true}}), // start_session
+            json!({
+                "content": [{"type": "text", "text": "2 elements\n[1] AXWindow \"Demo\"\n[2] AXButton \"OK\""}]
+            }),
+        ]);
+        let backend = CuaDriverMcpBackend::from_transport(transport, "standard");
+        backend.start().unwrap();
+        let capture = backend.capture("ax", None, None, None).unwrap();
+        assert_eq!(capture.elements.len(), 2, "{:?}", capture.elements);
+        assert_eq!(capture.elements[0].role, "AXWindow");
+        assert_eq!(capture.elements[0].label, "Demo");
+        assert_eq!(capture.elements[1].role, "AXButton");
+        assert_eq!(capture.elements[1].label, "OK");
+        assert_eq!(capture.elements[1].bounds, [0, 0, 0, 0]);
+        assert_eq!(capture.window_title, "Demo");
+    }
+
+    #[test]
+    fn capability_discovery_attaches_element_tokens_and_refuses_stale_token_only_calls() {
+        struct SharedTransport {
+            inner: FakeMcpTransport,
+            sent: Arc<Mutex<Vec<Value>>>,
+        }
+        impl McpTransport for SharedTransport {
+            fn send(&mut self, message: &Value) -> Result<(), String> {
+                self.sent.lock().unwrap().push(message.clone());
+                self.inner.send(message)
+            }
+            fn receive(&mut self, id: u64, timeout: Duration) -> Result<Value, String> {
+                self.inner.receive(id, timeout)
+            }
+            fn close(&mut self) {
+                self.inner.close();
+            }
+        }
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = SharedTransport {
+            inner: FakeMcpTransport::new(vec![
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "cua-driver", "version": "0.32.0"}
+                }),
+                json!({"tools": [
+                    {
+                        "name": "get_window_state",
+                        "capabilities": ["accessibility.element_tokens"],
+                        "inputSchema": {"type": "object", "properties": {
+                            "element_index": {"type": "integer"},
+                            "element_token": {"type": "string"}
+                        }}
+                    },
+                    {
+                        "name": "click",
+                        "capabilities": ["accessibility.element_tokens"],
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"element_token": {"type": "string"}},
+                            "additionalProperties": false
+                        }
+                    }
+                ]}),
+                json!({"content": [], "structuredContent": {"ok": true}}), // start_session
+                json!({
+                    "content": [],
+                    "structuredContent": {
+                        "mode": "ax",
+                        "width": 800,
+                        "height": 600,
+                        "elements": [{
+                            "element_index": 2,
+                            "role": "AXButton",
+                            "label": "OK",
+                            "element_token": "s1:2"
+                        }]
+                    }
+                }),
+                json!({"content": [], "structuredContent": {"ok": true}}), // click
+            ]),
+            sent: Arc::clone(&sent),
+        };
+        let backend = CuaDriverMcpBackend::from_transport(transport, "standard");
+        backend.start().unwrap();
+        let capture = backend.capture("ax", None, None, None).unwrap();
+        assert_eq!(capture.elements.len(), 1);
+        assert_eq!(capture.elements[0].element_token.as_deref(), Some("s1:2"));
+        let clicked = backend
+            .click(&ClickOptions {
+                element: Some(2),
+                x: None,
+                y: None,
+                button: "left".to_owned(),
+                click_count: 1,
+                modifiers: Vec::new(),
+                delivery_mode: None,
+                bring_to_front: false,
+            })
+            .unwrap();
+        assert!(clicked.ok);
+        // A strict token-only schema receives `element_token` and NOT `element_index`.
+        let recorded = sent.lock().unwrap();
+        let click_call = recorded
+            .iter()
+            .find(|message| {
+                message.pointer("/params/name").and_then(Value::as_str) == Some("click")
+            })
+            .expect("click tools/call");
+        let arguments = &click_call["params"]["arguments"];
+        assert_eq!(arguments["element_token"], "s1:2");
+        assert!(arguments.get("element_index").is_none(), "{arguments}");
+        drop(recorded);
+        let before = sent.lock().unwrap().len();
+        let stale = backend
+            .click(&ClickOptions {
+                element: Some(99),
+                x: None,
+                y: None,
+                button: "left".to_owned(),
+                click_count: 1,
+                modifiers: Vec::new(),
+                delivery_mode: None,
+                bring_to_front: false,
+            })
+            .unwrap();
+        assert!(!stale.ok);
+        assert_eq!(stale.code.as_deref(), Some("stale_element"));
+        assert!(stale.message.contains("element 99"), "{}", stale.message);
+        assert_eq!(sent.lock().unwrap().len(), before);
     }
 
     #[test]

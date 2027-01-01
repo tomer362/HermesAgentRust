@@ -654,6 +654,90 @@ struct StsConfig {
     region: String,
 }
 
+/// Sign an AWS service request with Signature Version 4 and return every header to send
+/// (lowercased names, including `host`, `x-amz-date`, optional `x-amz-security-token` and
+/// `authorization`). Shared by STS exchanges and Google's AWS workload-identity subject token.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sigv4_signed_headers(
+    method: &str,
+    url: &reqwest::Url,
+    service: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, String)> {
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_owned(),
+    };
+    let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
+    let date = timestamp.format("%Y%m%d").to_string();
+    let mut signed: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in extra_headers {
+        signed.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+    }
+    signed.insert("host".to_owned(), host);
+    signed.insert("x-amz-date".to_owned(), amz_date.clone());
+    if let Some(token) = session_token {
+        signed.insert("x-amz-security-token".to_owned(), token.to_owned());
+    }
+    let canonical_headers: String = signed
+        .iter()
+        .map(|(name, value)| format!("{name}:{}\n", collapse_whitespace(value)))
+        .collect();
+    let signed_headers = signed
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request = format!(
+        "{method}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
+        canonical_uri(url),
+        canonical_query(url),
+        hex_sha256(body)
+    );
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex_sha256(canonical_request.as_bytes())
+    );
+    let key = signing_key(secret_key, &date, region, service);
+    let signature = hex_bytes(&hmac_sha256(&key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    let mut headers: Vec<(String, String)> = signed.into_iter().collect();
+    headers.push(("authorization".to_owned(), authorization));
+    headers
+}
+
+/// Resolve the configured `DurationSeconds` for `AssumeRoleWithWebIdentity` (default 3600).
+fn web_identity_duration(
+    env: &dyn EnvSource,
+    section: Option<&BTreeMap<String, String>>,
+) -> Result<u64, String> {
+    let raw = profile_value(section, "duration_seconds")
+        .or_else(|| profile_value(section, "web_identity_duration_seconds"))
+        .or_else(|| clean(env.get("AWS_ROLE_DURATION_SECONDS")))
+        .or_else(|| clean(env.get("AWS_WEB_IDENTITY_DURATION_SECONDS")));
+    let Some(raw) = raw else {
+        return Ok(3600);
+    };
+    let value = raw.parse::<u64>().map_err(|_| {
+        "AWS web identity DurationSeconds must be an integer between 900 and 43200".to_owned()
+    })?;
+    if !(900..=43200).contains(&value) {
+        return Err(
+            "AWS web identity DurationSeconds must be an integer between 900 and 43200".to_owned(),
+        );
+    }
+    Ok(value)
+}
+
 fn profile_value(section: Option<&BTreeMap<String, String>>, key: &str) -> Option<String> {
     section
         .and_then(|section| section.get(key))
@@ -848,12 +932,15 @@ fn assume_role_with_web_identity(
         .map(|text| text.trim().to_owned())
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "AWS web identity token file is missing, empty or unreadable".to_owned())?;
+    let duration = web_identity_duration(env, section)?;
+    let duration_text = duration.to_string();
     let StsConfig { endpoint, .. } = sts_config(env, native, section);
     let cache_key = format!(
-        "web_identity:{}:{}:{}:{}",
+        "web_identity:{}:{}:{}:{}:{}",
         endpoint,
         role_arn,
         session_name,
+        duration,
         sha256_hex(token.as_bytes())
     );
     cached(cache_key, now, || {
@@ -862,7 +949,7 @@ fn assume_role_with_web_identity(
             ("Version", "2011-06-15"),
             ("RoleArn", role_arn),
             ("RoleSessionName", session_name),
-            ("DurationSeconds", "3600"),
+            ("DurationSeconds", duration_text.as_str()),
             ("WebIdentityToken", token.as_str()),
         ]
         .iter()
@@ -1897,5 +1984,97 @@ mod tests {
             .unwrap_err();
         assert!(!error.contains("super-secret-should-not-leak"));
         assert!(error.contains("500") || error.contains("No AWS credentials"));
+    }
+    #[test]
+    fn web_identity_custom_duration_is_validated_and_sent_to_sts() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "duration-oidc-token\n").unwrap();
+        let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>DURKEY</AccessKeyId><SecretAccessKey>dursecret</SecretAccessKey><SessionToken>durtoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+        std::fs::write(
+            dir.path().join("config"),
+            format!(
+                "[work]\nrole_arn = arn:aws:iam::123456789012:role/duration\nweb_identity_token_file = {}\nrole_session_name = hermes-duration\nduration_seconds = 7200\n",
+                token_path.display()
+            ),
+        )
+        .unwrap();
+        let profile_env = MapEnv::new(&[
+            (
+                "AWS_CONFIG_FILE",
+                dir.path().join("config").to_str().unwrap(),
+            ),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                dir.path().join("creds").to_str().unwrap(),
+            ),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:33/sts"),
+        ]);
+        let http = ScriptedHttp::new(vec![ok_xml(xml)]);
+        let native_cfg = NativeConfig {
+            profile: Some("work".to_owned()),
+            ..native()
+        };
+        let auth = resolve_aws_auth_with(
+            &profile_env,
+            &http,
+            &native_cfg,
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            4000,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(auth).0, "DURKEY");
+        let body = String::from_utf8(http.requests()[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("DurationSeconds=7200"), "{body}");
+        assert!(body.contains("RoleSessionName=hermes-duration"), "{body}");
+
+        // Environment override wins when no profile section sets a duration.
+        let env_http = ScriptedHttp::new(vec![ok_xml(xml)]);
+        let env = MapEnv::new(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_path.to_str().unwrap()),
+            (
+                "AWS_ROLE_ARN",
+                "arn:aws:iam::123456789012:role/duration-env",
+            ),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:34/sts"),
+            ("AWS_ROLE_DURATION_SECONDS", "900"),
+        ]);
+        let auth = resolve_aws_auth_with(
+            &env,
+            &env_http,
+            &native(),
+            None,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            4001,
+        )
+        .unwrap();
+        assert_eq!(sig_parts(auth).0, "DURKEY");
+        let body = String::from_utf8(env_http.requests()[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("DurationSeconds=900"), "{body}");
+
+        // Out-of-range / non-numeric durations fail closed before calling STS.
+        for bad in ["60", "99999", "nope"] {
+            let invalid_http = ScriptedHttp::new(vec![]);
+            let invalid = MapEnv::new(&[
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", token_path.to_str().unwrap()),
+                (
+                    "AWS_ROLE_ARN",
+                    "arn:aws:iam::123456789012:role/duration-bad",
+                ),
+                ("AWS_ROLE_DURATION_SECONDS", bad),
+            ]);
+            let error = resolve_aws_auth_with(
+                &invalid,
+                &invalid_http,
+                &native(),
+                None,
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                4002,
+            )
+            .unwrap_err();
+            assert!(error.contains("DurationSeconds"), "{bad}: {error}");
+            assert!(invalid_http.requests().is_empty());
+        }
     }
 }

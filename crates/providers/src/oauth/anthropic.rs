@@ -289,6 +289,251 @@ pub fn credential_expires_at_ms(credential: &Credential) -> Option<i64> {
     })
 }
 
+/// Claude Code's macOS Keychain item mirroring seam (`_find_claude_code_keychain_item` /
+/// `_mirror_claude_code_credentials_to_keychain`). Production uses the `security` CLI; tests
+/// inject a deterministic in-memory implementation.
+pub trait ClaudeCodeKeychain: Send + Sync {
+    /// The `(account, payload)` of the item when it still holds `spent_refresh_token`, else
+    /// `Ok(None)` (no item or a different login).
+    fn find_item(&self, spent_refresh_token: &str) -> Result<Option<(String, Value)>, String>;
+    /// Update the existing item under `account` and `service` (`security -i` line).
+    fn write_item(&self, account: &str, payload: &Value) -> Result<(), String>;
+}
+
+pub const CLAUDE_CODE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const SECURITY_I_LINE_LIMIT: usize = 4095;
+const KEYCHAIN_ROTATION_HEADROOM: usize = 512;
+
+fn keychain_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn keychain_hex_json(payload: &Value) -> Result<String, String> {
+    let text = serde_json::to_string(payload)
+        .map_err(|_| "Claude Code Keychain payload is not JSON".to_owned())?;
+    Ok(text.bytes().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The `security -i` line that updates an item, plus its UTF-8 byte size (newline excluded).
+pub fn keychain_mirror_line(account: &str, payload: &Value) -> Result<(String, usize), String> {
+    let encoded = keychain_hex_json(payload)?;
+    let line = format!(
+        "add-generic-password -U -a {} -s {} -X {encoded}\n",
+        keychain_quote(account),
+        keychain_quote(CLAUDE_CODE_KEYCHAIN_SERVICE)
+    );
+    let bytes = line.trim_end_matches('\n').len();
+    Ok((line, bytes))
+}
+
+/// Merge a rotated token triple into an existing Keychain payload, preserving metadata
+/// (`subscriptionType` / `rateLimitTier` / account ids / scopes).
+pub fn merge_keychain_credential_payload(existing: &Value, state: &TokenState) -> Value {
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    let mut oauth = merged
+        .get("claudeAiOauth")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    oauth.remove("refreshTokenExpiresAt");
+    oauth.insert(
+        "accessToken".to_owned(),
+        Value::String(state.access_token.clone()),
+    );
+    oauth.insert(
+        "refreshToken".to_owned(),
+        Value::String(state.refresh_token.clone()),
+    );
+    oauth.insert("expiresAt".to_owned(), json!(state.expires_at_ms));
+    if !state.scopes.is_empty() {
+        oauth.insert("scopes".to_owned(), json!(state.scopes));
+    }
+    merged.insert("claudeAiOauth".to_owned(), Value::Object(oauth));
+    Value::Object(merged)
+}
+
+/// Mirror a rotated Claude Code login into the Keychain item that held the spent pair. Only that
+/// item is updated (a different login or no item is a no-op), preserving metadata and refusing a
+/// line over the `security -i` limit so the item never ends up with an unparsable payload.
+pub fn mirror_claude_code_credentials_to_keychain(
+    keychain: &dyn ClaudeCodeKeychain,
+    state: &TokenState,
+    spent_refresh_token: &str,
+) -> Result<(), AuthError> {
+    if spent_refresh_token.trim().is_empty() {
+        return Ok(());
+    }
+    let item = keychain
+        .find_item(spent_refresh_token)
+        .map_err(|error| failure(format!("Claude Code Keychain lookup failed: {error}")))?;
+    let Some((account, existing)) = item else {
+        return Ok(());
+    };
+    let merged = merge_keychain_credential_payload(&existing, state);
+    let (_, bytes) = keychain_mirror_line(&account, &merged)
+        .map_err(|error| failure(format!("Claude Code Keychain payload failed: {error}")))?;
+    if bytes > SECURITY_I_LINE_LIMIT {
+        return Err(failure(format!(
+            "Claude Code Keychain item is too large to update safely ({bytes} bytes, limit {SECURITY_I_LINE_LIMIT}); Claude Code needs /login"
+        )));
+    }
+    keychain
+        .write_item(&account, &merged)
+        .map_err(|error| failure(format!("Claude Code Keychain update failed: {error}")))
+}
+
+/// Whether spending `refresh_token` would leave the Claude Code Keychain item holding a spent
+/// token (the item exists and is too large for a `security -i` update line). Checked before the
+/// refresh POST so a single-use grant is not consumed when the mirror cannot succeed.
+pub fn claude_code_keychain_blocks_refresh(
+    keychain: &dyn ClaudeCodeKeychain,
+    refresh_token: &str,
+) -> bool {
+    if refresh_token.trim().is_empty() {
+        return false;
+    }
+    match keychain.find_item(refresh_token) {
+        Ok(Some((account, payload))) => keychain_mirror_line(&account, &payload)
+            .map(|(_, bytes)| bytes + KEYCHAIN_ROTATION_HEADROOM > SECURITY_I_LINE_LIMIT)
+            .unwrap_or(true),
+        Ok(None) => false,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_security_attr(line: &str, marker: &str) -> String {
+    let Some(index) = line.find(marker) else {
+        return String::new();
+    };
+    let rest = line[index + marker.len()..].trim();
+    if let Some(hex) = rest.strip_prefix("0x") {
+        let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+        let mut bytes = Vec::new();
+        let mut chars = digits.chars();
+        while let (Some(high), Some(low)) = (chars.next(), chars.next()) {
+            let pair = format!("{high}{low}");
+            if let Ok(byte) = u8::from_str_radix(&pair, 16) {
+                bytes.push(byte);
+            }
+        }
+        return String::from_utf8(bytes).unwrap_or_default();
+    }
+    if rest.starts_with('"')
+        && let Some(end) = rest.rfind('"')
+        && end > 0
+    {
+        return rest[1..end].to_owned();
+    }
+    String::new()
+}
+
+/// The system macOS Keychain backend (`security find-generic-password` / `security -i`). A no-op
+/// lookup on other platforms.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClaudeCodeKeychain;
+
+impl ClaudeCodeKeychain for SystemClaudeCodeKeychain {
+    #[cfg(target_os = "macos")]
+    fn find_item(&self, spent_refresh_token: &str) -> Result<Option<(String, Value)>, String> {
+        use std::process::Stdio;
+        let output = std::process::Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                CLAUDE_CODE_KEYCHAIN_SERVICE,
+                "-g",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("security find-generic-password failed: {error}"))?;
+        if output.status.code() == Some(44) {
+            return Ok(None);
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "security find-generic-password exited {}",
+                output.status.code().unwrap_or(-1)
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let account = stdout
+            .lines()
+            .find_map(|line| {
+                let value = decode_security_attr(line, "\"acct\"<blob>=");
+                (!value.is_empty()).then_some(value)
+            })
+            .unwrap_or_default();
+        let raw = stderr
+            .lines()
+            .find_map(|line| {
+                let value = decode_security_attr(line, "password: ");
+                (!value.is_empty()).then_some(value)
+            })
+            .unwrap_or_default();
+        let payload: Value = serde_json::from_str(&raw)
+            .map_err(|_| "Claude Code Keychain payload is not valid JSON".to_owned())?;
+        if account.is_empty() || !payload.is_object() {
+            return Err("Claude Code Keychain item could not be parsed".to_owned());
+        }
+        let refresh = payload
+            .get("claudeAiOauth")
+            .and_then(|oauth| oauth.get("refreshToken"))
+            .and_then(Value::as_str);
+        if refresh != Some(spent_refresh_token) {
+            return Ok(None);
+        }
+        Ok(Some((account, payload)))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn find_item(&self, _spent_refresh_token: &str) -> Result<Option<(String, Value)>, String> {
+        Ok(None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_item(&self, account: &str, payload: &Value) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let (line, bytes) = keychain_mirror_line(account, payload)?;
+        if bytes > SECURITY_I_LINE_LIMIT {
+            return Err(format!(
+                "security -i command line is {bytes} bytes, over the {SECURITY_I_LINE_LIMIT}-byte limit"
+            ));
+        }
+        let mut child = Command::new("security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("security -i failed: {error}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(line.as_bytes())
+                .map_err(|error| format!("security -i input failed: {error}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("security -i failed: {error}"))?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "security -i exited {}: {}",
+                output.status.code().unwrap_or(-1),
+                detail.trim().chars().take(200).collect::<String>()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn write_item(&self, _account: &str, _payload: &Value) -> Result<(), String> {
+        Err("Claude Code Keychain mirroring is only supported on macOS".to_owned())
+    }
+}
+
 /// Commitment of a rotated Claude Code login into `<dir>/.credentials.json`, preserving the
 /// metadata Claude Code stores beside the token triple (subscriptionType / rateLimitTier /
 /// account ids / scopes). Returns the written path.
@@ -346,11 +591,26 @@ pub fn write_claude_code_credentials(
     state: &TokenState,
     spent_refresh_token: &str,
 ) -> Result<(), AuthError> {
-    let _ = spent_refresh_token;
     let path = claude_code_credentials_path().ok_or_else(|| {
         failure("Could not resolve the Claude Code credentials path (HOME is unset).")
     })?;
-    write_claude_code_credentials_at(&path, state)
+    write_claude_code_credentials_at(&path, state)?;
+    mirror_claude_code_credentials_to_keychain(
+        &SystemClaudeCodeKeychain,
+        state,
+        spent_refresh_token,
+    )
+}
+
+/// File + injectable Keychain mirroring seam (tests avoid the real system Keychain).
+pub fn write_claude_code_credentials_with_keychain(
+    path: &Path,
+    state: &TokenState,
+    spent_refresh_token: &str,
+    keychain: &dyn ClaudeCodeKeychain,
+) -> Result<(), AuthError> {
+    write_claude_code_credentials_at(path, state)?;
+    mirror_claude_code_credentials_to_keychain(keychain, state, spent_refresh_token)
 }
 
 /// Commit a rotated Hermes PKCE login to `<profile_root>/.anthropic_oauth.json`.
@@ -390,6 +650,13 @@ pub async fn refresh_with(
     urls: &[String],
 ) -> Result<Credential, AuthError> {
     let refresh = credential.refresh_token.clone().unwrap_or_default();
+    if is_claude_code_credential(credential)
+        && claude_code_keychain_blocks_refresh(&SystemClaudeCodeKeychain, &refresh)
+    {
+        return Err(failure(
+            "Claude Code Keychain item is too large to update safely; run `hermes auth add anthropic` to give Hermes its own login.",
+        ));
+    }
     let body =
         json!({"grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT_ID});
     let result = post_token(urls, &body, "refresh").await?;

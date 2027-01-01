@@ -213,13 +213,13 @@ def handle(message):
         elif mode == "full":
             capabilities = {
                 "tools": {"listChanged": True},
-                "resources": {"listChanged": True},
+                "resources": {"listChanged": True, "subscribe": True},
                 "prompts": {"listChanged": True},
             }
         elif mode == "events":
             capabilities = {
                 "tools": {},
-                "resources": {"listChanged": True},
+                "resources": {"listChanged": True, "subscribe": True},
                 "prompts": {},
             }
         elif mode == "dynamic":

@@ -778,6 +778,7 @@ pub struct Pool {
     path: PathBuf,
     root_path: Option<PathBuf>,
     borrowed_single_use: bool,
+    borrowed_singleton: bool,
     provider: String,
     strategy: Strategy,
     entries: Vec<Credential>,
@@ -864,6 +865,7 @@ impl Pool {
         let mut entries = parse_entries(&document);
         let mut borrowed = false;
         let mut borrowed_single_use = false;
+        let mut borrowed_singleton = false;
         if !local_has_rows && let Some(root_path) = root_path.as_ref() {
             let root_document = read_document(root_path).unwrap_or_default();
             let root_entries = parse_entries(&root_document);
@@ -871,12 +873,24 @@ impl Pool {
                 entries = root_entries;
                 borrowed = true;
                 borrowed_single_use = single_use;
+            } else if single_use {
+                // Root's login may live only in its persisted singleton with no pool rows yet;
+                // borrow it read-only in memory so writes still land in root.
+                let root_dir = root_path.parent().unwrap_or_else(|| Path::new("."));
+                let seeded = seeding::seed_root_singleton(root_dir, &root_document, provider, env);
+                if !seeded.is_empty() {
+                    entries = seeded;
+                    borrowed = true;
+                    borrowed_single_use = true;
+                    borrowed_singleton = true;
+                }
             }
         }
         let mut pool = Self {
             path,
             root_path,
             borrowed_single_use,
+            borrowed_singleton,
             provider: provider.to_owned(),
             strategy,
             entries,
@@ -918,7 +932,27 @@ impl Pool {
         self.max_concurrent = value.max(1);
     }
 
+    /// Directory whose auth store owns this pool's credentials: root for a borrowing profile,
+    /// else the active profile. Rotation write-through uses this so borrowed root singletons
+    /// (`.anthropic_oauth.json`, `providers.<id>`) update at root instead of materializing a
+    /// profile copy.
+    pub(super) fn auth_write_root(&self) -> PathBuf {
+        if self.borrowed_single_use
+            && let Some(root_path) = self.root_path.as_ref()
+            && let Some(dir) = root_path.parent()
+        {
+            return dir.to_path_buf();
+        }
+        self.path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     fn reload(&mut self) -> io::Result<()> {
+        if self.borrowed_singleton {
+            return Ok(());
+        }
         let source = if self.borrowed_single_use {
             self.root_path.as_deref().unwrap_or(&self.path)
         } else {
@@ -1378,6 +1412,7 @@ impl Pool {
             // A profile `auth add` owns only the credential it adds; borrowed root rows stay in
             // root (never copied into the profile store).
             self.borrowed_single_use = false;
+            self.borrowed_singleton = false;
             self.entries.clear();
             credential.priority = 0;
             self.entries.push(credential.clone());

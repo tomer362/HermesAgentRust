@@ -37,6 +37,7 @@ pub fn config_fingerprint(config: &ServerConfig) -> String {
         "resources_enabled": config.resources_enabled,
         "prompts_enabled": config.prompts_enabled,
         "events_enabled": config.events_enabled,
+        "resource_subscriptions": config.resource_subscriptions,
     });
     let raw = serde_json::to_string(&payload).unwrap_or_default();
     let digest = Sha256::digest(raw.as_bytes());
@@ -320,6 +321,15 @@ pub fn utility_rows_for_config(
     if config.resources_enabled && advertised("resources") {
         add(super::client::UtilityKind::ListResources);
         add(super::client::UtilityKind::ReadResource);
+        let resources_subscribe = capabilities
+            .and_then(|value| value.get("resources"))
+            .and_then(|value| value.get("subscribe"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if config.resource_subscriptions && resources_subscribe {
+            add(super::client::UtilityKind::SubscribeResource);
+            add(super::client::UtilityKind::UnsubscribeResource);
+        }
     }
     if config.prompts_enabled && advertised("prompts") {
         add(super::client::UtilityKind::ListPrompts);
