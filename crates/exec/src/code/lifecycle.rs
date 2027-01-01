@@ -11,6 +11,7 @@
 //! normal refusal, and unparsable/too-complex input fails closed.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -18,6 +19,7 @@ use regex::Regex;
 const MAX_LIFECYCLE_MATCH_CHARS: usize = 120;
 const MAX_PYTHON_TOKENS: usize = 32_768;
 const MAX_BRACKET_DEPTH: usize = 256;
+const MAX_FSTRING_DEPTH: usize = 16;
 
 pub const HOST_INTERPRETER_KILL_REJECTION: &str = "Blocked: this command kills every process whose image/name matches the Python interpreter, which is the process hosting this gateway (and this command). Stop only the process you own instead: process(action=\"kill\", session_id=\"proc_…\") for a background job Hermes started, or kill/taskkill by its explicit PID.";
 
@@ -202,7 +204,16 @@ static GATEWAY_CMDLINE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 /// `current_profile` matches upstream's profile-flag rule: `hermes -p <other> gateway restart`
 /// stays allowed because sibling-profile restarts are legitimate fleet operations.
 pub fn lifecycle_guard_rejection_for(code: &str, current_profile: Option<&str>) -> Option<String> {
-    if code.is_empty() || !contains_gateway_lifecycle_command_for(code, current_profile) {
+    if code.is_empty() {
+        return None;
+    }
+    let normalized_code = LINE_CONTINUATION.replace_all(code, " ");
+    let submit = contains_launchctl_submit_command(&normalized_code)
+        || quoted_string_contents(&normalized_code)
+            .iter()
+            .any(|content| contains_launchctl_submit_command(content));
+    let direct = contains_gateway_lifecycle_command_for(code, current_profile);
+    if !direct && !submit {
         return None;
     }
     if is_inert_python(code) {
@@ -703,13 +714,648 @@ fn contains_host_interpreter_kill_plain(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Launchctl submit/bootstrap and bounded referenced-script recursion
+// ---------------------------------------------------------------------------
+
+const TRANSPARENT_COMMAND_PREFIXES: &[&str] = &[
+    "sudo",
+    "doas",
+    "env",
+    "nohup",
+    "setsid",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "timeout",
+    "exec",
+    "command",
+    "builtin",
+    "eatmydata",
+    "pkexec",
+    "su",
+    "runuser",
+    "setpriv",
+    "systemd-run",
+    "nsenter",
+    "unshare",
+];
+
+fn prefix_value_options(name: &str) -> &'static [&'static str] {
+    match name {
+        "sudo" => &[
+            "-u", "-g", "-U", "-C", "-p", "-r", "-t", "-T", "--user", "--group", "--prompt",
+        ],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "--unset", "-S", "--split-string", "-C", "--chdir"],
+        "nice" => &["-n", "--adjustment"],
+        "ionice" => &["-c", "-n", "-p", "--class", "--classdata"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "pkexec" => &["--user"],
+        "su" => &["-s", "--shell", "-g", "--group", "-G", "--supp-group"],
+        "runuser" => &[
+            "-u",
+            "--user",
+            "-s",
+            "--shell",
+            "-g",
+            "--group",
+            "-G",
+            "--supp-group",
+        ],
+        "setpriv" => &[
+            "--reuid",
+            "--regid",
+            "--groups",
+            "--inh-caps",
+            "--ambient-caps",
+            "--bounding-set",
+            "--selinux-label",
+            "--apparmor-profile",
+        ],
+        "systemd-run" => &[
+            "-u",
+            "--unit",
+            "-p",
+            "--property",
+            "-E",
+            "--setenv",
+            "--slice",
+            "--description",
+            "--uid",
+            "--gid",
+            "--on-calendar",
+            "--service-type",
+        ],
+        "nsenter" => &[
+            "-t", "--target", "-S", "--setuid", "-G", "--setgid", "-r", "--root", "-w", "--wd",
+        ],
+        "unshare" => &[
+            "--map-user",
+            "--map-group",
+            "--setgroups",
+            "-R",
+            "--root",
+            "-w",
+            "--wd",
+        ],
+        _ => &[],
+    }
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn command_token_index(tokens: &[String]) -> Option<usize> {
+    tokens.iter().position(|token| !is_env_assignment(token))
+}
+
+fn peel_transparent_prefixes(tokens: &[String], mut index: usize) -> usize {
+    for _ in 0..8 {
+        if index >= tokens.len() {
+            return index;
+        }
+        let name = executable_name(&tokens[index]);
+        if !TRANSPARENT_COMMAND_PREFIXES.contains(&name.as_str()) {
+            return index;
+        }
+        let value_options = prefix_value_options(&name);
+        index += 1;
+        while index < tokens.len() {
+            let token = tokens[index].as_str();
+            if token == "--" {
+                index += 1;
+                break;
+            }
+            if value_options.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.starts_with('-') || is_env_assignment(token) {
+                index += 1;
+                continue;
+            }
+            if name == "env"
+                && let Some(value) = token
+                    .strip_prefix("--split-string=")
+                    .or_else(|| token.strip_prefix("-S="))
+            {
+                let _ = value;
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        if name == "timeout" && index < tokens.len() && !tokens[index].starts_with('-') {
+            index += 1;
+        }
+    }
+    index
+}
+
+fn executed_command_index(tokens: &[String]) -> Option<usize> {
+    let index = command_token_index(tokens)?;
+    let peeled = peel_transparent_prefixes(tokens, index);
+    (peeled < tokens.len()).then_some(peeled)
+}
+
+/// Detect an executed `launchctl submit`/`bootstrap`, not quoted data. Label-independent:
+/// a new job's label is attacker-chosen, so a neutral name defeats any label-anchored regex.
+/// Wrapper chains (`sudo -u deploy launchctl submit ...`, `env FOO=bar ...`, `timeout 60 ...`)
+/// are peeled like upstream `contains_launchctl_submit_command`.
+pub fn contains_launchctl_submit_command(command: &str) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    let normalized = LINE_CONTINUATION.replace_all(command, " ");
+    let segments = shell_segments(&normalized);
+    for segment in &segments {
+        if segment_executes_launchctl_submit(segment) {
+            return true;
+        }
+        // `env -S 'launchctl submit ...'` / `su -c 'launchctl submit ...'` carry a command string.
+        for payload in string_command_payloads(segment) {
+            if !payload.is_empty()
+                && shell_segments(&payload)
+                    .iter()
+                    .any(|inner| segment_executes_launchctl_submit(inner))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn segment_executes_launchctl_submit(tokens: &[String]) -> bool {
+    let Some(index) = executed_command_index(tokens) else {
+        return false;
+    };
+    let executable = executable_name(&tokens[index]);
+    if executable != "launchctl" {
+        return false;
+    }
+    tokens
+        .get(index + 1)
+        .map(|verb| verb.to_ascii_lowercase())
+        .is_some_and(|verb| matches!(verb.as_str(), "submit" | "bootstrap"))
+}
+
+fn string_command_payloads(tokens: &[String]) -> Vec<String> {
+    let mut payloads = Vec::new();
+    let Some(mut index) = command_token_index(tokens) else {
+        return payloads;
+    };
+    for _ in 0..8 {
+        if index >= tokens.len() {
+            break;
+        }
+        let name = executable_name(&tokens[index]);
+        let args = &tokens[index + 1..];
+        match name.as_str() {
+            "sh" | "bash" | "dash" | "ksh" | "zsh" => {
+                let mut arg_index = 0usize;
+                while arg_index < args.len() {
+                    let argument = args[arg_index].as_str();
+                    if argument == "--" {
+                        arg_index += 1;
+                        continue;
+                    }
+                    if matches!(argument, "-c" | "--command") {
+                        if let Some(payload) = args.get(arg_index + 1) {
+                            payloads.push(payload.clone());
+                        }
+                        break;
+                    }
+                    if matches!(argument, "-O" | "+O" | "-o" | "+o") {
+                        arg_index += 2;
+                        continue;
+                    }
+                    if argument.starts_with('-') || argument.starts_with('+') {
+                        arg_index += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "su" | "runuser" => {
+                let mut arg_index = 0usize;
+                while arg_index < args.len() {
+                    let argument = args[arg_index].as_str();
+                    if matches!(argument, "-c" | "--command") {
+                        if let Some(payload) = args.get(arg_index + 1) {
+                            payloads.push(payload.clone());
+                        }
+                    } else if let Some(rest) = argument.strip_prefix("--command=") {
+                        payloads.push(rest.to_owned());
+                    }
+                    arg_index += 1;
+                }
+            }
+            "env" => {
+                for (position, argument) in args.iter().enumerate() {
+                    if matches!(argument.as_str(), "-S" | "--split-string") {
+                        if let Some(payload) = args.get(position + 1) {
+                            payloads.push(payload.clone());
+                        }
+                    } else if let Some(rest) = argument
+                        .strip_prefix("-S=")
+                        .or_else(|| argument.strip_prefix("--split-string="))
+                    {
+                        payloads.push(rest.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !TRANSPARENT_COMMAND_PREFIXES.contains(&name.as_str()) {
+            break;
+        }
+        let value_options = prefix_value_options(&name);
+        index += 1;
+        while index < tokens.len() {
+            let token = tokens[index].as_str();
+            if token == "--" {
+                index += 1;
+                break;
+            }
+            if value_options.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.starts_with('-') || is_env_assignment(token) {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        if name == "timeout" && index < tokens.len() && !tokens[index].starts_with('-') {
+            index += 1;
+        }
+    }
+    payloads
+}
+
+const SHELL_EXECUTABLES: &[&str] = &["sh", "bash", "dash", "ksh", "zsh"];
+const SHELL_OPTIONS_WITH_VALUES: &[&str] = &["-O", "+O", "-o", "+o"];
+
+/// Result of an injectable referenced-script read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptRead {
+    /// Regular readable text under the per-file cap.
+    Text(String),
+    /// Path absent/not a regular file (or a cloud-synced placeholder the guard refuses to open).
+    Missing,
+    /// Present but unscannable (binary, oversized, unreadable); executed references fail closed.
+    Unscannable(String),
+}
+
+/// Whole-walk work limits (upstream `_MAX_LIFECYCLE_SCAN_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleScanLimits {
+    pub max_depth: usize,
+    pub max_script_bytes: usize,
+    pub max_total_bytes: usize,
+    pub max_paths: usize,
+    pub max_lines: usize,
+    pub max_line_bytes: usize,
+}
+
+impl Default for LifecycleScanLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            max_script_bytes: 1024 * 1024,
+            max_total_bytes: 1024 * 1024,
+            max_paths: 1024,
+            max_lines: 16_384,
+            max_line_bytes: 64 * 1024,
+        }
+    }
+}
+
+struct ScanBudget<'a> {
+    limits: &'a LifecycleScanLimits,
+    bytes_used: usize,
+    lines_used: usize,
+    paths_used: usize,
+    visited: BTreeSet<String>,
+    refusal: Option<String>,
+}
+
+impl ScanBudget<'_> {
+    fn charge_text(&mut self, text: &str, depth: usize) -> bool {
+        let bytes = text.len();
+        if self.bytes_used.saturating_add(bytes) > self.limits.max_total_bytes {
+            self.refusal = Some(format!(
+                "root/referenced script text at depth {depth} exceeds the scan budget ({} bytes)",
+                self.limits.max_total_bytes
+            ));
+            return false;
+        }
+        let lines = text.lines().count().max(1);
+        if self.lines_used.saturating_add(lines) > self.limits.max_lines {
+            self.refusal = Some(format!(
+                "referenced script line count exceeds the scan budget ({} lines)",
+                self.limits.max_lines
+            ));
+            return false;
+        }
+        if text
+            .lines()
+            .any(|line| line.len() > self.limits.max_line_bytes)
+        {
+            self.refusal = Some(format!(
+                "a script line exceeds the scan budget ({} bytes per line)",
+                self.limits.max_line_bytes
+            ));
+            return false;
+        }
+        self.bytes_used += bytes;
+        self.lines_used += lines;
+        true
+    }
+
+    fn charge_path(&mut self) -> bool {
+        if self.paths_used >= self.limits.max_paths {
+            self.refusal = Some(format!(
+                "referenced-script walk exceeds the scan budget ({} paths)",
+                self.limits.max_paths
+            ));
+            return false;
+        }
+        self.paths_used += 1;
+        true
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_reference_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let raw = raw.trim().trim_matches(['"', '\'']);
+    if raw.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(rest))?
+    } else {
+        PathBuf::from(raw)
+    };
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        cwd.map(|directory| directory.join(&path))?
+    };
+    Some(lexical_normalize(&joined))
+}
+
+fn references_at(tokens: &[String], index: usize, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let Some(executable) = tokens.get(index) else {
+        return Vec::new();
+    };
+    let name = executable_name(executable);
+    let mut paths = Vec::new();
+    if matches!(name.as_str(), "." | "source") {
+        if let Some(target) = tokens
+            .get(index + 1)
+            .and_then(|raw| resolve_reference_path(raw, cwd))
+        {
+            paths.push(target);
+        }
+        return paths;
+    }
+    if SHELL_EXECUTABLES.contains(&name.as_str()) {
+        let args = &tokens[index + 1..];
+        let mut arg_index = 0usize;
+        while arg_index < args.len() {
+            let argument = args[arg_index].as_str();
+            if argument == "--" {
+                arg_index += 1;
+                break;
+            }
+            if matches!(argument, "-c" | "--command") {
+                return paths;
+            }
+            if SHELL_OPTIONS_WITH_VALUES.contains(&argument) {
+                arg_index += 2;
+                continue;
+            }
+            if argument.starts_with('-') || argument.starts_with('+') {
+                arg_index += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(target) = args
+            .get(arg_index)
+            .filter(|argument| !matches!(argument.as_str(), "-c" | "--command"))
+            .and_then(|raw| resolve_reference_path(raw, cwd))
+        {
+            paths.push(target);
+        }
+        return paths;
+    }
+    if !executable.trim_matches('/').is_empty()
+        && (executable.contains('/')
+            || executable.ends_with(".sh")
+            || executable.ends_with(".bash")
+            || executable.ends_with(".zsh"))
+        && let Some(target) = resolve_reference_path(executable, cwd)
+    {
+        paths.push(target);
+    }
+    paths
+}
+
+fn referenced_scripts(command: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for segment in shell_segments(command) {
+        let Some(index) = command_token_index(&segment) else {
+            continue;
+        };
+        out.extend(references_at(&segment, index, cwd));
+        let peeled = peel_transparent_prefixes(&segment, index);
+        if peeled != index {
+            out.extend(references_at(&segment, peeled, cwd));
+        }
+    }
+    out
+}
+
+fn scan_lifecycle_recursive(
+    text: &str,
+    cwd: Option<&Path>,
+    depth: usize,
+    budget: &mut ScanBudget<'_>,
+    reader: &dyn Fn(&Path) -> ScriptRead,
+) -> bool {
+    if depth > 0 && !budget.charge_text(text, depth) {
+        return true;
+    }
+    if contains_gateway_lifecycle_command(text) || contains_launchctl_submit_command(text) {
+        return true;
+    }
+    if depth >= budget.limits.max_depth {
+        return true;
+    }
+    let normalized = LINE_CONTINUATION.replace_all(text, " ");
+    for segment in shell_segments(&normalized) {
+        for payload in string_command_payloads(&segment) {
+            if !payload.is_empty()
+                && scan_lifecycle_recursive(&payload, cwd, depth + 1, budget, reader)
+            {
+                return true;
+            }
+        }
+    }
+    for path in referenced_scripts(&normalized, cwd) {
+        let key = path.to_string_lossy().into_owned();
+        if budget.visited.contains(&key) {
+            continue;
+        }
+        if !budget.charge_path() {
+            return true;
+        }
+        budget.visited.insert(key);
+        match reader(&path) {
+            ScriptRead::Text(script_text) => {
+                let script_dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .or_else(|| cwd.map(Path::to_path_buf));
+                if scan_lifecycle_recursive(
+                    &script_text,
+                    script_dir.as_deref(),
+                    depth + 1,
+                    budget,
+                    reader,
+                ) {
+                    return true;
+                }
+            }
+            ScriptRead::Missing => {}
+            ScriptRead::Unscannable(reason) => {
+                budget.refusal = Some(reason);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Bounded lifecycle scan including shell `-c` payloads and referenced scripts.
+/// Returns `(unsafe, refusal)`: `refusal` names a scan failure (budget/size/binary) rather than a
+/// real lifecycle match. `reader` is the injectable script reader (tests pass an in-memory map).
+pub fn scan_gateway_lifecycle_with_reader(
+    command: &str,
+    cwd: Option<&Path>,
+    limits: &LifecycleScanLimits,
+    reader: &dyn Fn(&Path) -> ScriptRead,
+) -> (bool, Option<String>) {
+    let mut budget = ScanBudget {
+        limits,
+        bytes_used: 0,
+        lines_used: 0,
+        paths_used: 0,
+        visited: BTreeSet::new(),
+        refusal: None,
+    };
+    if !budget.charge_text(command, 0) {
+        return (true, budget.refusal);
+    }
+    let unsafe_found = scan_lifecycle_recursive(command, cwd, 0, &mut budget, reader);
+    (
+        unsafe_found,
+        if unsafe_found { budget.refusal } else { None },
+    )
+}
+
+/// OS filesystem reader used by the default bounded lifecycle scan.
+pub fn read_script_from_fs(path: &Path) -> ScriptRead {
+    let text_lower = path.to_string_lossy().to_ascii_lowercase();
+    if text_lower.contains("mobile documents") || text_lower.contains("cloudstorage") {
+        return ScriptRead::Missing;
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return ScriptRead::Missing;
+    };
+    if !metadata.is_file() {
+        return ScriptRead::Missing;
+    }
+    if metadata.len() > 1024 * 1024 {
+        return ScriptRead::Unscannable(format!(
+            "`{}` exceeds the referenced-script scan cap (1048576 bytes)",
+            path.display()
+        ));
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return ScriptRead::Unscannable(format!("`{}` could not be read", path.display()));
+    };
+    if bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"\xfe\xed\xfa")
+        || bytes.starts_with(b"\xcf\xfa\xed\xfe")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"!<arch>")
+        || bytes.starts_with(b"\x1f\x8b")
+        || bytes.starts_with(b"PK\x03\x04")
+    {
+        return ScriptRead::Unscannable(format!("`{}` is a binary file", path.display()));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => ScriptRead::Text(text),
+        Err(_) => ScriptRead::Unscannable(format!("`{}` is not valid UTF-8 text", path.display())),
+    }
+}
+
+/// Bounded lifecycle scan over the local filesystem (upstream
+/// `contains_gateway_lifecycle_command_or_referenced_script`).
+pub fn contains_gateway_lifecycle_command_or_referenced_script(
+    command: &str,
+    cwd: Option<&Path>,
+) -> bool {
+    scan_gateway_lifecycle_with_reader(
+        command,
+        cwd,
+        &LifecycleScanLimits::default(),
+        &read_script_from_fs,
+    )
+    .0
+}
+
+// ---------------------------------------------------------------------------
 // Conservative Python lexer / straight-line classifier
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PyTok {
     Name(String),
-    Str { formatted: bool },
+    Str,
+    FStr(Vec<Vec<PyTok>>),
     Num,
     Op(String),
 }
@@ -775,7 +1421,205 @@ fn scan_string(
     Err(())
 }
 
+/// Parse the expression portions of an f-string conservatively. Literal text and doubled braces
+/// are ignored; each `{...}` expression is lexed as a single logical line and validated later
+/// against the statement's bound names (upstream `JoinedStr`/`FormattedValue` AST semantics).
+/// Conversion suffixes (`!r`/`!s`/`!a`), debug `=` and simple format specs are accepted; nested
+/// format-spec expressions, malformed braces and unparsable expressions fail closed.
+fn scan_fstring_expressions(
+    chars: &[char],
+    content_start: usize,
+    content_end: usize,
+    fstring_depth: usize,
+) -> Result<Vec<Vec<PyTok>>, ()> {
+    if fstring_depth >= MAX_FSTRING_DEPTH
+        || content_start > content_end
+        || content_end > chars.len()
+    {
+        return Err(());
+    }
+    let content = &chars[content_start..content_end];
+    let mut expressions: Vec<Vec<PyTok>> = Vec::new();
+    let mut i = 0usize;
+    while i < content.len() {
+        match content[i] {
+            '{' => {
+                if content.get(i + 1) == Some(&'{') {
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                let mut bracket_depth = 0usize;
+                let mut expr_end: Option<usize> = None;
+                let mut terminator = '}';
+                while j < content.len() {
+                    let ch = content[j];
+                    if matches!(ch, '\'' | '"') {
+                        let triple =
+                            j + 2 < content.len() && content[j + 1] == ch && content[j + 2] == ch;
+                        let skip = if triple { 3 } else { 1 };
+                        let (end, _, _) = scan_string(content, j, ch, skip)?;
+                        j = end;
+                        continue;
+                    }
+                    match ch {
+                        '(' | '[' | '{' => bracket_depth += 1,
+                        ')' | ']' => {
+                            bracket_depth = bracket_depth.checked_sub(1).ok_or(())?;
+                        }
+                        '}' => {
+                            if bracket_depth == 0 {
+                                expr_end = Some(j);
+                                terminator = '}';
+                                break;
+                            }
+                            bracket_depth = bracket_depth.checked_sub(1).ok_or(())?;
+                        }
+                        '!' if bracket_depth == 0
+                            && content.get(j + 1).is_some_and(|next| {
+                                matches!(next, 'r' | 's' | 'a') && content.get(j + 2) != Some(&'=')
+                            }) =>
+                        {
+                            expr_end = Some(j);
+                            terminator = '!';
+                            break;
+                        }
+                        ':' if bracket_depth == 0 => {
+                            expr_end = Some(j);
+                            terminator = ':';
+                            break;
+                        }
+                        '=' if bracket_depth == 0
+                            && content
+                                .get(j + 1)
+                                .is_some_and(|next| matches!(next, '}' | '!' | ':'))
+                            && j > i + 1
+                            && !matches!(
+                                content.get(j - 1),
+                                Some(
+                                    '=' | '!'
+                                        | '<'
+                                        | '>'
+                                        | '+'
+                                        | '-'
+                                        | '*'
+                                        | '/'
+                                        | '%'
+                                        | '&'
+                                        | '|'
+                                        | '^'
+                                )
+                            ) =>
+                        {
+                            expr_end = Some(j);
+                            terminator = '=';
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let Some(expr_end) = expr_end else {
+                    return Err(());
+                };
+                let expression_chars = &content[i + 1..expr_end];
+                if expression_chars.iter().all(|ch| ch.is_whitespace()) {
+                    return Err(());
+                }
+                let expression: String = expression_chars.iter().collect();
+                let lines = logical_lines_at(&expression, fstring_depth + 1)?;
+                if lines.len() != 1 || lines[0].indent != 0 || lines[0].tokens.is_empty() {
+                    return Err(());
+                }
+                expressions.push(lines[0].tokens.clone());
+                let mut cursor = expr_end;
+                match terminator {
+                    '}' => cursor += 1,
+                    '=' => {
+                        cursor += 1;
+                        if content.get(cursor) == Some(&'!') {
+                            if !content
+                                .get(cursor + 1)
+                                .is_some_and(|next| matches!(next, 'r' | 's' | 'a'))
+                            {
+                                return Err(());
+                            }
+                            cursor += 2;
+                        }
+                        if content.get(cursor) == Some(&':') {
+                            cursor += 1;
+                            while cursor < content.len() && content[cursor] != '}' {
+                                if matches!(content[cursor], '{' | '\n' | '\r') {
+                                    return Err(());
+                                }
+                                cursor += 1;
+                            }
+                        }
+                        if content.get(cursor) != Some(&'}') {
+                            return Err(());
+                        }
+                        cursor += 1;
+                    }
+                    '!' => {
+                        if !content
+                            .get(cursor + 1)
+                            .is_some_and(|next| matches!(next, 'r' | 's' | 'a'))
+                        {
+                            return Err(());
+                        }
+                        cursor += 2;
+                        if content.get(cursor) == Some(&':') {
+                            cursor += 1;
+                            while cursor < content.len() && content[cursor] != '}' {
+                                if matches!(content[cursor], '{' | '\n' | '\r') {
+                                    return Err(());
+                                }
+                                cursor += 1;
+                            }
+                        }
+                        if content.get(cursor) != Some(&'}') {
+                            return Err(());
+                        }
+                        cursor += 1;
+                    }
+                    ':' => {
+                        cursor += 1;
+                        while cursor < content.len() && content[cursor] != '}' {
+                            if matches!(content[cursor], '{' | '\n' | '\r') {
+                                return Err(());
+                            }
+                            cursor += 1;
+                        }
+                        if content.get(cursor) != Some(&'}') {
+                            return Err(());
+                        }
+                        cursor += 1;
+                    }
+                    _ => return Err(()),
+                }
+                i = cursor;
+            }
+            '}' => {
+                if content.get(i + 1) == Some(&'}') {
+                    i += 2;
+                } else {
+                    return Err(());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(expressions)
+}
+
 fn logical_lines(code: &str) -> Result<Vec<LogicalLine>, ()> {
+    logical_lines_at(code, 0)
+}
+
+fn logical_lines_at(code: &str, fstring_depth: usize) -> Result<Vec<LogicalLine>, ()> {
+    if fstring_depth > MAX_FSTRING_DEPTH {
+        return Err(());
+    }
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
     let mut lines: Vec<LogicalLine> = Vec::new();
@@ -848,12 +1692,9 @@ fn logical_lines(code: &str) -> Result<Vec<LogicalLine>, ()> {
             ' ' | '\t' => i += 1,
             '\'' | '"' => {
                 let triple = i + 2 < n && chars[i + 1] == ch && chars[i + 2] == ch;
-                let (end, _, _) = scan_string(&chars, i, ch, if triple { 3 } else { 1 })?;
-                push_token(
-                    &mut tokens,
-                    PyTok::Str { formatted: false },
-                    &mut total_tokens,
-                )?;
+                let skip = if triple { 3 } else { 1 };
+                let (end, _, _) = scan_string(&chars, i, ch, skip)?;
+                push_token(&mut tokens, PyTok::Str, &mut total_tokens)?;
                 i = end;
             }
             _ if ch.is_ascii_digit()
@@ -883,9 +1724,20 @@ fn logical_lines(code: &str) -> Result<Vec<LogicalLine>, ()> {
                 if i < n && matches!(chars[i], '\'' | '"') && is_string_prefix(&word) {
                     let quote = chars[i];
                     let triple = i + 2 < n && chars[i + 1] == quote && chars[i + 2] == quote;
+                    let skip = if triple { 3 } else { 1 };
                     let formatted = word.chars().any(|ch| ch == 'f' || ch == 'F');
-                    let (end, _, _) = scan_string(&chars, i, quote, if triple { 3 } else { 1 })?;
-                    push_token(&mut tokens, PyTok::Str { formatted }, &mut total_tokens)?;
+                    let (end, _, _) = scan_string(&chars, i, quote, skip)?;
+                    if formatted {
+                        let expressions = scan_fstring_expressions(
+                            &chars,
+                            i + skip,
+                            end.saturating_sub(skip),
+                            fstring_depth,
+                        )?;
+                        push_token(&mut tokens, PyTok::FStr(expressions), &mut total_tokens)?;
+                    } else {
+                        push_token(&mut tokens, PyTok::Str, &mut total_tokens)?;
+                    }
                     i = end;
                 } else {
                     push_token(&mut tokens, PyTok::Name(word), &mut total_tokens)?;
@@ -976,13 +1828,17 @@ fn check_expr(tokens: &[PyTok], bound: &BTreeSet<String>) -> Result<(), ()> {
     let mut i = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
-            PyTok::Str { formatted } => {
-                if *formatted {
-                    return Err(());
+            PyTok::Str => {}
+            PyTok::FStr(expressions) => {
+                for expression in expressions {
+                    if expression.is_empty() {
+                        return Err(());
+                    }
+                    check_expr(expression, bound)?;
                 }
             }
             PyTok::Op(op) => {
-                if op == ":=" {
+                if matches!(op.as_str(), ":=" | ";") {
                     return Err(());
                 }
             }
@@ -1075,7 +1931,7 @@ fn collect_target_names(
                     names.insert(name.clone());
                 }
             }
-            PyTok::Str { formatted } if *formatted => return Err(()),
+            PyTok::FStr(_) => return Err(()),
             _ => {}
         }
         i += 1;
@@ -1701,5 +2557,199 @@ mod tests {
         );
         assert!(is_inert_python(&code), "{code}");
         assert_eq!(lifecycle_guard_rejection(&code), None);
+    }
+
+    #[test]
+    fn f_string_documentation_is_inert_when_every_expression_is_safe() {
+        for code in [
+            format!("cmd = \"{CMD}\"\nprint(f\"run {{cmd}}\")"),
+            format!(
+                "cmd = \"{CMD}\"\nprint(f\"{{{{literal}}}} {{{{}}}} {{cmd!r}}\")\nlen(f\"{{cmd}}\")"
+            ),
+            format!("cmd = \"{CMD}\"\nprint(f\"{{cmd[:20]}}\")"),
+            "value = 41\nprint(f\"{value + 1}\")".to_owned(),
+            "print(f\"{'safe'}\")".to_owned(),
+        ] {
+            assert!(is_inert_python(&code), "expected inert: {code}");
+            assert_eq!(lifecycle_guard_rejection(&code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn f_strings_with_unbound_names_sink_attributes_or_bad_syntax_fail_closed() {
+        for code in [
+            format!("print(f\"{{sh('{CMD}')}}\")"),
+            format!("sh = sh\nprint(f\"{{sh('{CMD}')}}\")"),
+            format!("x = '{CMD}'\nprint(f\"{{().__class__}} {{x}}\")"),
+            format!("print(f\"{{os.system('{CMD}')}}\")"),
+            format!("print(f\"{{(x := '{CMD}')}}\")"),
+            format!("x = '{CMD}'\nprint(f\"{{x\")"),
+            format!("x = '{CMD}'\nprint(f\"{{x:{{width}}}}\")"),
+            format!("x = '{CMD}'\nprint(f\"{{x!z}}\")"),
+        ] {
+            assert!(!is_inert_python(&code), "expected non-inert: {code}");
+            assert!(
+                lifecycle_guard_rejection(&code).is_some(),
+                "expected refusal: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_label_launchctl_submit_and_bootstrap_detection_is_execution_aware() {
+        for command in [
+            "launchctl submit -l com.foo -- /path/gateway",
+            "launchctl bootstrap gui/501 /tmp/com.foo.plist",
+            "sudo -u deploy launchctl submit -l com.example.helper -- /usr/bin/true",
+            "env FOO=bar launchctl submit -l com.example.helper -- /usr/bin/true",
+            "nohup launchctl bootstrap gui/501 /tmp/com.foo.plist",
+            "timeout 60 launchctl submit -l com.example.helper -- /usr/bin/true",
+            "sudo pkexec launchctl submit -l com.example.helper -- /usr/bin/true",
+            "env -S 'launchctl submit -l com.example.helper -- /usr/bin/true'",
+            "launchctl sub\"\"mit -l com.example.helper -- /usr/bin/true",
+        ] {
+            assert!(
+                contains_launchctl_submit_command(command),
+                "expected submit detection: {command}"
+            );
+        }
+        for command in [
+            "echo 'launchctl submit -l com.foo -- /path/gateway'",
+            "launchctl list com.foo",
+            "launchctl help submit",
+            "git commit -m 'launchctl bootstrap gui/501 /tmp/com.foo.plist'",
+        ] {
+            assert!(
+                !contains_launchctl_submit_command(command),
+                "unexpected submit detection: {command}"
+            );
+        }
+        let blocked = lifecycle_guard_rejection_for(
+            "import os\nos.system(\"launchctl submit -l com.foo -- /path/gateway\")",
+            None,
+        )
+        .expect("neutral submit blocked from a cell");
+        assert!(
+            blocked.contains("cannot restart or stop the gateway"),
+            "{blocked}"
+        );
+        assert!(
+            lifecycle_guard_rejection_for(
+                "print(\"launchctl submit -l com.foo -- /path/gateway\")",
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn referenced_script_scan_follows_nested_payloads_relative_paths_and_cycles() {
+        use std::collections::BTreeMap;
+        let scripts: BTreeMap<&str, &str> = BTreeMap::from([
+            ("/work/outer.sh", "bash inner.sh\n"),
+            (
+                "/work/inner.sh",
+                "launchctl submit -l com.foo -- /bin/true\n",
+            ),
+            ("/work/benign.sh", "echo ok\n"),
+            ("/work/a.sh", "bash b.sh\n"),
+            ("/work/b.sh", "bash a.sh\n"),
+            ("/work/deep.sh", "sh -c 'bash /work/mid.sh'\n"),
+            ("/work/mid.sh", "hermes gateway restart\n"),
+        ]);
+        let reader = |path: &Path| match scripts.get(path.to_string_lossy().as_ref()) {
+            Some(text) => ScriptRead::Text((*text).to_owned()),
+            None => ScriptRead::Missing,
+        };
+        let limits = LifecycleScanLimits::default();
+        let cwd = Some(Path::new("/work"));
+        assert_eq!(
+            scan_gateway_lifecycle_with_reader("bash outer.sh", cwd, &limits, &reader),
+            (true, None)
+        );
+        assert_eq!(
+            scan_gateway_lifecycle_with_reader("sh -c 'bash /work/deep.sh'", cwd, &limits, &reader),
+            (true, None)
+        );
+        assert_eq!(
+            scan_gateway_lifecycle_with_reader("bash a.sh", cwd, &limits, &reader),
+            (false, None),
+            "a referencing cycle terminates without a false verdict"
+        );
+        assert_eq!(
+            scan_gateway_lifecycle_with_reader("bash benign.sh", cwd, &limits, &reader),
+            (false, None)
+        );
+        assert_eq!(
+            scan_gateway_lifecycle_with_reader("bash missing.sh", cwd, &limits, &reader),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn referenced_script_scan_budgets_fail_closed_with_named_refusals() {
+        use std::collections::BTreeMap;
+        let scripts: BTreeMap<&str, &str> = BTreeMap::from([
+            ("/work/a.sh", "echo ok\n"),
+            ("/work/b.sh", "echo ok\n"),
+            ("/work/bigline.sh", "echo "),
+            ("/work/bin.sh", ""),
+        ]);
+        let reader = |path: &Path| match path.to_string_lossy().as_ref() {
+            "/work/bin.sh" => ScriptRead::Unscannable("binary file".to_owned()),
+            "/work/bigline.sh" => ScriptRead::Text("x".repeat(128)),
+            key => match scripts.get(key) {
+                Some(text) => ScriptRead::Text((*text).to_owned()),
+                None => ScriptRead::Missing,
+            },
+        };
+        let cwd = Some(Path::new("/work"));
+        let path_limits = LifecycleScanLimits {
+            max_paths: 1,
+            ..LifecycleScanLimits::default()
+        };
+        let (unsafe_found, refusal) = scan_gateway_lifecycle_with_reader(
+            "bash a.sh && bash b.sh",
+            cwd,
+            &path_limits,
+            &reader,
+        );
+        assert!(unsafe_found);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("paths"))
+        );
+
+        let line_limits = LifecycleScanLimits {
+            max_line_bytes: 16,
+            ..LifecycleScanLimits::default()
+        };
+        let (unsafe_found, refusal) =
+            scan_gateway_lifecycle_with_reader("bash bigline.sh", cwd, &line_limits, &reader);
+        assert!(unsafe_found);
+        assert!(refusal.as_deref().is_some_and(|text| text.contains("line")));
+
+        let (unsafe_found, refusal) = scan_gateway_lifecycle_with_reader(
+            "bash bin.sh",
+            cwd,
+            &LifecycleScanLimits::default(),
+            &reader,
+        );
+        assert!(unsafe_found);
+        assert_eq!(refusal.as_deref(), Some("binary file"));
+
+        let tiny = LifecycleScanLimits {
+            max_total_bytes: 8,
+            ..LifecycleScanLimits::default()
+        };
+        let (unsafe_found, refusal) =
+            scan_gateway_lifecycle_with_reader("bash a.sh", cwd, &tiny, &reader);
+        assert!(unsafe_found);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("budget"))
+        );
     }
 }
