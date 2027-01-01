@@ -203,6 +203,9 @@ enum MigrateAction {
         /// Also import OpenClaw's allowlisted API keys and bot tokens.
         #[arg(long)]
         migrate_secrets: bool,
+        /// Skip the pre-migration backup archive under backups/pre-migration-*.zip.
+        #[arg(long)]
+        no_backup: bool,
     },
     /// Import your Claude Code setup into Hermes.
     #[command(name = "claude-code")]
@@ -542,6 +545,9 @@ enum Action {
         /// Re-import registered sources whose files changed since the last import.
         #[arg(long)]
         sync: bool,
+        /// Skip the pre-migration backup archive for OpenClaw imports.
+        #[arg(long)]
+        no_backup: bool,
         /// Internal setup-step marker accepted for plugin command parity.
         #[arg(long, hide = true)]
         from_setup: bool,
@@ -5574,6 +5580,7 @@ async fn run() -> Result<()> {
                     overwrite,
                     yes,
                     migrate_secrets,
+                    no_backup,
                 }) => migrate_agent::run_named(
                     &root,
                     "openclaw",
@@ -5585,6 +5592,7 @@ async fn run() -> Result<()> {
                         migrate_secrets,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup,
                     },
                 )?,
                 Some(MigrateAction::ClaudeCode {
@@ -5603,6 +5611,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Codex {
@@ -5621,6 +5630,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Cursor {
@@ -5639,6 +5649,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines: false,
                         bots: Vec::new(),
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::GrokBot {
@@ -5659,6 +5670,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines,
                         bots,
+                        no_backup: false,
                     },
                 )?,
                 Some(MigrateAction::Openbot {
@@ -5679,6 +5691,7 @@ async fn run() -> Result<()> {
                         migrate_secrets: false,
                         activate_routines,
                         bots,
+                        no_backup: false,
                     },
                 )?,
                 None => migrate_agent::run_bare(&root)?,
@@ -5697,6 +5710,7 @@ async fn run() -> Result<()> {
             activate_routines,
             bots,
             sync,
+            no_backup,
             from_setup: _,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -5714,6 +5728,7 @@ async fn run() -> Result<()> {
                         migrate_secrets,
                         activate_routines,
                         bots,
+                        no_backup,
                     },
                 )?
             };

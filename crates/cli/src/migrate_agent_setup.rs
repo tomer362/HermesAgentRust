@@ -189,6 +189,7 @@ impl ImportRunner for BuiltInImportRunner {
             migrate_secrets: from_setup && source.name == "openclaw",
             activate_routines: false,
             bots: Vec::new(),
+            no_backup: false,
         };
         run_named(root, source.name, args)
     }
@@ -411,8 +412,9 @@ pub(crate) fn offer_agent_import(
 }
 
 /// Message printed when `hermes import-agent` is called without an explicit agent.
-pub(crate) fn detected_or_empty_message() -> String {
-    let found = detect_import_sources();
+pub(crate) fn detected_or_empty_message_for(
+    found: &[(&'static ImportSource, std::path::PathBuf)],
+) -> String {
     if found.is_empty() {
         format!(
             "No other agent setup found on this computer. Import one with: {}",
@@ -432,6 +434,10 @@ pub(crate) fn detected_or_empty_message() -> String {
                 .join(", ")
         )
     }
+}
+
+pub(crate) fn detected_or_empty_message() -> String {
+    detected_or_empty_message_for(&detect_import_sources())
 }
 
 #[cfg(test)]
