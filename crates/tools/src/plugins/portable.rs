@@ -354,6 +354,25 @@ fn normalize_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
 }
 
 fn expand(value: &str, root: &Path, data_root: &Path) -> String {
+    let expand_one = |prefix: &str, base: &Path| -> Option<String> {
+        let rest = value.strip_prefix(prefix)?;
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            return Some(base.to_string_lossy().into_owned());
+        }
+        Some(
+            normalize_join(base, rest)
+                .unwrap_or_else(|_| base.join(rest))
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    if let Some(expanded) = expand_one("${PLUGIN_ROOT}", root) {
+        return expanded;
+    }
+    if let Some(expanded) = expand_one("${PLUGIN_DATA}", data_root) {
+        return expanded;
+    }
     value
         .replace("${PLUGIN_ROOT}", &root.to_string_lossy())
         .replace("${PLUGIN_DATA}", &data_root.to_string_lossy())
