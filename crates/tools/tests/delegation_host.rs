@@ -279,12 +279,18 @@ async fn worktree_isolation_creates_child_worktree_and_reports_finalize_payload(
             .unwrap_or_default()
             .contains(".worktrees/")
     );
+    // On Windows an open workspace directory handle blocks `git worktree remove`, so drop the
+    // child agent before collecting the finalize payload (matches the runtime result path).
+    drop(child);
     let report = host.child_worktree_report("sa-0-worktree");
     assert_eq!(
         report["worktree"]["branch"],
         json!("hermes-subagent/subagent-sa-0-worktree")
     );
-    assert_eq!(report["worktree"]["pruned"], json!(true));
+    assert_eq!(
+        report["worktree"]["pruned"],
+        json!(true),
+        "unexpected worktree finalize report: {report}"
+    );
     host.release_child_worktree("sa-0-worktree");
-    drop(child);
 }

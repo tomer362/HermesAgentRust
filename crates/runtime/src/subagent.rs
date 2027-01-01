@@ -575,6 +575,9 @@ async fn run_one_task(
             map.insert(key.clone(), value.clone());
         }
     }
+    // Drop the child agent before finalizing the worktree: its workspace handle keeps the
+    // directory open, which prevents `git worktree remove` on Windows while the handle is live.
+    drop(agent);
     if let Some(report) = host.child_worktree_report(&subagent_id).as_object()
         && let Some(map) = entry.as_object_mut()
     {
@@ -582,7 +585,6 @@ async fn run_one_task(
             map.insert(key.clone(), value.clone());
         }
     }
-    drop(agent);
     host.release_child_processes(&subagent_id);
     host.release_child_worktree(&subagent_id);
     entry
