@@ -218,6 +218,66 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   discovered installed providers plus the currently configured provider (even if removed from
   disk).
 
+### Background execution, bounds and profile scope (`crates/tools/src/{memory_bounds,memory_scope,memory_provider}.rs`)
+
+- **Deterministic stuck-call admission gate** (`memory_bounds.rs`): process-wide
+  `StuckCallGate` instances for prefetch (`shared_prefetch_gate`) and background
+  sync/queue-prefetch (`shared_background_gate`) keyed by `(profile home, provider)` with
+  upstream limits (`MAX_STUCK_CALLS=4`, `PROBE_INTERVAL_SECONDS=60`, `MAX_INFLIGHT_CALLS=16`).
+  The clock is injectable (`MemoryClock`, `ManualClock`), `enter`/`leave` match the upstream
+  half-open probe/orphan-success semantics, and managers accept isolated gates through
+  `with_call_gates` for deterministic tests.
+- **Bounded external prefetch**: external providers run through the injectable
+  `PrefetchRunner` (default `ThreadPrefetchRunner`: named detached thread + timeout, default
+  8 s via `with_prefetch_timeout`). A timed-out call keeps running detached and holds its gate
+  entry until it returns; later turns skip it while the gate is closed. Builtin prefetch stays
+  inline. Recall spill still applies to completed external prefetch results.
+- **Serialized background executor**: injectable `BackgroundExecutor` seam with a single-worker
+  `ThreadedBackgroundExecutor` (FIFO writes/prefetches, bounded drain, explicit abandoned-work
+  report) and a deterministic `ManualBackgroundExecutor`. `with_background_executor` makes
+  `sync_all`, `queue_prefetch_all` and `commit_session_boundary` queue FIFO tasks; background
+  provider calls pass the stuck-call gate; `flush_pending_timeout` waits without closing,
+  `shutdown_all` drains within `with_drain_timeout` (default 5 s) and records
+  `shutdown_drain_state()` (`status`, `abandoned_writes`, `abandoned_prefetches`,
+  `active_tasks`, `to_json`); provider shutdown skips a provider lock owned by a wedged
+  detached task, and foreground hooks/tool calls wait only briefly (250 ms) for a busy
+  provider lock and skip it rather than hanging on a wedged detached call. The default remains
+  inline for backward-compatible hosts.
+- **Profile multiplexing and instance claim guard** (`memory_scope.rs`):
+  `InstanceClaimRegistry` refuses the same live provider instance for another profile home
+  (same-home managers share the claim; released on `drop_provider`/manager drop);
+  `initialize_all` drops a refused provider and `initialize_for_agent` reports the upstream
+  warning through a say sink. Tool calls and lifecycle hooks (`prefetch`, `queue_prefetch`,
+  `sync_turn`, `on_turn_start`, `on_session_end`, `on_session_switch`, `on_pre_compress`,
+  `on_memory_write`, `on_delegation`, session boundary) refuse callers naming another profile
+  (explicit keyword or bound profile secret scope) with the generic model-facing tool error
+  and a stderr log, while unbound single-profile callers keep the legacy fallback.
+
+### Query rewrite model call (`crates/tools/src/memory_query_rewrite.rs`)
+
+- Production `memory_query_rewrite` call matching upstream `plugins/memory/query_rewrite.py`:
+  bounded head/tail user prompt wrapped as a JSON string under the upstream system prompt,
+  `AuxiliaryTaskClient` on the `auxiliary.memory_query_rewrite` task with `max_tokens: 96`
+  and `temperature: 0`, response normalization/validation through `normalize_rewrite`, and
+  deterministic empty fallback on backend error or invalid output (callers keep the original
+  query). `MemoryQueryRewriteBackend` is an injectable async seam;
+  `AuxiliaryMemoryQueryRewriter` implements `QueryRewriter` (blocking bridge safe inside a
+  live runtime) and can be injected into `MemoryManager`/`MemoryTurnHooks`; it is not
+  auto-wired into hosts because upstream providers opt into query rewriting explicitly.
+
+### Compression hook (`crates/runtime/src/manual_compress.rs`, CLI `/compress`, background review)
+
+- Manual `/compress` builds summary requests with provider context on the interactive CLI
+  path (`prepare_manual_with_memory_context` / `apply_manual_memory_context`; preview and
+  no-change plans never trigger provider hooks). `compression.checkpoint_required` is enforced
+  fail-closed on manual compression (`BLOCKED_MISSING_PREREQUISITE` incapable/failure message),
+  otherwise provider context is best-effort. The CLI `InteractiveTools` dispatcher now forwards
+  `supports_memory_pre_compress_checkpoint`/`memory_pre_compress` to the inner tool set so
+  automatic interactive turn-loop compaction sees provider context too. Background-review
+  compaction passes provider context through `ReviewTools::memory_pre_compress` best-effort
+  while keeping detached forks exempt from the required checkpoint gate
+  (`review_compaction_policy` forces `checkpoint_required=false`).
+
 See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth slice.
 
 ## Remaining gaps (not in this slice)
@@ -228,17 +288,19 @@ See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth sl
   addition to static factories; CLI/gateway default registries still register no external
   providers, so a configured name reports parked/dependency/unavailable guidance (built-in
   memory still works).
-- **Background execution and bounds**: provider fan-outs run synchronously;
-  upstream's daemon sync executor, queue/drain state, prefetch timeout,
-  stuck-call admission gate, spill-on-runaway-recall and profile multiplexing
-  instance-claim guard are not ported.
-- **Query rewrite model call**: upstream `rewrite_memory_query` calls the
-  auxiliary `memory_query_rewrite` LLM route; this port implements deterministic
-  normalization/validation plus the injectable `QueryRewriter` seam, not the
-  LLM call itself.
-- **Compression hook**: automatic turn-loop compaction now runs the pre-compress checkpoint gate;
-  the manual `/compress` preparation path and background-review compaction do not yet pass
-  provider context through (review forks intentionally exempt the required gate).
+- **Background execution and bounds**: bounded prefetch timeout, stuck-call admission gates,
+  injectable executor/runner/clock seams, queue/drain state and the instance-claim/profile-scope
+  guards are implemented as above. Hosts that want non-blocking fan-outs must inject
+  `ThreadedBackgroundExecutor` via `MemoryManager::with_background_executor`; CLI/gateway default
+  manager construction still uses the inline executor so existing turn-completion tests and
+  provider write ordering stay deterministic. No real daemon pool is shared across managers.
+- **Query rewrite model call**: the production auxiliary `memory_query_rewrite` route, prompt and
+  normalization/fallback are implemented; the rewriter is still opt-in through `QueryRewriter`
+  rather than auto-wired into default provider loading (external plugin providers are not loaded).
+- **Compression hook**: automatic turn-loop compaction, interactive CLI manual `/compress` and
+  background-review fork compaction now pass provider context through (review forks exempt the
+  required gate); RPC `session.compress` still calls `prepare_manual` with empty context because
+  `ProfileBackend` does not yet attach an external memory manager to its tools.
 - **Dashboard/provider setup extras**: Python provider dependency preparation
   (`hermes pm install`, pyproject/manifest admission) is exposed only as the optional
   `MemorySetupRunner::prepare_python_dependencies` seam; default builds still render the
@@ -318,8 +380,9 @@ See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth sl
   parked/dependency refusal messages.
 - `crates/cli/tests/memory_provider_cli.rs`: parked status output and setup dependency guidance.
 - `crates/cli/tests/background_review.rs`: `display.memory_notifications` off/verbose end-to-end.
-- `crates/cli/src/memory_host.rs` unit test: registry injection, provider tool/prompt
-  attachment and memory turn hooks through the CLI host helper.
+- `crates/cli/src/memory_host.rs` unit tests: registry injection, provider tool/prompt
+  attachment and memory turn hooks through the CLI host helper; manual `/compress` provider
+  context helper (missing/v1/v2 checkpoint gate semantics, best-effort failure, evidence input).
 - `crates/runtime/tests/memory_checkpoint.rs`: automatic compaction passes raw/evidence
   rows and composes the escaped provider context into the summary request;
   `checkpoint_required` capability/provider failures block the turn without summarizing;
@@ -327,4 +390,20 @@ See `docs/parity/BACKGROUND_REVIEW_PARITY.md` for the background-review depth sl
 - `crates/tools/tests/memory_depth.rs`: v2 require signal/failure propagation, legacy
   capability/raw input, strict context redaction/bounding, private external recall spill
   and opt-in ceiling, no builtin spill, turn-hook metadata/recall indicator, boundary
-  ordering and teardown claim idempotence.
+  ordering and teardown claim idempotence; bounded prefetch timeout/late completion gate,
+  manual background executor FIFO queue/drain and late-submit rejection, deterministic
+  stuck-call gate skip/recovery, threaded shutdown drain timeout with abandoned counts,
+  caller-profile refusal/allowance and instance-claim refusal/release.
+- `crates/tools/src/memory_bounds.rs` unit tests: deterministic gate close/probe/inflight/orphan
+  semantics, threaded executor FIFO drain and timeout abandonment, manual executor/prefetch
+  runner seams.
+- `crates/tools/src/memory_scope.rs` unit tests: home-key comparison, instance claim conflicts
+  and owner release, caller-scope refusal with explicit home and bound secret scope.
+- `crates/tools/src/memory_query_rewrite.rs` unit tests: prompt/caps/normalization, long-input
+  bounding, invalid/error fallback and original-query preservation, runtime-safe blocking
+  bridge, and a loopback HTTP test through `auxiliary.memory_query_rewrite`.
+- `crates/runtime/src/manual_compress.rs` unit test: provider context embeds in ready manual
+  summary requests and preview skips it; empty/updated context application.
+- `crates/gateway/src/background_review.rs` unit test: review compaction provider context is
+  best-effort, forks never arm the required checkpoint gate, best-effort failure is empty, and
+  skills-only reviews carry no provider context.

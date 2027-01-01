@@ -53,7 +53,8 @@ use tokio_util::sync::CancellationToken;
 use hermes_providers::ChatModel;
 use hermes_providers::{ApiMode, auxiliary, custom as providers};
 use hermes_tools::memory_provider::{
-    MemoryManager, ProviderToolContext, normalize_tool_schema, with_manager,
+    MemoryManager, PRE_COMPRESS_CHECKPOINT_API_VERSION, ProviderToolContext, normalize_tool_schema,
+    sanitize_memory_context, with_manager,
 };
 use hermes_tools::memory_tool::MemoryStore;
 use hermes_tools::profile_config as profiles;
@@ -529,6 +530,49 @@ impl ToolDispatcher for ReviewTools {
     async fn approve_external(&self, _session: &SessionId, _call: &ToolCall) -> ApprovalDecision {
         // Writes are gated inside the tools (staged or refused), never by a prompt.
         ApprovalDecision::Approved
+    }
+
+    /// The detached review fork's compaction passes provider context through best-effort;
+    /// `review_compaction_policy` keeps `checkpoint_required` off for forks.
+    fn supports_memory_pre_compress_checkpoint(&self) -> bool {
+        let Some(manager) = &self.memory_manager else {
+            return false;
+        };
+        with_manager(manager, |manager| {
+            manager.supports_pre_compress_checkpoint(PRE_COMPRESS_CHECKPOINT_API_VERSION)
+        })
+    }
+
+    fn memory_pre_compress(
+        &self,
+        messages: &[Value],
+        evidence: &[Value],
+        require_checkpoint: bool,
+    ) -> Result<String, String> {
+        let Some(manager) = &self.memory_manager else {
+            return if require_checkpoint {
+                Err("no active provider implements checkpoint API v2".to_owned())
+            } else {
+                Ok(String::new())
+            };
+        };
+        with_manager(manager, |manager| {
+            if require_checkpoint
+                && !manager.supports_pre_compress_checkpoint(PRE_COMPRESS_CHECKPOINT_API_VERSION)
+            {
+                return Err("active provider does not implement checkpoint API v2".to_owned());
+            }
+            match manager.on_pre_compress(
+                messages,
+                Some(evidence),
+                require_checkpoint,
+                PRE_COMPRESS_CHECKPOINT_API_VERSION,
+            ) {
+                Ok(context) => Ok(sanitize_memory_context(&context)),
+                Err(error) if require_checkpoint => Err(error),
+                Err(_) => Ok(String::new()),
+            }
+        })
     }
 
     async fn invoke(&self, call: &ToolCall, _history: &[Message]) -> Result<String, AdapterError> {
@@ -2371,6 +2415,109 @@ mod tests {
         let reply = tools.invoke(&provider_call, &[]).await.unwrap();
         assert!(reply.contains("\"ok\":true"));
         assert_eq!(&*calls.lock().unwrap(), &["fake_recall".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn review_compaction_passes_provider_context_best_effort() {
+        struct CheckpointProvider {
+            fail: bool,
+            inputs: Arc<Mutex<Vec<Vec<Value>>>>,
+        }
+        impl hermes_tools::memory_provider::MemoryProvider for CheckpointProvider {
+            fn name(&self) -> &str {
+                "durable"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn pre_compress_checkpoint_api_version(&self) -> u32 {
+                hermes_tools::memory_provider::PRE_COMPRESS_CHECKPOINT_API_VERSION
+            }
+            fn on_pre_compress_checked(
+                &mut self,
+                messages: &[Value],
+                _require_checkpoint: bool,
+            ) -> Result<String, String> {
+                self.inputs.lock().unwrap().push(messages.to_vec());
+                if self.fail {
+                    Err("durable store unreachable".to_owned())
+                } else {
+                    Ok("review provider context".to_owned())
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "model: {context_length: 4000}\ncompression: {checkpoint_required: true}\nmemory:\n  nudge_interval: 1\n  memory_enabled: true\n",
+        )
+        .unwrap();
+        // Detached review forks never arm the required checkpoint gate.
+        assert!(
+            !review_compaction_policy(root.path())
+                .expect("policy")
+                .checkpoint_required
+        );
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = MemoryManager::new();
+        manager
+            .add_provider(Box::new(CheckpointProvider {
+                fail: false,
+                inputs: Arc::clone(&inputs),
+            }))
+            .unwrap();
+        let manager = Arc::new(Mutex::new(manager));
+        let mut setup = ReviewSetup {
+            root: root.path().to_path_buf(),
+            custom_providers: Default::default(),
+            memory_available: true,
+            skills_available: false,
+            files: None,
+            memory_manager: Some(manager),
+        };
+        let tools = ReviewTools::new(&setup, true, Vec::new());
+        assert!(tools.supports_memory_pre_compress_checkpoint());
+        let raw = vec![json!({"role": "user", "content": "raw transcript"})];
+        let evidence = vec![json!({"role": "user", "content": "direct evidence"})];
+        let context = tools.memory_pre_compress(&raw, &evidence, false).unwrap();
+        assert!(context.contains("review provider context"), "{context}");
+        assert_eq!(
+            inputs.lock().unwrap().as_slice(),
+            std::slice::from_ref(&evidence)
+        );
+
+        // Best-effort fallback: a failing provider yields no context, not an error.
+        let mut failing = MemoryManager::new();
+        failing
+            .add_provider(Box::new(CheckpointProvider {
+                fail: true,
+                inputs: Arc::new(Mutex::new(Vec::new())),
+            }))
+            .unwrap();
+        setup.memory_manager = Some(Arc::new(Mutex::new(failing)));
+        let failing_tools = ReviewTools::new(&setup, true, Vec::new());
+        assert_eq!(
+            failing_tools
+                .memory_pre_compress(&raw, &evidence, false)
+                .unwrap(),
+            ""
+        );
+
+        // Skills-only reviews carry no memory provider context.
+        setup.memory_manager = None;
+        let skill_tools = ReviewTools::new(&setup, false, Vec::new());
+        assert!(!skill_tools.supports_memory_pre_compress_checkpoint());
+        assert_eq!(
+            skill_tools
+                .memory_pre_compress(&raw, &evidence, false)
+                .unwrap(),
+            ""
+        );
+        assert!(
+            skill_tools
+                .memory_pre_compress(&raw, &evidence, true)
+                .is_err()
+        );
     }
 
     #[test]
