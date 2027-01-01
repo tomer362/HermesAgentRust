@@ -461,6 +461,112 @@ fn sync_file(path: &Path) {
     }
 }
 
+/// Best-effort directory fsync so a completed snapshot's directory entries are durable.
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+fn is_cross_device(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+/// Remove a file, symlink, or directory tree (missing paths are a success).
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Recursively copy `source` to `dest` without following symlinks. Used only as the
+/// cross-device fallback for snapshot staging/restoring moves.
+fn copy_tree(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.is_dir() && !metadata.is_symlink() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dest, metadata.permissions())?;
+        return Ok(());
+    }
+    if metadata.is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(source)?;
+            if dest.exists() || fs::symlink_metadata(dest).is_ok() {
+                let _ = remove_any(dest);
+            }
+            std::os::unix::fs::symlink(target, dest)?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "cannot copy a symlink across devices",
+            ));
+        }
+    }
+    fs::copy(source, dest)?;
+    Ok(())
+}
+
+/// Move `source` to `dest`, falling back to copy-then-remove when `rename` fails because the
+/// paths live on different devices (EXDEV / ERROR_NOT_SAME_DEVICE). The destination is cleaned
+/// up if a fallback copy or the source removal fails, so the caller never sees a half move.
+fn move_path_with(
+    source: &Path,
+    dest: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    cross_device: &dyn Fn(&std::io::Error) -> bool,
+) -> Result<(), String> {
+    match rename(source, dest) {
+        Ok(()) => return Ok(()),
+        Err(error) if cross_device(&error) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Some(parent) = dest.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return Err(error.to_string());
+    }
+    if let Err(error) = copy_tree(source, dest) {
+        let _ = remove_any(dest);
+        return Err(error.to_string());
+    }
+    if let Err(error) = remove_any(source) {
+        let _ = remove_any(dest);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn move_path(source: &Path, dest: &Path) -> Result<(), String> {
+    move_path_with(
+        source,
+        dest,
+        &|from, to| fs::rename(from, to),
+        &is_cross_device,
+    )
+}
+
 pub fn snapshot_skills(profile: &Path, reason: &str) -> Option<PathBuf> {
     snapshot_skills_at(profile, reason, Utc::now(), &[])
 }
@@ -511,6 +617,12 @@ pub fn snapshot_skills_at(
     }
     sync_file(&archive_path);
     sync_file(&dest.join("manifest.json"));
+    let cron_path = dest.join(CRON_JOBS_FILENAME);
+    if cron_path.exists() {
+        sync_file(&cron_path);
+    }
+    sync_dir(&dest);
+    sync_dir(&backups);
     let mut protect: BTreeSet<String> = protect_ids.iter().cloned().collect();
     protect.insert(snapshot_id);
     prune_old(profile, get_keep(profile), &protect);
@@ -889,7 +1001,7 @@ fn unstage_entries(moved: &[(PathBuf, PathBuf)]) -> Vec<String> {
     let mut failed = Vec::new();
     for (original, staged) in moved {
         remove_entry(original);
-        if fs::rename(staged, original).is_err() {
+        if move_path(staged, original).is_err() {
             failed.push(
                 original
                     .file_name()
@@ -919,7 +1031,7 @@ fn carry_excluded_entries(staged: &Path, skills: &Path) -> Vec<String> {
             if carried {
                 let dest = skills.join(&rel_path);
                 let parent_ok = dest.parent().is_some_and(Path::is_dir);
-                if parent_ok && !dest.exists() && fs::rename(entry.path(), &dest).is_err() {
+                if parent_ok && !dest.exists() && move_path(&entry.path(), &dest).is_err() {
                     failed.push(rel_path.to_string_lossy().replace('\\', "/"));
                 }
                 continue;
@@ -954,7 +1066,7 @@ fn retain_staging(
         suffix += 1;
     }
     let mut note = String::new();
-    if fs::rename(staged, &kept).is_err() {
+    if move_path(staged, &kept).is_err() {
         note = format!(
             " (rename failed; move it before the next curator run or it will be pruned: {})",
             staged.display()
@@ -1040,7 +1152,7 @@ pub fn rollback(profile: &Path, backup_id: Option<&str>) -> (bool, String, Optio
             }
             let original = entry.path();
             let staged_path = staged.join(&name);
-            if let Err(error) = fs::rename(&original, &staged_path) {
+            if let Err(error) = move_path(&original, &staged_path) {
                 let unrestored = unstage_entries(&moved);
                 if !unrestored.is_empty() {
                     return retain_staging(
@@ -1104,6 +1216,7 @@ pub fn rollback(profile: &Path, backup_id: Option<&str>) -> (bool, String, Optio
             write_error = Some(error.to_string());
             break;
         }
+        sync_file(&destination);
     }
     if let Some(error) = write_error {
         let keep: BTreeSet<String> = EXCLUDE_TOP_LEVEL
@@ -1142,6 +1255,7 @@ pub fn rollback(profile: &Path, backup_id: Option<&str>) -> (bool, String, Optio
         );
     }
     let _ = fs::remove_dir_all(&staged);
+    sync_dir(&skills);
     let cron_report = restore_cron_skill_links(profile, &target);
     let message = [
         format!("restored from snapshot {target_id}"),
@@ -1402,5 +1516,46 @@ mod tests {
         assert!(!ok);
         assert!(message.contains("refusing"), "{message}");
         assert!(!skills2.join("evil").exists());
+    }
+
+    #[test]
+    fn cross_device_move_falls_back_to_copy_then_remove_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("nested/SKILL.md"), "body\n").unwrap();
+        let dest = dir.path().join("moved/source");
+        let cross_fail =
+            |_: &Path, _: &Path| std::io::Result::Err(std::io::Error::from_raw_os_error(18));
+        let cross_device = |error: &std::io::Error| error.raw_os_error() == Some(18);
+        move_path_with(&source, &dest, &cross_fail, &cross_device).unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("nested/SKILL.md")).unwrap(),
+            "body\n"
+        );
+
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "data").unwrap();
+        let dest_plain = dir.path().join("plain-moved.txt");
+        move_path(&plain, &dest_plain).unwrap();
+        assert!(!plain.exists());
+        assert_eq!(std::fs::read_to_string(&dest_plain).unwrap(), "data");
+
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("file.txt"), "keep").unwrap();
+        let dest_blocked = dir.path().join("never");
+        let denied = |_: &Path, _: &Path| {
+            std::io::Result::Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nope",
+            ))
+        };
+        let error = move_path_with(&blocked, &dest_blocked, &denied, &is_cross_device)
+            .expect_err("non cross-device rename failure is surfaced");
+        assert!(error.contains("nope"), "{error}");
+        assert!(blocked.join("file.txt").is_file());
+        assert!(!dest_blocked.exists());
     }
 }

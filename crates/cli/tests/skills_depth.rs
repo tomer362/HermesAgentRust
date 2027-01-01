@@ -403,3 +403,73 @@ fn publish_scans_locally_and_reports_validation_and_unsupported_targets() {
         stdout(&clawhub)
     );
 }
+
+#[test]
+fn config_category_flags_toggle_groups_and_unknown_category_fails() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    write_skill(&profile.join("skills"), "ops/alpha", "alpha", "Alpha body.");
+    write_skill(&profile.join("skills"), "ops/beta", "beta", "Beta body.");
+    write_skill(
+        &profile.join("skills"),
+        "misc/gamma",
+        "gamma",
+        "Gamma body.",
+    );
+    write_skill(
+        &profile.join("skills"),
+        "ops/hermes-agent",
+        "hermes-agent",
+        "Guide.",
+    );
+    let disabled = cli(&state, &["skills", "config", "--disable-category", "ops"]);
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    assert!(
+        stdout(&disabled).contains("Saved:"),
+        "{}",
+        stdout(&disabled)
+    );
+    let rows: Value =
+        serde_json::from_slice(&cli(&state, &["skills", "config", "--json"]).stdout).unwrap();
+    let enabled = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()["enabled"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!enabled("alpha"));
+    assert!(!enabled("beta"));
+    assert!(enabled("gamma"));
+    assert!(enabled("hermes-agent"));
+
+    let enabled_category = cli(&state, &["skills", "config", "--enable-category", "ops"]);
+    assert!(
+        enabled_category.status.success(),
+        "{}",
+        stderr(&enabled_category)
+    );
+    let rows: Value =
+        serde_json::from_slice(&cli(&state, &["skills", "config", "--json"]).stdout).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["enabled"] == true),
+        "{rows}"
+    );
+
+    let unknown = cli(
+        &state,
+        &["skills", "config", "--disable-category", "missing"],
+    );
+    assert!(!unknown.status.success());
+    let text = format!("{}{}", stdout(&unknown), stderr(&unknown));
+    assert!(
+        text.contains("no skills found in category 'missing'"),
+        "{text}"
+    );
+}

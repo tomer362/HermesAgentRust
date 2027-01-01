@@ -7,6 +7,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -990,8 +991,8 @@ pub fn set_paused(profile: &Path, paused: bool) -> i32 {
 pub async fn run(
     profile: &Path,
     dry_run: bool,
-    _synchronous: bool,
-    _background: bool,
+    synchronous: bool,
+    background: bool,
     consolidate: bool,
 ) -> i32 {
     if !hermes_tools::curator::is_enabled(profile) {
@@ -1026,8 +1027,21 @@ pub async fn run(
         dry_run,
         consolidate: if consolidate { Some(true) } else { None },
     };
-    let runner = hermes_tools::curator_runner::AuxiliaryCuratorRunner::new(profile);
-    let result = hermes_tools::curator::run_curator_review(profile, &options, Some(&runner));
+    let use_background = background && !synchronous;
+    let result = if use_background {
+        let runner: Arc<dyn hermes_tools::curator::CuratorReviewRunner> = Arc::new(
+            hermes_tools::curator_runner::AuxiliaryCuratorRunner::new(profile),
+        );
+        hermes_tools::curator::run_curator_review_background(
+            profile,
+            &options,
+            Some(runner),
+            &hermes_tools::curator::ThreadCuratorSpawner,
+        )
+    } else {
+        let runner = hermes_tools::curator_runner::AuxiliaryCuratorRunner::new(profile);
+        hermes_tools::curator::run_curator_review(profile, &options, Some(&runner))
+    };
     if let Some(snapshot) = &result.snapshot {
         println!("curator: snapshot created at {}", snapshot.display());
     }
@@ -1048,13 +1062,24 @@ pub async fn run(
             auto.get("reactivated").and_then(Value::as_i64).unwrap_or(0)
         );
     }
-    for line in result.final_summary.lines() {
-        println!("curator: {line}");
+    if result.background {
+        println!("curator: llm pass running in background — check `hermes curator status` later");
+        if dry_run {
+            println!(
+                "dry-run: no changes applied. When the report lands, read it with `hermes curator status` and run `hermes curator run` (no flag) to apply."
+            );
+        }
+    } else {
+        for line in result.final_summary.lines() {
+            println!("curator: {line}");
+        }
+        if let Some(report_dir) = &result.report_dir {
+            println!("curator: report written to {}", report_dir.display());
+        }
     }
-    if let Some(report_dir) = &result.report_dir {
-        println!("curator: report written to {}", report_dir.display());
-    }
-    if let Some(host) = &plugin_host {
+    if let Some(host) = &plugin_host
+        && !result.background
+    {
         crate::plugin_lifecycle::notify_post_curator_run(
             host,
             result.report_dir.as_deref(),

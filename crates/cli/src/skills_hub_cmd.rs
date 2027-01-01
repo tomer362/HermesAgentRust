@@ -1029,9 +1029,53 @@ pub fn browse(profile: &Path, page: usize, size: usize, source: &str) -> Result<
     Ok(())
 }
 
+type PublishPrompt<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+/// Prompt for a GitHub token when the ambient credential chain is anonymous. Returns the
+/// authenticated resolver, or `None` when the user skipped/never had an interactive prompt.
+fn prompt_publish_auth(
+    profile: &Path,
+    auth: skills_hub::github_auth::GitHubAuth,
+    prompt: Option<&mut PublishPrompt<'_>>,
+) -> Option<skills_hub::github_auth::GitHubAuth> {
+    if auth.auth_method() != "anonymous" {
+        return Some(auth);
+    }
+    let prompt = prompt?;
+    let token = prompt("GitHub token (leave blank to cancel)")?;
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let _ = hermes_config::env_file::set_env_value(profile, "GITHUB_TOKEN", token);
+    Some(auth.with_pat_token(Some(token.to_owned())))
+}
+
 /// `hermes skills publish <path> [--to github] [--repo owner/repo]` — scan locally with Skills
 /// Guard, then publish through the injectable GitHub seam (or report ClawHub manual submission).
+/// Interactive TTY sessions prompt for a GitHub token when the env/`gh`/App chain is anonymous;
+/// non-interactive runs keep the existing error hint and never block on stdin.
 pub fn publish(profile: &Path, skill_path: &str, target: &str, repo: &str) -> Result<()> {
+    let interactive = crate::skills_secret_prompt::is_interactive_stdin();
+    let mut prompt = |message: &str| {
+        interactive
+            .then(|| crate::skills_secret_prompt::prompt_secret_value(message, None))
+            .flatten()
+    };
+    publish_with_prompt(profile, skill_path, target, repo, Some(&mut prompt))
+}
+
+/// `publish` with an injectable credential prompt seam (tests pass a scripted closure).
+pub fn publish_with_prompt<F>(
+    profile: &Path,
+    skill_path: &str,
+    target: &str,
+    repo: &str,
+    mut prompt: Option<&mut F>,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let preview = match skills_hub::publish::preview_publish(profile, skill_path) {
         Ok(preview) => preview,
         Err(error) => {
@@ -1066,13 +1110,16 @@ pub fn publish(profile: &Path, skill_path: &str, target: &str, repo: &str) -> Re
     let auth = skills_hub::github_auth::GitHubAuth::new(client.clone())
         .with_app_api_base(&settings.api_base)
         .with_pat_token(settings.github_token.clone());
-    if auth.auth_method() == "anonymous" {
+    let prompt_ref: Option<&mut PublishPrompt<'_>> = prompt
+        .as_mut()
+        .map(|closure| closure as &mut PublishPrompt<'_>);
+    let Some(auth) = prompt_publish_auth(profile, auth, prompt_ref) else {
         println!(
             "Error: GitHub authentication required.\nSet GITHUB_TOKEN in {}/.env or run 'gh auth login'.",
             profile.display()
         );
         return Ok(());
-    }
+    };
     println!("Publishing '{}' to {repo}...", preview.name);
     match skills_hub::publish::publish_prepared(
         profile, &preview, target, repo, &settings, &client, &auth,
@@ -1236,4 +1283,68 @@ pub fn repair_official(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use hermes_tools::skills_hub::github_auth::GitHubAuth;
+    use hermes_tools::skills_hub::http::{HttpClient, HttpRequest, HttpResponse, HubClient};
+
+    struct NoHttp;
+
+    impl HttpClient for NoHttp {
+        fn get(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    fn anonymous_auth() -> GitHubAuth {
+        GitHubAuth::anonymous(HubClient::new(Arc::new(NoHttp)))
+    }
+
+    #[test]
+    fn publish_prompt_captures_github_token_persists_and_authenticates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        let mut prompts = Vec::new();
+        let mut answer = |message: &str| {
+            prompts.push(message.to_owned());
+            Some("  tok-from-prompt  ".to_owned())
+        };
+        let auth = prompt_publish_auth(profile, anonymous_auth(), Some(&mut answer))
+            .expect("prompt supplies credentials");
+        assert_ne!(auth.auth_method(), "anonymous");
+        assert!(
+            auth.headers("application/vnd.github+json")
+                .get("Authorization")
+                .is_some_and(|value| value.contains("tok-from-prompt")),
+            "{:?}",
+            auth.headers("application/vnd.github+json")
+        );
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("GitHub token"), "{:?}", prompts);
+        let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+        assert!(
+            env_text.contains("GITHUB_TOKEN=tok-from-prompt"),
+            "{env_text}"
+        );
+    }
+
+    #[test]
+    fn publish_prompt_blank_cancel_or_noninteractive_falls_back_to_error() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        let mut blank = |_message: &str| Some("   ".to_owned());
+        assert!(prompt_publish_auth(profile, anonymous_auth(), Some(&mut blank)).is_none());
+        let mut eof = |_message: &str| None;
+        assert!(prompt_publish_auth(profile, anonymous_auth(), Some(&mut eof)).is_none());
+        assert!(prompt_publish_auth(profile, anonymous_auth(), None).is_none());
+        assert!(!profile.join(".env").exists());
+        // An already-authenticated resolver never prompts.
+        let authenticated = anonymous_auth().with_pat_token(Some("existing".to_owned()));
+        assert!(prompt_publish_auth(profile, authenticated, None).is_some());
+    }
 }

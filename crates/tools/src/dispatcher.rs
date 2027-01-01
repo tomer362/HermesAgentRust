@@ -626,6 +626,10 @@ pub struct Tools {
     turn_hooks: Option<Arc<dyn TurnHooks>>,
     /// Transparent filesystem checkpoint manager (not a model-facing tool).
     checkpoint_manager: Option<Arc<crate::checkpoints::CheckpointManager>>,
+    /// Session/workspace project root pinned for project-local skill discovery.
+    project_cwd: Option<PathBuf>,
+    /// Secret-prompt callback attached to the skills tools (interactive surfaces only).
+    skill_secret_capture: Option<crate::skills_readiness::SecretCapture>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -698,6 +702,8 @@ impl Tools {
             tool_search: None,
             turn_hooks: None,
             checkpoint_manager: None,
+            project_cwd: None,
+            skill_secret_capture: None,
         };
         tools.refresh_media_seams();
         tools
@@ -1510,6 +1516,55 @@ impl Tools {
             self.tools.push(Tool::Plugin(Arc::new(tool)));
         }
         self
+    }
+
+    /// Pin the working directory used for trusted project-local skill discovery (session
+    /// workspace for gateway/RPC/CLI turns). Rebuilds the skills tools in place.
+    pub fn with_project_cwd(mut self, cwd: Option<PathBuf>) -> Self {
+        let cwd = cwd.filter(|path| !path.as_os_str().is_empty());
+        for tool in &mut self.tools {
+            match tool {
+                Tool::SkillsList(current) | Tool::SkillView(current) => {
+                    let updated = current.as_ref().clone().with_project_cwd(cwd.clone());
+                    *current = Arc::new(updated);
+                }
+                _ => {}
+            }
+        }
+        self.project_cwd = cwd;
+        self
+    }
+
+    /// Current project-local skill discovery working directory, when pinned.
+    pub fn project_cwd(&self) -> Option<&Path> {
+        self.project_cwd.as_deref()
+    }
+
+    /// Attach a secret-prompt callback to the skills tools (`skill_view` readiness). Headless
+    /// surfaces leave this unset so missing secrets stay fail-closed (`setup_needed`).
+    pub fn with_skill_secret_capture(
+        mut self,
+        capture: crate::skills_readiness::SecretCapture,
+    ) -> Self {
+        for tool in &mut self.tools {
+            match tool {
+                Tool::SkillsList(current) | Tool::SkillView(current) => {
+                    let updated = current
+                        .as_ref()
+                        .clone()
+                        .with_secret_capture(Arc::clone(&capture));
+                    *current = Arc::new(updated);
+                }
+                _ => {}
+            }
+        }
+        self.skill_secret_capture = Some(capture);
+        self
+    }
+
+    /// The attached secret-prompt callback, if any (propagated to delegated children).
+    pub fn skill_secret_capture(&self) -> Option<crate::skills_readiness::SecretCapture> {
+        self.skill_secret_capture.clone()
     }
 
     /// Attach read-only skills registered by the plugin host to the skills tools.
@@ -3010,5 +3065,101 @@ mod tests {
         let persisted = outcome.persist.expect("missing pin persists");
         assert_eq!(persisted["version"], TOOL_PIN_VERSION);
         assert_eq!(persisted["tools"], json!(fresh));
+    }
+
+    #[tokio::test]
+    async fn tools_pin_project_cwd_and_forward_secret_capture_to_skill_views() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let repo = temporary.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(profile.join("skills/demo")).unwrap();
+        std::fs::write(
+            profile.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: profile\n---\nProfile body.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".hermes/skills/demo")).unwrap();
+        std::fs::write(
+            repo.join(".hermes/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: project\n---\nProject body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!(
+                "skills:\n  trusted_project_dirs:\n    - {}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let view_call = |name: &str| hermes_contracts::ToolCall {
+            id: "view".to_owned(),
+            name: "skill_view".to_owned(),
+            arguments: json!({"name": name}),
+        };
+        let tools = Tools::new(false, &[Toolset::SKILLS], None, &profile)
+            .with_project_cwd(Some(repo.clone()));
+        assert_eq!(tools.project_cwd(), Some(repo.as_path()));
+        let rendered = tools.invoke(&view_call("demo"), &[]).await.unwrap();
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["description"], "project", "{rendered}");
+        assert!(
+            parsed["content"]
+                .as_str()
+                .unwrap()
+                .contains("Project body."),
+            "{rendered}"
+        );
+
+        // Headless tools have no capture callback: missing secrets stay fail-closed.
+        std::fs::create_dir_all(profile.join("skills/setup-demo")).unwrap();
+        std::fs::write(
+            profile.join("skills/setup-demo/SKILL.md"),
+            "---\nname: setup-demo\ndescription: setup\nrequired_environment_variables:\n  - name: RDM_TOOLS_CWD_SECRET\n    prompt: Setup key\n---\nBody.\n",
+        )
+        .unwrap();
+        let headless = Tools::new(false, &[Toolset::SKILLS], None, &profile);
+        let missing: Value = serde_json::from_str(
+            &headless
+                .invoke(&view_call("setup-demo"), &[])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(missing["setup_needed"], true);
+        assert_eq!(
+            missing["missing_required_environment_variables"],
+            json!(["RDM_TOOLS_CWD_SECRET"])
+        );
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&prompts);
+        let capture =
+            crate::skills_readiness::secret_capture_with_prompt(&profile, move |request| {
+                sink.lock().unwrap().push(request.name.clone());
+                Some("captured-secret".to_owned())
+            });
+        let interactive = Tools::new(false, &[Toolset::SKILLS], None, &profile)
+            .with_skill_secret_capture(capture);
+        assert!(interactive.skill_secret_capture().is_some());
+        let ready: Value = serde_json::from_str(
+            &interactive
+                .invoke(&view_call("setup-demo"), &[])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ready["setup_needed"], false, "{ready}");
+        assert_eq!(ready["readiness_status"], "available");
+        assert_eq!(
+            *prompts.lock().unwrap(),
+            vec!["RDM_TOOLS_CWD_SECRET".to_owned()]
+        );
+        let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+        assert!(
+            env_text.contains("RDM_TOOLS_CWD_SECRET=captured-secret"),
+            "{env_text}"
+        );
     }
 }

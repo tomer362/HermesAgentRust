@@ -26,7 +26,7 @@ ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-std"] }
+tokio = { workspace = true, features = ["io-std", "rt-multi-thread"] }
 tokio-tungstenite = "0.30"
 tokio-util.workspace = true
 uuid.workspace = true

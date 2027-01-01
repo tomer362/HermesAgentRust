@@ -96,6 +96,66 @@ pub trait PromptClient: Send + Sync {
     }
 }
 
+const SECRET_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bridge the interactive prompt client's `secret` server→client request into the synchronous
+/// [`hermes_tools::skills_readiness::SecretCapture`] callback: prompt with the request metadata,
+/// persist a non-empty answer to the profile `.env`, and fail closed on any unavailable/non-
+/// interactive surface. Multi-thread runtime workers keep serving the client request while the
+/// callback waits on a bounded helper runtime; current-thread runtimes skip (headless behavior).
+fn prompt_secret_capture(
+    profile: &Path,
+    prompt: Arc<dyn PromptClient>,
+) -> hermes_tools::skills_readiness::SecretCapture {
+    let profile = profile.to_path_buf();
+    Arc::new(move |request| {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return hermes_tools::skills_readiness::SecretCaptureResponse::skipped();
+        };
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return hermes_tools::skills_readiness::SecretCaptureResponse::skipped();
+        }
+        let prompt = Arc::clone(&prompt);
+        let params = json!({
+            "env_var": request.name,
+            "prompt": request.prompt,
+            "metadata": {
+                "skill_name": request.skill_name,
+                "help": request.help,
+                "required_for": request.required_for,
+            },
+        });
+        let answer = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return None;
+                    };
+                    runtime.block_on(prompt.prompt_value("secret", params, SECRET_PROMPT_TIMEOUT))
+                })
+                .join()
+                .ok()
+                .flatten()
+        });
+        let Some(value) = answer
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            return hermes_tools::skills_readiness::SecretCaptureResponse::skipped();
+        };
+        match hermes_config::env_file::set_env_value(&profile, &request.name, &value) {
+            Ok(()) => hermes_tools::skills_readiness::SecretCaptureResponse::stored(),
+            Err(_) => hermes_tools::skills_readiness::SecretCaptureResponse {
+                success: false,
+                skipped: false,
+            },
+        }
+    })
+}
+
 /// One staged local attachment passed to the native backend for prompt admission metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnAttachment {
@@ -1144,13 +1204,15 @@ impl ProfileBackend {
             .processes
             .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
         let plugin_runtime = self.hook_runtime().await;
-        let mut tools = plugin_runtime
-            .attach_tools(
-                &self.platform,
-                Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
-                    .with_mcp_tools(mcp.tools),
-            )
-            .await;
+        let project_cwd = (!request.cwd.trim().is_empty()).then(|| PathBuf::from(&request.cwd));
+        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
+            .with_project_cwd(project_cwd)
+            .with_mcp_tools(mcp.tools);
+        if let Some(prompt) = request.prompts.as_ref() {
+            tools =
+                tools.with_skill_secret_capture(prompt_secret_capture(&root, Arc::clone(prompt)));
+        }
+        let mut tools = plugin_runtime.attach_tools(&self.platform, tools).await;
         if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
             &root,
             &raw_config,
@@ -1710,5 +1772,183 @@ def register(ctx):
         };
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
         assert_eq!(prepared.model.service_tier(), None);
+    }
+
+    struct SecretPrompt {
+        answer: Option<String>,
+        calls: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait]
+    impl PromptClient for SecretPrompt {
+        async fn approval(
+            &self,
+            _session: &SessionId,
+            _request: &ApprovalRequest<'_>,
+            _timeout: Duration,
+        ) -> PromptChoice {
+            PromptChoice::Unavailable
+        }
+
+        async fn clarify(
+            &self,
+            _questions: &[ClarifyQuestion],
+            _timeout: Option<Duration>,
+        ) -> ClarifyReply {
+            ClarifyReply {
+                answers: std::collections::HashMap::new(),
+                outcome: "undelivered".to_owned(),
+                notice: None,
+            }
+        }
+
+        async fn prompt_value(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            _timeout: Duration,
+        ) -> Option<String> {
+            assert_eq!(method, "secret");
+            self.calls.lock().unwrap().push(params);
+            self.answer.clone()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_secret_capture_requests_secret_persists_and_skips_empty() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt: Arc<dyn PromptClient> = Arc::new(SecretPrompt {
+            answer: Some("  sk-secret  ".to_owned()),
+            calls: Arc::clone(&calls),
+        });
+        let capture = super::prompt_secret_capture(profile, prompt);
+        let request = hermes_tools::skills_readiness::SecretCaptureRequest {
+            skill_name: "demo".to_owned(),
+            name: "RPC_SECRET_KEY".to_owned(),
+            prompt: "Paste key".to_owned(),
+            help: Some("Get one".to_owned()),
+            required_for: None,
+        };
+        assert_eq!(
+            capture(&request),
+            hermes_tools::skills_readiness::SecretCaptureResponse::stored()
+        );
+        let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+        assert!(env_text.contains("RPC_SECRET_KEY=sk-secret"), "{env_text}");
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["env_var"], "RPC_SECRET_KEY");
+        assert_eq!(recorded[0]["prompt"], "Paste key");
+        assert_eq!(recorded[0]["metadata"]["skill_name"], "demo");
+        assert_eq!(recorded[0]["metadata"]["help"], "Get one");
+
+        let empty_prompt: Arc<dyn PromptClient> = Arc::new(SecretPrompt {
+            answer: None,
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let empty_capture = super::prompt_secret_capture(profile, empty_prompt);
+        assert_eq!(
+            empty_capture(&request),
+            hermes_tools::skills_readiness::SecretCaptureResponse::skipped()
+        );
+    }
+
+    #[test]
+    fn prompt_secret_capture_fails_closed_without_a_multi_thread_runtime() {
+        let temporary = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt: Arc<dyn PromptClient> = Arc::new(SecretPrompt {
+            answer: Some("never".to_owned()),
+            calls: Arc::clone(&calls),
+        });
+        let capture = super::prompt_secret_capture(temporary.path(), prompt);
+        let request = hermes_tools::skills_readiness::SecretCaptureRequest {
+            skill_name: "demo".to_owned(),
+            name: "RPC_HEADLESS_KEY".to_owned(),
+            prompt: "Paste key".to_owned(),
+            help: None,
+            required_for: None,
+        };
+        assert_eq!(
+            capture(&request),
+            hermes_tools::skills_readiness::SecretCaptureResponse::skipped()
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!temporary.path().join(".env").exists());
+    }
+
+    #[tokio::test]
+    async fn prepare_pins_project_skill_discovery_to_request_cwd() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        let repo = temporary.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("skills/demo")).unwrap();
+        std::fs::write(
+            root.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: profile\n---\nProfile body.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".hermes/skills/demo")).unwrap();
+        std::fs::write(
+            repo.join(".hermes/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: project\n---\nProject body.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            format!(
+                "model:\n  provider: openai\n  default: gpt-6.1-sol\n  base_url: https://api.openai.com/v1\nplatform_toolsets:\n  tui: [skills]\nskills:\n  trusted_project_dirs:\n    - {}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let backend = ProfileBackend::new(root.clone()).with_platform("tui");
+        let request = TurnRunRequest {
+            session_id: SessionId::new_interactive(),
+            cwd: repo.display().to_string(),
+            source: "tui".to_owned(),
+            title: None,
+            text: "hello".to_owned(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            service_tier: None,
+            steer: SteerQueue::default(),
+            prompts: None,
+            mcp_servers: Vec::new(),
+            attachments: Vec::new(),
+            edit_approval: None,
+        };
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert_eq!(prepared.tools.project_cwd(), Some(repo.as_path()));
+        let rendered = prepared
+            .tools
+            .invoke(
+                &hermes_contracts::ToolCall {
+                    id: "view".to_owned(),
+                    name: "skill_view".to_owned(),
+                    arguments: serde_json::json!({"name": "demo"}),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["description"], "project", "{rendered}");
+        assert!(
+            parsed["content"]
+                .as_str()
+                .unwrap()
+                .contains("Project body."),
+            "{rendered}"
+        );
+        if let Some(host) = prepared._plugin_host {
+            host.shutdown().await;
+        }
     }
 }
