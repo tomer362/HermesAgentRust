@@ -97,7 +97,7 @@ pub fn foreign_db_holder_pids_with_proc(proc_root: &Path, db_path: &Path) -> Opt
     scan_proc_holder_pids(proc_root, db_path, std::process::id())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

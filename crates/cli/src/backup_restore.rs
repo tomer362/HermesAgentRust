@@ -2695,6 +2695,7 @@ mod tests {
         assert!(!root.join("state.db").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn quick_restore_refuses_deleted_but_held_database_before_any_write() {
         let temporary = tempfile::tempdir().unwrap();
@@ -2712,14 +2713,11 @@ mod tests {
         let proc_root = temporary.path().join("proc");
         let fd_dir = proc_root.join("4242").join("fd");
         fs::create_dir_all(&fd_dir).unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(
             format!("{} (deleted)", root.join("state.db").display()),
             fd_dir.join("0"),
         )
         .unwrap();
-        #[cfg(not(unix))]
-        return;
         let error =
             restore_quick_snapshot_with_proc(&root, "20260101-000000-pre-update", Some(&proc_root))
                 .unwrap_err();

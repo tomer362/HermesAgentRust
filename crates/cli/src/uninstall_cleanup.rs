@@ -317,6 +317,7 @@ fn is_windows_reparse_dir(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[allow(clippy::permissions_set_readonly_false)] // Windows readonly bit clearing; Unix uses chmod above.
 fn clear_readonly_tree(path: &Path) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
