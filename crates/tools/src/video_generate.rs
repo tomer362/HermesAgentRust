@@ -988,6 +988,14 @@ impl VideoGenerate {
                     .collect::<Vec<_>>()
             );
         }
+        if let Some(options) = crate::image_external::xai_storage_options(
+            &self.profile,
+            "video_gen",
+            "hermes-xai-video",
+            "mp4",
+        ) {
+            payload["storage_options"] = options;
+        }
         let client = http_client(60, Duration::from_secs(120))?;
         let (status, bytes) = post_json(
             &client,
@@ -1096,7 +1104,7 @@ impl VideoGenerate {
         {
             video_ref = path.display().to_string();
         }
-        Ok(json!({
+        let mut value = json!({
             "success": true,
             "video": video_ref,
             "model": body.get("model").and_then(Value::as_str).unwrap_or(&model),
@@ -1106,8 +1114,37 @@ impl VideoGenerate {
             "duration": video.get("duration").and_then(Value::as_i64).unwrap_or(duration),
             "provider": "xai",
             "request_id": request_id,
-            "operation": "generate"
-        }))
+            "operation": "generate",
+            "storage_enabled": config.xai.storage.enabled
+        });
+        if let Some(stored) = stored_public {
+            value["public_url"] = json!(stored);
+            if temporary.is_some_and(|temp| temp != stored) {
+                value["temporary_url"] = json!(temporary);
+            }
+        }
+        if let Some(file_output) = video.get("file_output") {
+            for key in [
+                "filename",
+                "expires_at",
+                "public_url_expires_at",
+                "public_url_error",
+                "storage_error",
+            ] {
+                if let Some(field) = file_output.get(key)
+                    && !field.is_null()
+                {
+                    value[key] = field.clone();
+                }
+            }
+        }
+        if let Some(usage) = body.get("usage")
+            && !usage.is_null()
+        {
+            value["usage"] = usage.clone();
+        }
+        media::redact_value(&mut value);
+        Ok(value)
     }
 
     #[allow(clippy::too_many_arguments)]
