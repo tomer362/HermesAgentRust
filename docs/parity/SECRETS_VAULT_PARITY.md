@@ -233,6 +233,46 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   [--source NAME] [--apply] [--json]` previews/applies enabled sources (names/statuses only, never
   values); `hermes secrets resolve` hydrates profile sources for `${VAR}` and resolves direct
   `${bws:KEY}` / `${op:ENV}` / `${command:KEY}` references fail-closed.
+- Pinned `bws` acquisition (`crates/config/src/secret_sources/bws_install.rs`): upstream
+  `pm/security_packages.py` + `pm/lock.json` pin `bws-v2.0.0` per target (darwin universal,
+  linux x64/arm64 musl, Windows x64/arm64) with URL + SHA-256; `BwsDownloader`,
+  `BwsArchiveExtractor` and `CommandRunner` seams are injectable. The built-in downloader runs a
+  bounded HTTPS `curl` fetch through the shared runner (no new HTTP dependency); the ZIP reader
+  accepts stored/deflated entries only, caps decompressed size, verifies CRC, and rejects
+  encrypted/zip64, symlink and path-traversal entries. Install verifies the archive digest before
+  extraction, atomically writes `<profile>/tools/bws/<version>/<target>/<bws|bws.exe>` (`0755`)
+  and probes `--version`; binary lookup is explicit path → PATH → managed copy.
+  `BitwardenSource::fetch` honors `auto_install` (default true) by installing the pinned copy on a
+  miss and fails safely with `BinaryMissing` when installation is disabled or fails.
+  `hermes secrets bitwarden install [--force]` reports an existing binary without `force` and
+  installs/repairs through the CLI downloader seam (`HERMES_PLUGIN_DOWNLOAD_MAP`/archive dir/local
+  path/bounded HTTPS); wrong checksums leave the profile tool store untouched.
+- Interactive prompt/wizard seam (`crates/cli/src/secret_prompt.rs`): port of upstream
+  `hermes_cli/secret_prompt.py` and the `_secrets_common.py` prompt helpers. The masked char
+  collector (backspace, Enter, Ctrl-C interrupt, EOF, ESC ignored, mask feedback) and POSIX key
+  reader (CSI/SS3/console function-key sequences folded to one ESC; lone ESC keeps following
+  text) are pure/injectable; `SecretPrompt`/`TerminalPrompt` provide the interactive surface
+  (`rustix::termios` raw mode on Unix, line fallback elsewhere). `secrets_cmd::run_with_seams`
+  threads prompt/runner/installer seams through the CLI. On a TTY, `secrets bitwarden setup`
+  prompts for a masked token, Bitwarden region (US/EU/self-hosted menu, Enter keeps existing),
+  project picker from `bws project list`, auto-installs `bws` when absent, and test-fetches before
+  persisting so a failed fetch never replaces the working `.env` token; `secrets bitwarden token`
+  and `secrets onepassword token` prompt masked when the flag is omitted. Non-TTY invocations keep
+  the fail-closed flag-required errors (`No TTY — pass the token with --…` / missing setup flags).
+- Startup status/provenance formatting (`secret_sources/mod.rs`): `applied_source_for(root, var)`,
+  `format_secret_source_suffix` (`" (from Bitwarden)"` / registry label / raw source name; empty
+  for `.env`/shell) and value-free `format_startup_report` lines (per-source applied counts,
+  errors, remediation hints, warnings, conflicts). Gateway boot logs the status lines to each
+  profile's `gateway.log` (redacted sink).
+- Multiplex profile-tree reconciliation (`secret_sources/mod.rs`, `lifecycle.rs`): every hydrated
+  profile now records source ownership (including the single-source sync priority source) for
+  metadata-only provenance. `reconcile_profile_tree_secret_sources` + `reconcile_profile_tree_builtin`
+  hydrate the served profile, the default root (when it is a sibling) and every named sibling
+  profile under `profiles/` with isolated per-profile overlays/redaction scopes, and revoke any
+  tracked profile removed from that tree (overlay, redaction origin and bookkeeping together,
+  returning value-free revoked names/profiles). Gateway startup (`GatewayState::from_environment`)
+  uses the tree reconciliation before reading `API_SERVER_KEY` and logs value-free revocation
+  counts. CLI/doctor/MCP paths share the same bookkeeping.
 - Doctor (`◆ Secrets & Vault`) applies enabled sources once and reports per-source applied/skipped
   counts, failures with `ErrorKind`, remediation hints, conflict warnings, and malformed `secrets:`
   sections without printing values.
@@ -250,6 +290,21 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   overlay/config resolution/redaction classification.
 - `crates/cli/tests/secret_sources_cli.rs`: command-source selectors/sync/resolve/doctor/no-leak
   behavior, failing Bitwarden source diagnostics and fail-closed `${bws:...}` resolution.
+- `crates/config/src/secret_sources/bws_install.rs`: pinned artifact matrix/target mapping,
+  stored/deflated ZIP extraction, limit/CRC/traversal/symlink/garbage rejection, checksum gate,
+  atomic executable install, warm-install probe, runner seam and download-map refusal of plain
+  HTTP; `bitwarden.rs` tests cover injected auto-install failure, disabled `auto_install` and
+  managed binary discovery; CLI `secrets_vault_cli.rs` covers deterministic install download
+  checksum rejection and non-TTY secret setup/token fail-closed behavior.
+- `crates/cli/src/secret_prompt.rs` and `crates/cli/src/secrets_cmd.rs`: masked collector
+  backspace/Enter/interrupt/EOF/ESC/mask feedback, POSIX CSI/SS3/console key folding, `select_index`
+  validation/blank/EOF, component-scoped interactive Bitwarden wizard with fake prompt/runner
+  (region/project selection, test fetch, failed fetch preserving the old token, masked token
+  prompts for both managers, non-TTY errors).
+- `crates/config/src/secret_sources/mod.rs` and `lifecycle.rs`: value-free startup report lines
+  (counts/hints/warnings/conflicts), `format_secret_source_suffix`, per-profile tree
+  reconciliation with sibling isolation, disabled-source revocation and removed-profile
+  revocation (overlay + redaction scope).
 - Existing `crates/config/src/vault/mod.rs`, `secret_refs.rs`, `crates/tools/src/mcp/tests.rs`,
   `crates/tools/src/redact/text.rs`, and `crates/cli/tests/secrets_vault_cli.rs` vault tests remain
   green.
@@ -337,26 +392,32 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   file access to `vault.key` can remove the marker; this matches upstream's "0600 files OK" local
   model but is not an OS-isolated secret service.
 - **External secret sources (remaining gaps)**: Bitwarden/1Password/command backends, apply
-  orchestrator, profile overlay/redaction integration, CLI selectors, doctor diagnostics and
-  bounded non-interactive `hermes secrets bitwarden|onepassword` status/setup/token/sync/disable/
-  set/remove flows are ported above. `secrets.bitwarden.encrypted_cache` is honored: with
+  orchestrator, profile overlay/redaction integration, CLI selectors, doctor diagnostics,
+  interactive TTY wizard/prompts, pinned `bws` install/auto-install, startup status/provenance
+  formatting and bounded non-interactive `hermes secrets bitwarden|onepassword` flows are ported
+  above. `secrets.bitwarden.encrypted_cache` is honored: with
   `enabled: true` fresh entries and the last-good outage cache are written to
   `bws_cache.enc.json` (HKDF-SHA256 key from the access token, ChaCha20-Poly1305 authenticated
   envelope with the serialized cache key as AAD; legacy plaintext `bws_cache.json` and `cache/`
   copies are removed unread), stale fallback is bounded by `max_stale_seconds` and only applies
   to network/timeout/rate-limit failures, and token rotation clears both plaintext and encrypted
   cache files. Per-profile hydration/reconciliation/revocation bookkeeping and gateway startup
-  hydration of the served profile are ported (above). Not ported: interactive TTY
-  wizards/prompts (non-interactive flags and existing env/token config are required), Bitwarden
-  `bws` auto-download/PM install (`install` only verifies/reports an existing binary), progress
-  startup status line provenance formatting, plugin-provided secret sources, and gateway
-  multiplex reconciliation/revocation for sibling profiles beyond the active/served profile
-  overlay.
-  The upstream backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable
-  runner seam is used for deterministic tests, with no direct HTTP secret-manager client.
-  `${bws:...}`/`${op:...}` placeholders in `config.yaml` remain verbatim during config expansion
-  (matching upstream startup env injection); direct external references resolve through
-  `hermes secrets resolve`.
+  tree reconciliation (served profile, default root and sibling profiles, with removal revocation)
+  are ported (above). Interactive prompts use the injectable `SecretPrompt` surface; the default
+  `TerminalPrompt` does raw masked input on Unix ttys and a visible line fallback on non-Unix
+  platforms (no Windows `msvcrt` raw-mode reader), and wizard/prompt tests inject the seam rather
+  than a PTY. `bws` acquisition installs only the pinned `bws-v2.0.0` archive into
+  `<profile>/tools/bws/<version>/<target>/` (not upstream's full multi-package PM store; no
+  Windows `vcruntime140.dll` staging), uses `curl`/the CLI download map for downloads (no HTTP
+  library in `hermes-config`), and has no periodic background refresh of sibling profiles after
+  gateway startup. Not ported: plugin-provided secret source hydration/fetch bridge (worker-side
+  `register_secret_source` descriptors exist, but they are not registered into the external
+  source registry or hydrated), and the Python PM extra/checksum-signature pipeline beyond the
+  pinned `bws` archive. The upstream backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the
+  injectable executable runner seam is used for deterministic tests, with no direct HTTP
+  secret-manager client. `${bws:...}`/`${op:...}` placeholders in `config.yaml` remain verbatim
+  during config expansion (matching upstream startup env injection); direct external references
+  resolve through `hermes secrets resolve`.
 - **Config reference scope**: upstream intentionally does not resolve `${vault:...}` inline in
   `config.yaml` (external sources inject env vars); this port adds inline `${vault:NAME}` /
   `${secret:NAME}` resolution as requested, while keeping env/external behavior compatible.
