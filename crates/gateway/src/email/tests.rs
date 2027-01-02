@@ -290,10 +290,20 @@ struct FakeMail {
     raw: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum FakeImapIdMode {
+    #[default]
+    Absent,
+    Accept,
+    Reject,
+}
+
 #[derive(Default)]
 struct FakeImap {
     mails: Mutex<Vec<FakeMail>>,
     seen: Mutex<HashSet<String>>,
+    commands: Mutex<Vec<String>>,
+    id_mode: Mutex<FakeImapIdMode>,
     fail_login: AtomicBool,
     fail_unseen: AtomicBool,
 }
@@ -325,7 +335,53 @@ async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
                     let tag = parts.next().unwrap_or("A0000").to_owned();
                     let command = parts.next().unwrap_or("").to_ascii_uppercase();
                     let rest = parts.next().unwrap_or("").to_owned();
+                    fake.commands.lock().unwrap().push(command.clone());
                     match command.as_str() {
+                        "CAPABILITY" => {
+                            let mode = *fake.id_mode.lock().unwrap();
+                            let caps = if mode == FakeImapIdMode::Absent {
+                                "IMAP4rev1"
+                            } else {
+                                "IMAP4rev1 ID"
+                            };
+                            let _ = write
+                                .write_all(
+                                    format!(
+                                        "* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "ID" => {
+                            let mode = *fake.id_mode.lock().unwrap();
+                            match mode {
+                                FakeImapIdMode::Accept => {
+                                    let _ = write
+                                        .write_all(
+                                            format!("* ID NIL\r\n{tag} OK ID completed\r\n")
+                                                .as_bytes(),
+                                        )
+                                        .await;
+                                }
+                                FakeImapIdMode::Reject => {
+                                    let _ = write
+                                        .write_all(format!("{tag} BAD ID rejected\r\n").as_bytes())
+                                        .await;
+                                }
+                                FakeImapIdMode::Absent => {
+                                    let _ = write
+                                        .write_all(
+                                            format!(
+                                                "{tag} BAD ID unsupported\r\n* BYE Unknown command.\r\n"
+                                            )
+                                            .as_bytes(),
+                                        )
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
                         "LOGIN" => {
                             if fake.fail_login.load(Ordering::Relaxed) {
                                 let _ = write
@@ -608,6 +664,11 @@ fn config(imap_port: u16, smtp_port: u16) -> EmailConfig {
         authserv_id: "mx.bot.test".to_owned(),
         max_message_length: MAX_MESSAGE_LENGTH,
         profile: None,
+        outbound_charset: OutboundCharset::Auto,
+        answers_unknown_senders: false,
+        reconnect_initial_secs: DEFAULT_RECONNECT_INITIAL_SECONDS,
+        reconnect_max_secs: DEFAULT_RECONNECT_MAX_SECONDS,
+        reconnect_attention_after_secs: DEFAULT_RECONNECT_ATTENTION_AFTER_SECONDS,
     }
 }
 
@@ -1040,7 +1101,7 @@ JVBERi0xLjQ=\r\n\
     assert_eq!(std::fs::read(&attachments[0].path).unwrap(), b"%PDF-1.4");
 
     // Outbound non-ASCII attachment filenames use RFC 2231 too.
-    let message = build_message(
+    let message = build_message_with_charset(
         "hermes@bot.test",
         "to@example.org",
         "s",
@@ -1049,6 +1110,7 @@ JVBERi0xLjQ=\r\n\
         "date",
         None,
         &[("文件.pdf".to_owned(), b"%PDF".to_vec())],
+        OutboundCharset::Utf8,
     );
     assert!(
         message.contains("filename*=utf-8''%E6%96%87%E4%BB%B6.pdf"),
@@ -1188,4 +1250,348 @@ async fn send_multiple_images_attaches_locals_links_urls_in_one_email() {
             .await;
     assert!(!empty.success);
     assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imap_id_negotiation_follows_capability_advertisement() {
+    for (mode, expect_id) in [
+        (FakeImapIdMode::Absent, false),
+        (FakeImapIdMode::Accept, true),
+        (FakeImapIdMode::Reject, true),
+    ] {
+        let imap = Arc::new(FakeImap::default());
+        *imap.id_mode.lock().unwrap() = mode;
+        let smtp = Arc::new(FakeSmtp::default());
+        let imap_port = serve_imap(imap.clone()).await;
+        let smtp_port = serve_smtp(smtp).await;
+        let platform = EmailPlatform::new(config(imap_port, smtp_port));
+        assert!(platform.connect().await.unwrap());
+        let commands = imap.commands.lock().unwrap().clone();
+        let position = |name: &str| commands.iter().position(|command| command == name);
+        let login = position("LOGIN").unwrap();
+        let select = position("SELECT").unwrap();
+        let uid = position("UID").unwrap();
+        assert!(login < select && select <= uid, "{commands:?}");
+        if expect_id {
+            let id = position("ID").expect("ID sent when advertised");
+            assert!(login < id && id < select, "{commands:?}");
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| command.as_str() == "ID")
+                    .count(),
+                1
+            );
+        } else {
+            assert!(
+                !commands.iter().any(|command| command == "ID"),
+                "{commands:?}"
+            );
+        }
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.as_str() == "CAPABILITY")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn outbound_charset_transcodes_cjk_to_gb18030_and_round_trips() {
+    let message = build_message_with_charset(
+        "hermes@bot.test",
+        "to@example.org",
+        "主题",
+        "你好世界",
+        "<m@bot.test>",
+        "date",
+        None,
+        &[],
+        OutboundCharset::Auto,
+    );
+    assert!(message.contains("charset=gb18030"), "{message}");
+    assert!(message.contains("Subject: =?gb18030?B?"), "{message}");
+    let (headers_raw, body_raw) = split_headers_body(message.as_bytes());
+    let headers = parse_headers(headers_raw);
+    assert_eq!(
+        decode_header_value(header_first(&headers, "subject")),
+        "主题"
+    );
+    assert_eq!(
+        extract_text_from_entity(&headers, body_raw).trim(),
+        "你好世界"
+    );
+
+    let utf8 = build_message_with_charset(
+        "hermes@bot.test",
+        "to@example.org",
+        "主题",
+        "你好世界",
+        "<m@bot.test>",
+        "date",
+        None,
+        &[],
+        OutboundCharset::Utf8,
+    );
+    assert!(utf8.contains("charset=utf-8"), "{utf8}");
+    let (headers_raw, body_raw) = split_headers_body(utf8.as_bytes());
+    let headers = parse_headers(headers_raw);
+    assert_eq!(
+        extract_text_from_entity(&headers, body_raw).trim(),
+        "你好世界"
+    );
+
+    // Emoji-only bodies stay UTF-8 under Auto (no CJK present); forcing GB18030 transcodes them
+    // losslessly through GB18030's four-byte ranges and round-trips.
+    let auto_emoji = build_message_with_charset(
+        "hermes@bot.test",
+        "to@example.org",
+        "emoji",
+        "hi 😀",
+        "<m@bot.test>",
+        "date",
+        None,
+        &[],
+        OutboundCharset::Auto,
+    );
+    assert!(auto_emoji.contains("charset=utf-8"), "{auto_emoji}");
+    let emoji = build_message_with_charset(
+        "hermes@bot.test",
+        "to@example.org",
+        "emoji",
+        "hi 😀",
+        "<m@bot.test>",
+        "date",
+        None,
+        &[],
+        OutboundCharset::Gb18030,
+    );
+    assert!(emoji.contains("charset=gb18030"), "{emoji}");
+    let (headers_raw, body_raw) = split_headers_body(emoji.as_bytes());
+    let headers = parse_headers(headers_raw);
+    assert_eq!(extract_text_from_entity(&headers, body_raw).trim(), "hi 😀");
+
+    assert_eq!(
+        OutboundCharset::parse("GBK", OutboundCharset::Auto),
+        OutboundCharset::Gb18030
+    );
+    assert_eq!(
+        OutboundCharset::parse("auto", OutboundCharset::Utf8),
+        OutboundCharset::Auto
+    );
+    let parsed = EmailConfig::from_extra(
+        &BTreeMap::from([("outbound_charset".to_owned(), json!("gb18030"))]),
+        &|_| None,
+    );
+    assert_eq!(parsed.outbound_charset, OutboundCharset::Gb18030);
+
+    let reconnect = EmailConfig::from_extra(
+        &BTreeMap::from([
+            ("reconnect_initial_secs".to_owned(), json!(5)),
+            ("reconnect_max_secs".to_owned(), json!(20)),
+            ("reconnect_attention_after_secs".to_owned(), json!(9)),
+        ]),
+        &|_| None,
+    );
+    assert_eq!(reconnect.reconnect_initial_secs, 5);
+    assert_eq!(reconnect.reconnect_max_secs, 20);
+    assert_eq!(reconnect.reconnect_attention_after_secs, 9);
+}
+
+#[test]
+fn attached_rfc822_message_rendered_and_nested_attachments_extracted() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let raw = b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+--outer\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Outer body\r\n\
+--outer\r\n\
+Content-Type: message/rfc822\r\n\
+Content-Disposition: attachment; filename=\"forwarded.eml\"\r\n\r\n\
+From: Bob <bob@example.org>\r\n\
+Subject: Forwarded subject\r\n\
+Date: Tue, 2 Jan 2026 00:00:00 +0000\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"inner\"\r\n\r\n\
+--inner\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Nested body text\r\n\
+--inner\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"nested.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERi0xLjQ=\r\n\
+--inner--\r\n\
+--outer--\r\n";
+    let (headers_raw, body_raw) = split_headers_body(raw);
+    let headers = parse_headers(headers_raw);
+    assert_eq!(
+        extract_text_from_entity(&headers, body_raw).trim(),
+        "Outer body"
+    );
+    let attachments = extract_attachments(&headers, body_raw, false, Some(profile));
+    assert_eq!(attachments.len(), 2, "{attachments:?}");
+    let message = attachments
+        .iter()
+        .find(|attachment| attachment.media_type == "message/rfc822")
+        .unwrap();
+    assert_eq!(message.filename, "forwarded.eml");
+    assert_eq!(message.kind, MessageType::Document);
+    let rendered = std::fs::read_to_string(&message.path).unwrap();
+    assert!(rendered.contains("[Attached message]"), "{rendered}");
+    assert!(
+        rendered.contains("From: Bob <bob@example.org>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Subject: Forwarded subject"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Nested body text"), "{rendered}");
+    let nested = attachments
+        .iter()
+        .find(|attachment| attachment.filename == "nested.pdf")
+        .unwrap();
+    assert_eq!(std::fs::read(&nested.path).unwrap(), b"%PDF-1.4");
+
+    // A subject-derived filename is used when the outer part has none.
+    let unnamed = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\n\
+Content-Type: message/rfc822\r\n\r\n\
+From: Carol <carol@example.org>\r\n\
+Subject: Quarterly report\r\n\
+Content-Type: text/plain\r\n\r\n\
+Report body\r\n\
+--b--\r\n";
+    let (headers_raw, body_raw) = split_headers_body(unnamed);
+    let attachments =
+        extract_attachments(&parse_headers(headers_raw), body_raw, false, Some(profile));
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].filename, "Quarterly report.txt");
+
+    // skip_attachments still drops attached messages too.
+    let skipped = extract_attachments(&parse_headers(headers_raw), body_raw, true, Some(profile));
+    assert!(skipped.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_less_attachment_cache_uses_active_root() {
+    let _guard = ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    hermes_config::credentials::activate(directory.path());
+    let raw = b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+--outer\r\n\
+Content-Type: text/plain\r\n\r\n\
+Body\r\n\
+--outer\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"file.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERg==\r\n\
+--outer--\r\n";
+    let (headers_raw, body_raw) = split_headers_body(raw);
+    let attachments = extract_attachments(&parse_headers(headers_raw), body_raw, false, None);
+    assert_eq!(attachments.len(), 1);
+    assert!(
+        Path::new(&attachments[0].path).starts_with(directory.path()),
+        "{}",
+        attachments[0].path
+    );
+    assert_eq!(std::fs::read(&attachments[0].path).unwrap(), b"%PDF");
+}
+
+#[tokio::test]
+async fn pairing_and_unknown_sender_behavior_admit_gated_senders() {
+    let _guard = ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(".env"), "\n").unwrap();
+    hermes_config::credentials::activate(directory.path());
+    let store = PairingStore::open(directory.path(), None).unwrap();
+    let code = store
+        .generate_code("email", "alice@example.com", "Alice")
+        .unwrap()
+        .unwrap();
+    assert!(store.approve_code("email", &code).unwrap().is_some());
+
+    let base = EmailConfig {
+        address: "hermes@bot.test".to_owned(),
+        password: "pw".to_owned(),
+        ..EmailConfig::default()
+    };
+    let platform = EmailPlatform::new(base.clone()).with_pairing_store(store);
+    assert!(platform.sender_accepted(&candidate("alice@example.com", true)));
+    assert!(!platform.sender_accepted(&candidate("alice@example.com", false)));
+    assert!(!platform.sender_accepted(&candidate("stranger@example.org", true)));
+
+    // `unauthorized_dm_behavior: pair` lets unknown authenticated senders reach the router so it
+    // can issue a pairing code; unauthenticated From headers stay dropped.
+    let mut extra = BTreeMap::new();
+    extra.insert("unauthorized_dm_behavior".into(), json!("pair"));
+    let pairing = EmailConfig {
+        answers_unknown_senders: true,
+        ..base.clone()
+    };
+    let platform = EmailPlatform::new(pairing);
+    assert!(platform.sender_accepted(&candidate("stranger@example.org", true)));
+    assert!(!platform.sender_accepted(&candidate("stranger@example.org", false)));
+    assert!(!platform.sender_accepted(&candidate("hermes@bot.test", true)));
+    let parsed = EmailConfig::from_extra(&extra, &|_| None);
+    assert!(parsed.answers_unknown_senders);
+}
+
+#[test]
+fn reconnect_watcher_backoff_and_attention_escalation_with_fake_clock() {
+    let mut watcher = ReconnectWatcher::new(30, 300, 100);
+    let first = watcher.record_failure(0.0);
+    assert_eq!(first.delay_secs, 30);
+    assert_eq!(first.attempt, 1);
+    assert!(!first.needs_attention);
+    assert_eq!(watcher.record_failure(1.0).delay_secs, 60);
+    assert_eq!(watcher.record_failure(2.0).delay_secs, 120);
+    assert_eq!(watcher.record_failure(3.0).delay_secs, 240);
+    assert_eq!(watcher.record_failure(4.0).delay_secs, 300);
+    let attention = watcher.record_failure(101.0);
+    assert_eq!(attention.delay_secs, 300);
+    assert_eq!(attention.attempt, 6);
+    assert!(attention.needs_attention);
+    let after = watcher.record_failure(200.0);
+    assert!(
+        !after.needs_attention,
+        "attention escalates once per outage"
+    );
+    watcher.record_success();
+    assert_eq!(watcher.attempt(), 0);
+    let reset = watcher.record_failure(500.0);
+    assert_eq!(reset.delay_secs, 30);
+    assert!(!reset.needs_attention);
+
+    // zero attention threshold disables escalation
+    let mut disabled = ReconnectWatcher::new(10, 20, 0);
+    for second in 0..10 {
+        assert!(
+            !disabled
+                .record_failure(second as f64 * 100.0)
+                .needs_attention
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smtp_ipv4_fallback_seam_connects_when_primary_fails() {
+    let smtp = Arc::new(FakeSmtp::default());
+    let smtp_port = serve_smtp(smtp.clone()).await;
+    let cfg = config(1, smtp_port);
+    let client =
+        SmtpClient::connect_smtp_with(&cfg, || async { anyhow::bail!("simulated IPv6 timeout") })
+            .await
+            .unwrap();
+    client.quit().await;
+    // Also check the IPv4-only path resolves the loopback IPv4 address for `localhost`.
+    let stream = LineStream::connect_ipv4("localhost", smtp_port, MailSecurity::Plain, false)
+        .await
+        .unwrap();
+    drop(stream);
 }

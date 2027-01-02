@@ -4278,6 +4278,11 @@ async fn run() -> Result<()> {
                     let cadence = tokio::task::spawn_blocking(move || {
                         let _ = crate::plugin_cadence::maybe_run_gateway_check(&cadence_root);
                     });
+                    // Project the CLI command registry into the Telegram menu / inline catalog
+                    // before adapters connect (upstream `commands_platforms`).
+                    hermes_gateway::telegram::set_process_command_catalog(
+                        slash_registry::telegram_command_catalog(),
+                    );
                     let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
                     ticker_shutdown.cancel();
                     ticker.abort();

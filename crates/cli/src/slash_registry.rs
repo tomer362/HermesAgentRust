@@ -107,3 +107,16 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { name: "debug", description: "Debug report (versions, config keys, error counts; no log text): shows the privacy notice; /debug upload shares links", category: "Info", aliases: &[], args_hint: "[upload|nous upload|local]", gateway_only: false },
     CommandDef { name: "quit", description: "Exit the CLI (use --delete to also remove session history)", category: "Exit", aliases: &["exit"], args_hint: "[--delete]", gateway_only: false },
 ];
+
+/// Canonical `(name, description)` pairs for gateway platform menus (Telegram setMyCommands /
+/// inline catalog). First occurrence wins if a legacy duplicate rows in.
+pub fn telegram_command_catalog() -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut catalog = Vec::new();
+    for def in REGISTRY {
+        if seen.insert(def.name) {
+            catalog.push((def.name.to_owned(), def.description.to_owned()));
+        }
+    }
+    catalog
+}

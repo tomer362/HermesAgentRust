@@ -412,13 +412,10 @@ impl MatrixPlatform {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(target);
-            match prompt.kind {
-                PickerKind::Model => {
-                    self.redact_picker_reactions(&prompt).await;
-                    self.send_picker_feedback(&prompt.room_id, target, MODEL_PICKER_EXPIRED)
-                        .await;
-                }
-                PickerKind::Choice => {}
+            self.redact_picker_reactions(&prompt).await;
+            if prompt.kind == PickerKind::Model {
+                self.send_picker_feedback(&prompt.room_id, target, MODEL_PICKER_EXPIRED)
+                    .await;
             }
             return true;
         }
@@ -476,10 +473,9 @@ impl MatrixPlatform {
                 "apply selection",
             ),
         };
-        match prompt.kind {
-            PickerKind::Model => self.redact_picker_reactions(&prompt).await,
-            PickerKind::Choice => {}
-        }
+        // Both picker kinds redact the seeded controls once the prompt resolves, so stale
+        // reactions cannot be tapped again.
+        self.redact_picker_reactions(&prompt).await;
         match outcome {
             Ok(confirmation) if !confirmation.trim().is_empty() => {
                 self.send_picker_feedback(&prompt.room_id, target, &confirmation)

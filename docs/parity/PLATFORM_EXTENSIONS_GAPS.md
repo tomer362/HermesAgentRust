@@ -142,10 +142,12 @@ preserving existing text transport behavior.
   retirement lifecycle beyond the shared gateway approval registry binding
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
   upload + ffmpeg transcode seam are ported); interaction snapshot refresh is host-provided rather
-  than an automatic config-file watcher; Discord model-picker usage-window plan metadata beyond
-  `model_labels`/`plan_line` and `approvals.discord_prompt_timeout` UI timers are not ported (the
-  shared approval registry timeout still retires cards); expensive-model confirmation now ships
-  through the injectable `ModelWarningCallback` seam.
+  than an automatic config-file watcher; per-channel prompt resolution beyond configured channel
+  gates (`no_thread_channels`/`free_response_auto_thread` ship in the depth slice 5 notes) and
+  Discord model-picker usage-window plan metadata beyond `model_labels`/`plan_line` and
+  `approvals.discord_prompt_timeout` UI timers are not ported (the shared approval registry
+  timeout still retires cards); expensive-model confirmation now ships through the injectable
+  `ModelWarningCallback` seam.
 - Slack: full `slack_tokens.json` metadata beyond token/team identity (upstream itself only reads
   `token`/`team_name`); voice clips are classified and cached as audio (no separate native Slack
   voice-note upload API).
@@ -388,9 +390,9 @@ tests.
   captions; Email loopback multi-image single multipart message.
 
 ## Remaining gaps
-- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, catch-up replay windows,
-  model/choice picker opener-authority fields beyond requester/allowlist, and picker reaction
-  redaction for choice pickers (model pickers redact).
+- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, catch-up replay windows, and
+  model/choice picker opener-authority fields beyond requester/allowlist remain open. Choice-picker
+  reaction redaction now matches model pickers (depth slice 5).
 - Discord: full approval requester-binding beyond shared registry, voice-channel playback,
   config-file watcher for authorization refresh, and per-channel prompt/no-thread channel config.
 - Slack: full `slack_tokens.json` metadata beyond token/team identity and native Slack voice-note
