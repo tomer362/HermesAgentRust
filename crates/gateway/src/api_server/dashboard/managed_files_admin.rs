@@ -129,11 +129,30 @@ pub(super) trait MediaProxyFetcher: Send + Sync {
     fn get(&self, url: &str) -> Result<MediaFetchResponse, String>;
 }
 
-pub(super) struct ReqwestMediaProxyFetcher;
+pub(super) struct ReqwestMediaProxyFetcher {
+    policy: crate::media::FetchPolicy,
+}
+
+impl ReqwestMediaProxyFetcher {
+    pub(super) fn new(policy: crate::media::FetchPolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl Default for ReqwestMediaProxyFetcher {
+    fn default() -> Self {
+        Self::new(crate::media::FetchPolicy {
+            max_bytes: MEDIA_MAX_BYTES,
+            ..crate::media::FetchPolicy::default()
+        })
+    }
+}
 
 impl MediaProxyFetcher for ReqwestMediaProxyFetcher {
     fn get(&self, url: &str) -> Result<MediaFetchResponse, String> {
-        let client = reqwest::blocking::Client::builder()
+        // Shared gateway::media connect-time DNS-pinned client: host-allowlisted CDNs cannot
+        // resolve to private/metadata addresses at dial time (rebinding protection).
+        let client = crate::media::blocking_download_client_builder(&self.policy)
             .timeout(MEDIA_PROXY_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -165,7 +184,7 @@ impl MediaProxyFetcher for ReqwestMediaProxyFetcher {
 }
 
 pub(super) fn default_media_proxy_fetcher() -> std::sync::Arc<dyn MediaProxyFetcher> {
-    std::sync::Arc::new(ReqwestMediaProxyFetcher)
+    std::sync::Arc::new(ReqwestMediaProxyFetcher::default())
 }
 
 #[derive(Clone, Debug)]
