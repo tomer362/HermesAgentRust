@@ -388,8 +388,9 @@ preserving existing behavior and tests.
 - SMS: text-only (no MMS media), no signature-independent status callback replay protection
   beyond SID upsert, and no outbound message-status polling; proxy is wired into the REST client
   but not the inbound listener.
-- Telegram: rich-message (`sendRichMessage`) formatting, model-picker expensive-model
-  confirmation warning, and live slash-confirm callback binding remain unported; DM topic seed
-  messages are not sent when creating a topic; pairing-store authorization is wired for callbacks/
-  inline/vault replies, not for all media downloads. CLI command projection includes the full CLI
-  registry (no gateway-only/plugin/skill dynamic catalog gating).
+- Telegram: rich-message (`sendRichMessage`) formatting remains unported; DM topic seed messages
+  (now posted as `📌 <topic>` after `createForumTopic`) were ported in depth slice 7, along with
+  live Telegram gate refresh, the model-picker expensive-model warning confirmation and live
+  slash-confirm callback binding; pairing-store authorization is wired for callbacks/inline/vault
+  replies, not for all media downloads. CLI command projection includes the full CLI registry
+  (no gateway-only/plugin/skill dynamic catalog gating).

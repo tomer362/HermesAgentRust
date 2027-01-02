@@ -513,17 +513,22 @@ approvals or tests. Shared central edits are narrow (`MessageEvent.channel_promp
   resolution. All existing gateway library tests pass unchanged (1015 total).
 
 ## Remaining gaps
-- Matrix: Olm/Megolm E2EE, encrypted media and cross-signing/key verification remain unported;
-  catch-up has no E2EE decrypted-backlog phase (no delayed decrypt tasks) and only resumes
-  plaintext timelines. Choice-picker reaction redaction matches model pickers (depth slice 5);
-  Matrix channel prompts are not wired (upstream Matrix does not expose `channel_prompts`).
+- Matrix: bounded Olm/Megolm protocol seams, encrypted media upload/decrypt, cross-signing
+  recovery-key handling, encrypted-drop warnings, the catch-up decrypted-backlog phase and
+  `e2ee_mode` config are implemented in depth slice 7 below; a concrete built-in Olm/Megolm
+  crypto backend remains a host injection (`MatrixCrypto`). Choice-picker reaction redaction
+  matches model pickers (depth slice 5); Matrix channel prompts are not wired (upstream Matrix
+  does not expose `channel_prompts`).
 - Discord: voice-channel playback/libopus loading, full approval prompt-timeout UI timers and
-  model-picker plan metadata remain gaps; live config watching is Discord-only (Slack/Telegram
-  still resolve channel prompts/allowlists from connect-time config; router-level message authz
-  remains gateway-startup settings). The `no_thread_channels`/free-response auto-thread gates ship
-  in depth slice 5.
+  model-picker plan metadata remain gaps; live config watching is Discord + Telegram only (Slack/
+  Mattermost still resolve channel prompts/allowlists from connect-time config; router-level
+  message authz remains gateway-startup settings). The `no_thread_channels`/free-response
+  auto-thread gates ship in depth slice 5.
 - Slack: native Slack voice-note upload is not ported (voice clips still upload as ordinary
   external files and inbound clips cache as audio); saved metadata only fills sparse auth
   identities, no extra workspace routing fields are interpreted.
+- Telegram: rich-message (`sendRichMessage`) formatting remains unported (depth slice 7 ports live
+  gate refresh, the expensive-model picker confirmation, live slash-confirm callback binding and
+  DM topic seed messages).
 - Other messaging adapters keep their existing gaps (`docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`,
   `docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md`).
