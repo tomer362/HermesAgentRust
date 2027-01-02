@@ -400,7 +400,7 @@ impl RpcServer {
             display_state: Mutex::new(crate::display::DisplayRuntimeState::default()),
             display_backend: Mutex::new(None),
             connector_registry: Mutex::new(Arc::new(
-                crate::connectors::UnavailableConnectorRegistry,
+                crate::connectors_portal::PortalConnectorRegistry::new(),
             )),
             billing_backend: Mutex::new(Arc::new(crate::billing::UnavailableBillingBackend)),
             browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
@@ -1571,12 +1571,18 @@ impl RpcServer {
             &stored,
             locale.as_deref(),
         )?;
-        Ok(json!({
+        let mut result = json!({
             "session_id": stored,
             "stored_session_id": stored,
             "resumed": false,
             "run_id": run_id,
-        }))
+        });
+        if let Some(opening) =
+            crate::onboarding::opening_prompt_for(&self.inner.profile_root, &stored)
+        {
+            result["opening_prompt"] = json!(opening);
+        }
+        Ok(result)
     }
 
     async fn onboarding_skip(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {

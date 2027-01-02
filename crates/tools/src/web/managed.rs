@@ -42,7 +42,7 @@ fn truthy(value: &Value) -> bool {
 /// `nous.guest` (default `true`): a guest identity is invisible to gateway/managed routes when
 /// guests are switched off. An unreadable/malformed config fails closed like upstream's
 /// `guest_allowed`, except when no profile is given (fixed test/embed settings).
-fn guest_allowed(profile: Option<&Path>) -> bool {
+pub(crate) fn guest_allowed(profile: Option<&Path>) -> bool {
     let Some(profile) = profile else {
         return true;
     };
