@@ -11,13 +11,137 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::command_runner::{CommandError, CommandRunner, child_env};
+use crate::command_runner::{CommandError, CommandOutput, CommandRunner, child_env};
 use crate::media;
 use crate::speech_command::render_command_template;
 use async_trait::async_trait;
 
 pub const SILK_COMMAND_ENV: &str = "HERMES_SILK_CONVERT_COMMAND";
 pub const SILK_UNSUPPORTED_ERROR: &str = "Unsupported format: .silk. Install the optional 'pilk' dependency to enable WeChat voice transcription.";
+
+/// Cloud pre-upload silence-trim defaults (`speech/transcription/audio.py`).
+pub const CLOUD_TRIM_THRESHOLD_DB_DEFAULT: i64 = -40;
+pub const CLOUD_TRIM_KEEP_MS_DEFAULT: u64 = 300;
+pub const CLOUD_TRIM_MIN_SAVING: f64 = 0.10;
+pub const CLOUD_TRIM_MIN_RESULT_SECONDS: f64 = 0.3;
+pub const CLOUD_TRIM_MIN_INPUT_SECONDS: f64 = 12.0;
+/// How far back from the ideal cut a silence midpoint may sit and still be used.
+pub const MAX_SILENCE_LOOKBACK_SECONDS: f64 = 60.0;
+const SILENCE_DETECT_FILTER: &str = "silencedetect=noise=-35dB:d=0.4";
+
+/// Resolved `stt.cloud_trim_*` configuration for the best-effort cloud STT silence trim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloudTrimSettings {
+    pub enabled: bool,
+    pub threshold_db: i64,
+    pub keep_ms: u64,
+}
+
+impl Default for CloudTrimSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: CLOUD_TRIM_THRESHOLD_DB_DEFAULT,
+            keep_ms: CLOUD_TRIM_KEEP_MS_DEFAULT,
+        }
+    }
+}
+
+impl CloudTrimSettings {
+    pub fn from_config(config: &hermes_config::media::SttConfig) -> Self {
+        Self {
+            enabled: config.cloud_trim_silence,
+            threshold_db: config.cloud_trim_threshold_db,
+            keep_ms: config.cloud_trim_keep_ms,
+        }
+    }
+
+    pub fn keep_seconds(self) -> f64 {
+        self.keep_ms as f64 / 1000.0
+    }
+
+    /// All-silence guard floor scaled with `keep_ms`: output that is solely kept pause must never
+    /// upload as "speech".
+    pub fn min_result_seconds(self) -> f64 {
+        CLOUD_TRIM_MIN_RESULT_SECONDS.max(2.0 * self.keep_seconds())
+    }
+
+    pub fn filter_expression(self) -> String {
+        let threshold = self.threshold_db;
+        let keep = self.keep_seconds();
+        format!(
+            "silenceremove=start_periods=1:start_threshold={threshold}dB:start_silence={keep:.3}:stop_periods=-1:stop_threshold={threshold}dB:stop_silence={keep:.3}"
+        )
+    }
+}
+
+/// Parse `silence_start: <sec>` / `silence_end: <sec>` pairs from ffmpeg's `silencedetect`
+/// output into silence midpoints in seconds. Unparseable/unpaired lines are ignored.
+pub fn parse_silence_midpoints(stderr: &str) -> Vec<f64> {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut tokens = stderr.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "silence_start:" {
+            if let Some(value) = tokens
+                .next()
+                .and_then(|text| text.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+            {
+                starts.push(value);
+            }
+        } else if token == "silence_end:"
+            && let Some(value) = tokens
+                .next()
+                .and_then(|text| text.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+        {
+            ends.push(value);
+        }
+    }
+    starts
+        .into_iter()
+        .zip(ends)
+        .filter_map(|(start, end)| {
+            let start = start.max(0.0);
+            let midpoint = (start + end) / 2.0;
+            (midpoint.is_finite() && end > 0.0).then_some(midpoint)
+        })
+        .collect()
+}
+
+/// Cut times giving segments no longer than *target*, each at the latest silence midpoint in the
+/// lookback window before the ideal cut when one exists, else the ideal cut (`chunking.py::_cut_points`).
+pub fn cut_points(duration: f64, target: f64, silences: &[f64]) -> Vec<f64> {
+    if !duration.is_finite() || duration <= 0.0 || !target.is_finite() || target <= 0.0 {
+        return Vec::new();
+    }
+    let target = target.max(1.0);
+    let lookback = MAX_SILENCE_LOOKBACK_SECONDS.min(target / 4.0);
+    let mut cuts = Vec::new();
+    let mut position = 0.0;
+    while duration - position > target {
+        let ideal = position + target;
+        let nearby = silences
+            .iter()
+            .copied()
+            .filter(|silence| {
+                *silence > position
+                    && *silence >= ideal - lookback
+                    && *silence <= ideal
+                    && silence.is_finite()
+            })
+            .fold(None, |best: Option<f64>, candidate| {
+                Some(best.map_or(candidate, |current| current.max(candidate)))
+            });
+        let cut = nearby.unwrap_or(ideal);
+        // Guard against pathological silence values stalling the loop.
+        let cut = if cut <= position { ideal } else { cut };
+        cuts.push(cut);
+        position = cut;
+    }
+    cuts
+}
 
 /// Injectable audio preprocessing seam used by `transcribe_audio` and command STT providers.
 #[async_trait]
@@ -61,6 +185,20 @@ pub trait SttAudioProcessor: Send + Sync {
         output_dir: &Path,
         target_seconds: f64,
     ) -> Result<Vec<PathBuf>, String>;
+
+    /// Best-effort pre-upload silence trim for built-in cloud STT providers. Returns `None` to
+    /// upload the original file (disabled, ffmpeg missing, error/timeout, ~empty result, or
+    /// <10% saving). The default implementation leaves the audio untouched.
+    async fn trim_silence_for_cloud(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &Path,
+        _input: &Path,
+        _work_dir: &Path,
+        _settings: CloudTrimSettings,
+    ) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Production processor backed by `ffmpeg`/`ffprobe` (overridable with
@@ -89,16 +227,16 @@ fn placeholder_map(
     pairs.iter().cloned().collect()
 }
 
-async fn run_tool(
+async fn run_tool_output(
     runner: &dyn CommandRunner,
     profile: &Path,
     command: &str,
     timeout: Duration,
     label: &str,
-) -> Result<String, String> {
+) -> Result<CommandOutput, String> {
     let env = child_env(profile, &[]);
     match runner.run(command, timeout, &env).await {
-        Ok(output) => Ok(output.stdout),
+        Ok(output) => Ok(output),
         Err(CommandError::TimedOut { .. }) => Err(format!("{label} timed out")),
         Err(error @ CommandError::Exit { .. }) => {
             let message = error.message();
@@ -112,6 +250,18 @@ async fn run_tool(
     }
 }
 
+async fn run_tool(
+    runner: &dyn CommandRunner,
+    profile: &Path,
+    command: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<String, String> {
+    run_tool_output(runner, profile, command, timeout, label)
+        .await
+        .map(|output| output.stdout)
+}
+
 impl FfmpegSttAudioProcessor {
     fn ffmpeg(profile: &Path) -> String {
         find_binary(profile, "HERMES_FFMPEG_BINARY", "ffmpeg")
@@ -119,6 +269,36 @@ impl FfmpegSttAudioProcessor {
 
     fn ffprobe(profile: &Path) -> String {
         find_binary(profile, "HERMES_FFPROBE_BINARY", "ffprobe")
+    }
+
+    async fn silence_midpoints(
+        runner: &dyn CommandRunner,
+        profile: &Path,
+        input: &Path,
+    ) -> Vec<f64> {
+        let template = format!(
+            "{} -hide_banner -nostats -i {{input_path}} -af {SILENCE_DETECT_FILTER} -f null -",
+            Self::ffmpeg(profile)
+        );
+        let Ok(command) = render_command_template(
+            &template,
+            &placeholder_map(&[("input_path", input.display().to_string())]),
+            None,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(output) = run_tool_output(
+            runner,
+            profile,
+            &command,
+            Duration::from_secs(300),
+            "ffmpeg silencedetect",
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        parse_silence_midpoints(&output.stderr)
     }
 }
 
@@ -271,11 +451,32 @@ impl SttAudioProcessor for FfmpegSttAudioProcessor {
         std::fs::create_dir_all(output_dir)
             .map_err(|error| format!("failed to create STT segment directory: {error}"))?;
         let target = target_seconds.max(1.0);
-        let template = format!(
-            "{} -y -loglevel error -i {{input_path}} -vn -c copy -f segment -segment_time {:.3} -reset_timestamps 1 {{output_dir}}/part%03d.m4a",
-            Self::ffmpeg(profile),
-            target
-        );
+        let silences = Self::silence_midpoints(runner, profile, input).await;
+        let cuts = if silences.is_empty() {
+            Vec::new()
+        } else {
+            let duration = self.probe_duration(runner, profile, input).await;
+            duration
+                .map(|duration| cut_points(duration, target, &silences))
+                .unwrap_or_default()
+        };
+        let template = if cuts.is_empty() {
+            format!(
+                "{} -y -loglevel error -i {{input_path}} -vn -c copy -f segment -segment_time {:.3} -reset_timestamps 1 {{output_dir}}/part%03d.m4a",
+                Self::ffmpeg(profile),
+                target
+            )
+        } else {
+            let times = cuts
+                .iter()
+                .map(|cut| format!("{cut:.3}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{} -y -loglevel error -i {{input_path}} -vn -c copy -f segment -segment_times {times} -reset_timestamps 1 {{output_dir}}/part%03d.m4a",
+                Self::ffmpeg(profile)
+            )
+        };
         let command = render_command_template(
             &template,
             &placeholder_map(&[
@@ -307,6 +508,61 @@ impl SttAudioProcessor for FfmpegSttAudioProcessor {
             return Err("ffmpeg segment produced no parts".to_owned());
         }
         Ok(parts)
+    }
+
+    async fn trim_silence_for_cloud(
+        &self,
+        runner: &dyn CommandRunner,
+        profile: &Path,
+        input: &Path,
+        work_dir: &Path,
+        settings: CloudTrimSettings,
+    ) -> Option<PathBuf> {
+        if !settings.enabled {
+            return None;
+        }
+        let original_duration = self.probe_duration(runner, profile, input).await?;
+        if original_duration < CLOUD_TRIM_MIN_INPUT_SECONDS {
+            return None;
+        }
+        std::fs::create_dir_all(work_dir).ok()?;
+        let stem = input
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("audio");
+        let trimmed_path = work_dir.join(format!("{stem}-trimmed.m4a"));
+        let template = format!(
+            "{} -y -i {{input_path}} -af {{audio_filter}} -vn -ac 1 -ar 16000 -c:a aac -b:a 32k -movflags +faststart {{output_path}}",
+            Self::ffmpeg(profile)
+        );
+        let command = render_command_template(
+            &template,
+            &placeholder_map(&[
+                ("input_path", input.display().to_string()),
+                ("audio_filter", settings.filter_expression()),
+                ("output_path", trimmed_path.display().to_string()),
+            ]),
+            None,
+        )
+        .ok()?;
+        run_tool_output(
+            runner,
+            profile,
+            &command,
+            Duration::from_secs(120),
+            "ffmpeg STT silence trim",
+        )
+        .await
+        .ok()?;
+        let trimmed_duration = self.probe_duration(runner, profile, &trimmed_path).await?;
+        if trimmed_duration < settings.min_result_seconds() {
+            return None;
+        }
+        if trimmed_duration > original_duration * (1.0 - CLOUD_TRIM_MIN_SAVING) {
+            return None;
+        }
+        Some(trimmed_path)
     }
 }
 
@@ -388,6 +644,9 @@ mod tests {
         std::fs::write(&input, b"ogg").unwrap();
         let out_dir = temp.path().join("work");
         let runner = FakeRunner::new(move |command| {
+            if command.contains("silencedetect") {
+                return Ok(CommandOutput::default());
+            }
             if command.contains("format=duration") {
                 return Ok(CommandOutput {
                     status_code: 0,
@@ -434,7 +693,173 @@ mod tests {
         let commands = runner.commands.lock().unwrap().clone();
         assert!(commands[0].contains("-ar 16000"), "{commands:?}");
         assert!(commands[0].contains("-c:a aac"), "{commands:?}");
-        assert!(commands[2].contains("-segment_time 12.500"), "{commands:?}");
+        assert!(commands[3].contains("-segment_time 12.500"), "{commands:?}");
+    }
+
+    #[test]
+    fn silence_midpoints_and_cut_points_follow_upstream_rules() {
+        let stderr = "[silencedetect @ 0x1] silence_start: 9.5\n\
+            [silencedetect @ 0x1] silence_end: 11.5 | silence_duration: 2\n\
+            [silencedetect @ 0x1] silence_start: -1\n\
+            [silencedetect @ 0x1] silence_end: 1\n";
+        assert_eq!(parse_silence_midpoints(stderr), vec![10.5, 0.5]);
+        assert!(parse_silence_midpoints("no silence markers").is_empty());
+
+        assert_eq!(cut_points(30.0, 12.0, &[11.5, 23.0]), vec![11.5, 23.0]);
+        assert_eq!(cut_points(10.0, 12.0, &[5.0]), Vec::<f64>::new());
+        // No nearby silence: ideal cut. Far-away silence outside the lookback is ignored.
+        assert_eq!(cut_points(30.0, 12.0, &[2.0]), vec![12.0, 24.0]);
+        assert!(cut_points(f64::NAN, 12.0, &[5.0]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_split_uses_silence_aware_cut_times_when_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("long.m4a");
+        std::fs::write(&input, b"m4a").unwrap();
+        let out_dir = temp.path().join("segments");
+        let runner = FakeRunner::new(move |command| {
+            if command.contains("silencedetect") {
+                return Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: "silence_start: 9.5\nsilence_end: 11.5\nsilence_start: 19\nsilence_end: 21\n"
+                        .to_owned(),
+                });
+            }
+            if command.contains("format=duration") {
+                return Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "36.0\n".to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            if command.contains("-f segment") {
+                let pattern = command
+                    .split_whitespace()
+                    .last()
+                    .unwrap()
+                    .trim_matches('\'')
+                    .to_owned();
+                for index in 0..3 {
+                    let path = pattern.replace("%03d", &format!("{index:03}"));
+                    std::fs::write(path, b"part").unwrap();
+                }
+                return Ok(CommandOutput::default());
+            }
+            Ok(CommandOutput::default())
+        });
+        let processor = FfmpegSttAudioProcessor;
+        let parts = processor
+            .split_audio(&runner, temp.path(), &input, &out_dir, 12.0)
+            .await
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        let commands = runner.commands.lock().unwrap().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains("silencedetect=noise=-35dB:d=0.4")),
+            "{commands:?}"
+        );
+        let segment = commands
+            .iter()
+            .find(|command| command.contains("-f segment"))
+            .unwrap();
+        assert!(
+            segment.contains("-segment_times 10.500,20.000,32.000"),
+            "{segment}"
+        );
+        assert!(!segment.contains("-segment_time "), "{segment}");
+    }
+
+    #[tokio::test]
+    async fn cloud_silence_trim_gates_by_duration_saving_and_all_silence_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("meeting.ogg");
+        std::fs::write(&input, b"ogg").unwrap();
+        let work = temp.path().join("trim");
+        let make_runner = |trimmed_duration: &'static str| {
+            FakeRunner::new(move |command| {
+                if command.contains("format=duration") {
+                    let duration = if command.contains("-trimmed.m4a") {
+                        trimmed_duration
+                    } else {
+                        "30.0"
+                    };
+                    return Ok(CommandOutput {
+                        status_code: 0,
+                        stdout: format!("{duration}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                if command.contains("silenceremove") {
+                    let output = command
+                        .split_whitespace()
+                        .last()
+                        .unwrap()
+                        .trim_matches('\'')
+                        .to_owned();
+                    std::fs::write(output, b"trimmed-m4a").unwrap();
+                    return Ok(CommandOutput::default());
+                }
+                Ok(CommandOutput::default())
+            })
+        };
+        let processor = FfmpegSttAudioProcessor;
+        let settings = CloudTrimSettings::default();
+
+        // 30s -> 18s saves 40%: trimmed copy returned with the shared encode profile + filter.
+        let runner = make_runner("18.0");
+        let trimmed = processor
+            .trim_silence_for_cloud(&runner, temp.path(), &input, &work, settings)
+            .await
+            .expect("trim accepted");
+        assert_eq!(std::fs::read(&trimmed).unwrap(), b"trimmed-m4a");
+        let commands = runner.commands.lock().unwrap().clone();
+        let trim_command = commands
+            .iter()
+            .find(|command| command.contains("silenceremove"))
+            .unwrap();
+        assert!(
+            trim_command.contains(
+                "silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.300:stop_periods=-1:stop_threshold=-40dB:stop_silence=0.300"
+            ),
+            "{trim_command}"
+        );
+        assert!(trim_command.contains("-ar 16000"), "{trim_command}");
+        assert!(trim_command.contains("-c:a aac"), "{trim_command}");
+        assert!(trim_command.contains("-b:a 32k"), "{trim_command}");
+
+        // <10% saving discards the trimmed file.
+        let runner = make_runner("28.0");
+        assert!(
+            processor
+                .trim_silence_for_cloud(&runner, temp.path(), &input, &work, settings)
+                .await
+                .is_none()
+        );
+        // All-silence guard: under max(0.3s, 2 * keep_ms) is discarded.
+        let runner = make_runner("0.2");
+        assert!(
+            processor
+                .trim_silence_for_cloud(&runner, temp.path(), &input, &work, settings)
+                .await
+                .is_none()
+        );
+        // Disabled never probes or invokes ffmpeg.
+        let runner = make_runner("18.0");
+        let disabled = CloudTrimSettings {
+            enabled: false,
+            ..settings
+        };
+        assert!(
+            processor
+                .trim_silence_for_cloud(&runner, temp.path(), &input, &work, disabled)
+                .await
+                .is_none()
+        );
+        assert!(runner.commands.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

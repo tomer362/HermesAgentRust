@@ -18,6 +18,7 @@ use crate::media_providers::{
     self, EnvManagedGateway, ManagedGateway, MediaProviderRegistry, ProviderFailure,
     VideoGenProvider, VideoGenRequest,
 };
+use crate::video_output::{RetryingVideoOutputDownloader, VideoOutputDownloader};
 
 pub const TOOL: &str = "video_generate";
 pub const DEFAULT_ASPECT_RATIO: &str = "16:9";
@@ -28,6 +29,7 @@ pub const COMMON_RESOLUTIONS: [&str; 5] = ["480p", "540p", "720p", "768p", "1080
 const DEFAULT_FAL_BASE_URL: &str = "https://queue.fal.run";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const DEFAULT_DEEPINFRA_BASE_URL: &str = crate::deepinfra_catalog::DEFAULT_BASE_URL;
 const MAX_INLINE_IMAGE_CHARS: usize = 3_500_000;
 const OPENROUTER_REFERER: &str = "https://github.com/NousResearch/hermes-agent";
 const OPENROUTER_TITLE: &str = "Hermes Agent";
@@ -82,6 +84,7 @@ pub struct VideoGenerate {
     managed_gateway: Arc<dyn ManagedGateway>,
     openrouter_catalog: Arc<Mutex<Option<OpenRouterCatalogCache>>>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
+    video_downloader: Arc<dyn VideoOutputDownloader>,
 }
 
 impl VideoGenerate {
@@ -92,6 +95,7 @@ impl VideoGenerate {
             managed_gateway: Arc::new(EnvManagedGateway),
             openrouter_catalog: Arc::new(Mutex::new(None)),
             clock: Arc::new(system_now_secs),
+            video_downloader: Arc::new(RetryingVideoOutputDownloader::default()),
         }
     }
 
@@ -102,6 +106,7 @@ impl VideoGenerate {
             managed_gateway: Arc::clone(&self.managed_gateway),
             openrouter_catalog: Arc::clone(&self.openrouter_catalog),
             clock: Arc::clone(&self.clock),
+            video_downloader: Arc::clone(&self.video_downloader),
         }
     }
 
@@ -112,6 +117,7 @@ impl VideoGenerate {
             managed_gateway: gateway,
             openrouter_catalog: Arc::clone(&self.openrouter_catalog),
             clock: Arc::clone(&self.clock),
+            video_downloader: Arc::clone(&self.video_downloader),
         }
     }
 
@@ -126,6 +132,7 @@ impl VideoGenerate {
             managed_gateway: gateway,
             openrouter_catalog: Arc::clone(&self.openrouter_catalog),
             clock: Arc::clone(&self.clock),
+            video_downloader: Arc::clone(&self.video_downloader),
         }
     }
 
@@ -137,6 +144,19 @@ impl VideoGenerate {
             managed_gateway: Arc::clone(&self.managed_gateway),
             openrouter_catalog: Arc::clone(&self.openrouter_catalog),
             clock,
+            video_downloader: Arc::clone(&self.video_downloader),
+        }
+    }
+
+    /// Inject the video output download/cache seam (deterministic retry tests).
+    pub fn with_video_output_downloader(&self, downloader: Arc<dyn VideoOutputDownloader>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            openrouter_catalog: Arc::clone(&self.openrouter_catalog),
+            clock: Arc::clone(&self.clock),
+            video_downloader: downloader,
         }
     }
 
@@ -148,6 +168,7 @@ impl VideoGenerate {
             || !config.fal.base_url.is_empty()
             || !config.xai.base_url.is_empty()
             || !config.openrouter.base_url.is_empty()
+            || !config.deepinfra.base_url.is_empty()
             || [
                 "FAL_KEY",
                 "FAL_BASE_URL",
@@ -158,6 +179,8 @@ impl VideoGenerate {
                 "XAI_BASE_URL",
                 "OPENROUTER_API_KEY",
                 "OPENROUTER_BASE_URL",
+                "DEEPINFRA_API_KEY",
+                "DEEPINFRA_BASE_URL",
             ]
             .iter()
             .any(|name| media::profile_env(profile, name).is_some())
@@ -410,7 +433,10 @@ impl VideoGenerate {
                 String::new(),
             );
         };
-        let builtin_provider = matches!(provider.as_str(), "fal" | "xai" | "openrouter");
+        let builtin_provider = matches!(
+            provider.as_str(),
+            "fal" | "xai" | "openrouter" | "deepinfra"
+        );
         let external_provider = if builtin_provider {
             None
         } else {
@@ -593,6 +619,22 @@ impl VideoGenerate {
                     &aspect_ratio,
                     &resolution,
                     audio,
+                    seed,
+                    had_image,
+                )
+                .await
+            }
+            "deepinfra" => {
+                let had_image = image_url.is_some();
+                self.generate_deepinfra(
+                    &config,
+                    &model,
+                    &prompt,
+                    image_url.take(),
+                    duration,
+                    &aspect_ratio,
+                    &resolution,
+                    negative_prompt.as_deref(),
                     seed,
                     had_image,
                 )
@@ -858,8 +900,10 @@ impl VideoGenerate {
             }
         }
         if config.fal.download_output
-            && let Some(path) =
-                download_video_output(&self.profile, "fal", &effective_base_url, &final_url).await
+            && let Some(path) = self
+                .video_downloader
+                .download(&self.profile, "fal", &effective_base_url, &final_url)
+                .await
         {
             final_url = path.display().to_string();
         }
@@ -1099,8 +1143,10 @@ impl VideoGenerate {
         };
         let mut video_ref = public_video_url.to_owned();
         if config.xai.download_output
-            && let Some(path) =
-                download_video_output(&self.profile, "xai", &base_url, public_video_url).await
+            && let Some(path) = self
+                .video_downloader
+                .download(&self.profile, "xai", &base_url, public_video_url)
+                .await
         {
             video_ref = path.display().to_string();
         }
@@ -1374,6 +1420,274 @@ impl VideoGenerate {
             result["cost"] = cost.clone();
         }
         Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_deepinfra(
+        &self,
+        config: &VideoGenConfig,
+        configured_model: &str,
+        prompt: &str,
+        image_url: Option<String>,
+        duration: Option<i64>,
+        aspect_ratio: &str,
+        resolution: &str,
+        negative_prompt: Option<&str>,
+        seed: Option<i64>,
+        had_image: bool,
+    ) -> Result<Value, (String, &'static str)> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.deepinfra.base_url,
+            &["DEEPINFRA_BASE_URL"],
+            DEFAULT_DEEPINFRA_BASE_URL,
+        );
+        let Some(api_key) = media::resolve_secret(&self.profile, "", "", &["DEEPINFRA_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+        else {
+            return Err((
+                "DEEPINFRA_API_KEY is not set. Run `hermes tools` → Video Generation → DeepInfra to configure, or set DEEPINFRA_API_KEY.".to_owned(),
+                "missing_credentials",
+            ));
+        };
+        let mut model_id = configured_model.trim().to_owned();
+        if model_id.is_empty() {
+            model_id = crate::deepinfra_catalog::model_ids(
+                &base_url,
+                Some(&api_key),
+                "video-gen",
+                Duration::from_secs(5),
+            )
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        }
+        if model_id.is_empty() {
+            return Err((
+                "no deepinfra video model available (live catalog empty?)".to_owned(),
+                "no_model",
+            ));
+        }
+        let mut payload = Map::new();
+        payload.insert("model".to_owned(), json!(&model_id));
+        payload.insert("prompt".to_owned(), json!(prompt));
+        if let Some(duration) = duration {
+            payload.insert("seconds".to_owned(), json!(duration.to_string()));
+        }
+        if !resolution.trim().is_empty() {
+            payload.insert("size".to_owned(), json!(resolution.trim()));
+        }
+        if let Some(negative_prompt) = negative_prompt {
+            payload.insert("negative_prompt".to_owned(), json!(negative_prompt));
+        }
+        if !aspect_ratio.trim().is_empty() {
+            payload.insert("aspect_ratio".to_owned(), json!(aspect_ratio.trim()));
+        }
+        if let Some(url) = &image_url {
+            payload.insert("image_url".to_owned(), json!(url));
+        }
+        if let Some(seed) = seed {
+            payload.insert("seed".to_owned(), json!(seed));
+        }
+        let client = http_client(60, Duration::from_secs(120))?;
+        let (status, bytes) = post_json(
+            &client,
+            &format!("{base_url}/videos"),
+            Some(&api_key),
+            &Value::Object(payload),
+        )
+        .await
+        .map_err(|error| {
+            (
+                format!("DeepInfra video generation failed: {error}"),
+                "api_error",
+            )
+        })?;
+        if !status.is_success() {
+            return Err((
+                format!(
+                    "DeepInfra video generation failed (HTTP {}): {}",
+                    status.as_u16(),
+                    media::error_detail(&bytes)
+                ),
+                "api_error",
+            ));
+        }
+        let submitted: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            (
+                "DeepInfra video response was not valid JSON".to_owned(),
+                "api_error",
+            )
+        })?;
+        let Some(job_id) = submitted
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err((
+                "DeepInfra video response did not contain a job id".to_owned(),
+                "api_error",
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_secs(900);
+        let (job_status, job) = loop {
+            if Instant::now() >= deadline {
+                return Err((
+                    format!(
+                        "DeepInfra video job {job_id} did not reach a terminal status within 900s (last status=unknown)"
+                    ),
+                    "timeout",
+                ));
+            }
+            let (status, bytes) = get_json(
+                &client,
+                &format!("{base_url}/videos/{job_id}"),
+                Some(&api_key),
+            )
+            .await
+            .map_err(|error| (format!("DeepInfra video poll failed: {error}"), "api_error"))?;
+            if !status.is_success() {
+                return Err((
+                    format!(
+                        "DeepInfra video poll failed (HTTP {}): {}",
+                        status.as_u16(),
+                        media::error_detail(&bytes)
+                    ),
+                    "api_error",
+                ));
+            }
+            let job: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                (
+                    "DeepInfra video poll was not valid JSON".to_owned(),
+                    "api_error",
+                )
+            })?;
+            let job_status = job
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            if matches!(
+                job_status.as_str(),
+                "completed" | "succeeded" | "failed" | "error" | "cancelled" | "canceled"
+            ) {
+                break (job_status, job);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        if !matches!(job_status.as_str(), "completed" | "succeeded") {
+            let message = job
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    job.get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("video job ended with status={job_status:?}"));
+            return Err((message, "job_failed"));
+        }
+        let output_url = job
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    item.get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                })
+            })
+            .map(str::to_owned);
+        let video_ref = if let Some(url) = output_url {
+            match self
+                .video_downloader
+                .download(&self.profile, "deepinfra", &base_url, &url)
+                .await
+            {
+                Some(path) => path.display().to_string(),
+                None => url,
+            }
+        } else {
+            let content_url = format!("{base_url}/videos/{job_id}/content");
+            let response = client
+                .get(&content_url)
+                .bearer_auth(&api_key)
+                .send()
+                .await
+                .map_err(|error| {
+                    (
+                        format!(
+                            "DeepInfra video job succeeded but no output could be retrieved: {}",
+                            request_error(error)
+                        ),
+                        "empty_response",
+                    )
+                })?;
+            let status = response.status();
+            let content_type = response_content_type(&response);
+            let bytes = media::read_body_bounded(response, OPENROUTER_MAX_VIDEO_BYTES)
+                .await
+                .map_err(|error| {
+                    (
+                        format!(
+                            "DeepInfra video job succeeded but no output could be retrieved: {error}"
+                        ),
+                        "empty_response",
+                    )
+                })?;
+            if !status.is_success() {
+                return Err((
+                    format!(
+                        "DeepInfra video job succeeded but no output could be retrieved: HTTP {}: {}",
+                        status.as_u16(),
+                        media::error_detail(&bytes)
+                    ),
+                    "empty_response",
+                ));
+            }
+            if let Some(content_type) = content_type.as_deref()
+                && !content_type.starts_with("video/")
+            {
+                return Err((
+                    format!(
+                        "DeepInfra video download returned non-video content type: {content_type}"
+                    ),
+                    "empty_response",
+                ));
+            }
+            let key = crate::video_output::cache_key(&content_url);
+            let Some(path) = crate::video_output::save_video_output_bytes(
+                &self.profile,
+                "deepinfra",
+                &key,
+                &bytes,
+                content_type.as_deref(),
+                &content_url,
+            ) else {
+                return Err((
+                    "DeepInfra video job succeeded but no output could be retrieved: empty video"
+                        .to_owned(),
+                    "empty_response",
+                ));
+            };
+            path.display().to_string()
+        };
+        Ok(json!({
+            "success": true,
+            "video": video_ref,
+            "model": job.get("model").and_then(Value::as_str).unwrap_or(&model_id),
+            "prompt": prompt,
+            "modality": if had_image { "image" } else { "text" },
+            "aspect_ratio": aspect_ratio,
+            "duration": duration.unwrap_or(0),
+            "provider": "deepinfra",
+            "job_id": job_id
+        }))
     }
 }
 
@@ -1690,44 +2004,17 @@ fn coerce_bool(value: Option<&Value>) -> Option<bool> {
 
 /// Best-effort output download into `<profile>/cache/generated/videos`. On a loopback provider
 /// endpoint only loopback output URLs are fetched (a local fake gateway never causes a public
-/// network fetch); failures fall back to returning the URL untouched.
+/// network fetch); failures fall back to returning the URL untouched. Runtime callers use the
+/// injected [`VideoOutputDownloader`] seam instead.
 pub(crate) async fn download_video_output(
     profile: &Path,
     provider: &str,
     provider_base_url: &str,
     url: &str,
 ) -> Option<PathBuf> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
-    }
-    let provider_loopback = is_loopback(provider_base_url);
-    if provider_loopback && !is_loopback(url) {
-        return None;
-    }
-    let (bytes, content_type) =
-        media::download_url(profile, url, 200 * 1024 * 1024, Duration::from_secs(60))
-            .await
-            .ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let directory = profile.join("cache/generated/videos");
-    std::fs::create_dir_all(&directory).ok()?;
-    let extension = match content_type.as_deref() {
-        Some("video/webm") => "webm",
-        Some("video/quicktime") => "mov",
-        Some("video/x-matroska") => "mkv",
-        _ if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => "webm",
-        _ if url.to_ascii_lowercase().contains(".webm") => "webm",
-        _ if url.to_ascii_lowercase().contains(".mov") => "mov",
-        _ => "mp4",
-    };
-    let path = directory.join(format!(
-        "{provider}-video-{}.{extension}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&path, &bytes).ok()?;
-    Some(std::fs::canonicalize(&path).unwrap_or(path))
+    RetryingVideoOutputDownloader::default()
+        .download(profile, provider, provider_base_url, url)
+        .await
 }
 
 fn static_video_error_type(error_type: &str) -> &'static str {
@@ -1775,6 +2062,11 @@ pub fn resolve_provider(config: &VideoGenConfig, profile: &Path) -> Option<Strin
     {
         return Some("openrouter".to_owned());
     }
+    if media::profile_env(profile, "DEEPINFRA_API_KEY").is_some()
+        || !config.deepinfra.base_url.is_empty()
+    {
+        return Some("deepinfra".to_owned());
+    }
     None
 }
 
@@ -1802,6 +2094,14 @@ fn configured_model(config: &VideoGenConfig, profile: &Path, provider: &str) -> 
             };
             value.to_owned()
         }
+        "deepinfra" => {
+            let value = if !config.deepinfra.model.is_empty() {
+                config.deepinfra.model.trim()
+            } else {
+                config.model.trim()
+            };
+            value.to_owned()
+        }
         _ => config.model.trim().to_owned(),
     };
     if !configured.is_empty() {
@@ -1812,6 +2112,7 @@ fn configured_model(config: &VideoGenConfig, profile: &Path, provider: &str) -> 
             .unwrap_or_else(|| DEFAULT_FAL_MODEL.to_owned()),
         "xai" => "grok-imagine-video".to_owned(),
         "openrouter" => "minimax/hailuo-3-max".to_owned(),
+        "deepinfra" => media::profile_env(profile, "DEEPINFRA_VIDEO_MODEL").unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -2259,6 +2560,21 @@ fn capabilities(config: &VideoGenConfig, profile: &Path, provider: &str) -> Capa
             supports_seed: true,
             supports_upscale: false,
             max_reference_images: 7,
+        };
+    }
+    if provider == "deepinfra" {
+        return Capabilities {
+            modalities: vec!["text", "image"],
+            aspect_ratios: vec!["16:9".to_owned(), "9:16".to_owned(), "1:1".to_owned()],
+            resolutions: vec!["480p".to_owned(), "720p".to_owned(), "1080p".to_owned()],
+            min_duration: 1,
+            max_duration: 10,
+            supports_audio: false,
+            audio_always_on: false,
+            supports_negative_prompt: true,
+            supports_seed: true,
+            supports_upscale: false,
+            max_reference_images: 0,
         };
     }
     Capabilities {
