@@ -308,7 +308,8 @@ struct InteractiveTools {
     approvals: SessionApprovals<'static>,
     /// `/yolo`: the live session's approval bypass (upstream `_session_yolo`).
     session_yolo: Arc<AtomicBool>,
-    prompt: StdinPrompt,
+    /// Approval prompt surface for this REPL.
+    prompt: Arc<dyn ApprovalPrompt>,
     timeout: Duration,
 }
 
@@ -366,7 +367,7 @@ impl ToolDispatcher for InteractiveTools {
 impl InteractiveTools {
     async fn decide(&self, session: &SessionId, call: &ToolCall) -> ApprovalDecision {
         if self.inner.is_terminal(call) {
-            let prompt = Some((&self.approvals, &self.prompt as &dyn ApprovalPrompt));
+            let prompt = Some((&self.approvals, self.prompt.as_ref()));
             return self.inner.approve_terminal(session, call, prompt).await;
         }
         if self.inner.uses_native_write_policy(call) {
@@ -391,7 +392,7 @@ impl InteractiveTools {
             scope: ApprovalScope::Permanent(&request.rule),
         };
         self.approvals
-            .decide(session, &question, Some(&self.prompt))
+            .decide(session, &question, Some(self.prompt.as_ref()))
             .await
     }
 }
@@ -4803,10 +4804,16 @@ impl Repl {
                     provider_name.as_deref(),
                     custom.as_ref(),
                 );
-                built.with_pool(hermes_providers::pool::lease(
-                    &self.root,
-                    pool_key.as_deref(),
-                ))
+                built
+                    .with_pool(hermes_providers::pool::lease(
+                        &self.root,
+                        pool_key.as_deref(),
+                    ))
+                    .map(|built| {
+                        built.with_error_classification_hook(self.plugin_host.clone().map(|host| {
+                            host as Arc<dyn hermes_providers::pool::ErrorClassificationHook>
+                        }))
+                    })
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
             let built = crate::auxiliary::apply_for_native_with_headers(
@@ -5856,23 +5863,34 @@ pub async fn run(setup: Setup) -> Result<()> {
             .context("open profile approval store")?,
     );
     let lines = spawn_reader();
+    let aux_hooks = tools.turn_hook_handle();
+    let session_key = session.id().as_str().to_owned();
+    let clarify_prompt = hermes_tools::prompt_hooks::with_human_input_clarify_hooks(
+        Arc::new(StdinClarifyPrompt {
+            lines: Arc::clone(&lines),
+        }),
+        aux_hooks.clone(),
+        "cli",
+        &session_key,
+    );
+    let approval_prompt = hermes_tools::prompt_hooks::with_human_input_approval_hooks(
+        Arc::new(StdinPrompt {
+            lines: Arc::clone(&lines),
+        }),
+        aux_hooks.clone(),
+        "cli",
+        &session_key,
+    );
     if let Some(context) = &mcp_context {
         context.set_session_id(session.id().as_str());
-        context.set_clarify(Arc::new(StdinClarifyPrompt {
-            lines: Arc::clone(&lines),
-        }));
-        context.set_approval(Arc::new(StdinPrompt {
-            lines: Arc::clone(&lines),
-        }));
+        context.set_clarify(Arc::clone(&clarify_prompt));
+        context.set_approval(Arc::clone(&approval_prompt));
         context.set_progress(Arc::new(StdinProgress));
     }
-    let mut tools = tools.with_clarify_prompt(Arc::new(StdinClarifyPrompt {
-        lines: Arc::clone(&lines),
-    }));
+    let mut tools = tools.with_clarify_prompt(Arc::clone(&clarify_prompt));
     let session_yolo = Arc::new(AtomicBool::new(false));
     tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());
-    let aux_hooks = tools.turn_hook_handle();
     let checkpoints = tools.checkpoint_manager();
     if let Some(manager) = &checkpoints {
         manager.set_session_id(session.id().as_str());
@@ -5886,9 +5904,7 @@ pub async fn run(setup: Setup) -> Result<()> {
             timeout,
             Arc::clone(&grants) as _,
         ),
-        prompt: StdinPrompt {
-            lines: Arc::clone(&lines),
-        },
+        prompt: approval_prompt,
         timeout,
     };
     let plugin_tasks = match &plugin_host {

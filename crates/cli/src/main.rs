@@ -3585,7 +3585,10 @@ async fn run() -> Result<()> {
                         custom.as_ref(),
                     );
                     let built = built
-                        .with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
+                        .with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?
+                        .with_error_classification_hook(plugin_host.clone().map(|host| {
+                            host as Arc<dyn hermes_providers::pool::ErrorClassificationHook>
+                        }));
                     review_main = Some(background_review::MainRoute {
                         base_url: base_url.clone(),
                         model: main_model_name.clone(),

@@ -503,3 +503,64 @@ def register(ctx):
     );
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn plugin_error_classification_hook_feeds_the_credential_pool_classifier() {
+    let temp = TempDir::new().unwrap();
+    let profile = temp.path();
+    let log = profile.join("classify-hook.log");
+    std::fs::write(
+        profile.join("config.yaml"),
+        "plugins:\n  isolation: host\n  enabled:\n    - hooked\n",
+    )
+    .unwrap();
+    write_plugin(
+        profile,
+        &log,
+        r#"
+def register(ctx):
+    def classify(provider=None, model=None, status_code=None, error_type=None, error_code=None, error_message=None, error_body=None, **kwargs):
+        return {
+            "reason": "billing" if status_code == 429 else "rate_limit",
+            "message": "plugin:" + str(provider) + ":" + str(model),
+            "should_rotate_credential": True,
+        }
+    ctx.register_hook("transform_api_error_classification", classify)
+"#,
+    );
+    let host = Arc::new(
+        hermes_tools::plugins::PluginHost::load_profile(profile)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(host.loaded_plugins().await, ["hooked"]);
+    let hook: Arc<dyn hermes_providers::pool::ErrorClassificationHook> = host.clone();
+    let body = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
+            "message": "Rate limit exceeded",
+        }
+    })
+    .to_string();
+    let failure = hermes_providers::pool::classify_failure_with_hook(
+        Some(hook.as_ref()),
+        Some(429),
+        &body,
+        &[],
+        Some("openrouter"),
+        Some("demo-model"),
+        1_000.0,
+        &[],
+    )
+    .await;
+    assert_eq!(failure.failure_reason.as_deref(), Some("billing"));
+    assert_eq!(
+        failure.message.as_deref(),
+        Some("plugin:openrouter:demo-model")
+    );
+    assert!(hermes_providers::pool::should_rotate_reason(
+        failure.failure_reason.as_deref()
+    ));
+    host.shutdown().await;
+}

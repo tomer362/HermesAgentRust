@@ -877,10 +877,18 @@ impl TurnRunner for ProfileBackend {
         } = prepared;
         let _keep_alive = (_plugin_runtime, _plugin_host);
         if let Some(prompt) = request.prompts.as_ref() {
-            tools = tools.with_clarify_prompt(Arc::new(ClientClarifyPrompt {
-                prompt: Arc::clone(prompt),
-                timeout: clarify_timeout,
-            }));
+            let hooks = tools.turn_hook_handle();
+            tools = tools.with_clarify_prompt(
+                hermes_tools::prompt_hooks::with_human_input_clarify_hooks(
+                    Arc::new(ClientClarifyPrompt {
+                        prompt: Arc::clone(prompt),
+                        timeout: clarify_timeout,
+                    }),
+                    hooks,
+                    "rpc",
+                    request.session_id.as_str(),
+                ),
+            );
         }
         let onboarding_history = session.load().await.unwrap_or_default();
         let injection = if tools.has_tool("setup_beat") {
@@ -1114,17 +1122,18 @@ impl ToolDispatcher for ProfileTools {
             return self.inner.approve_external(session, call).await;
         };
         if self.inner.is_terminal(call) {
-            let adapter = ClientApprovalPrompt {
-                prompt: Arc::clone(prompt),
-                timeout: self.timeout,
-            };
+            let adapter = hermes_tools::prompt_hooks::with_human_input_approval_hooks(
+                Arc::new(ClientApprovalPrompt {
+                    prompt: Arc::clone(prompt),
+                    timeout: self.timeout,
+                }),
+                self.inner.turn_hook_handle(),
+                "rpc",
+                session.as_str(),
+            );
             return self
                 .inner
-                .approve_terminal(
-                    session,
-                    call,
-                    Some((&self.approvals, &adapter as &dyn ApprovalPrompt)),
-                )
+                .approve_terminal(session, call, Some((&self.approvals, adapter.as_ref())))
                 .await;
         }
         if self.inner.uses_native_write_policy(call) {
@@ -1139,17 +1148,22 @@ impl ToolDispatcher for ProfileTools {
         let Some(request) = self.inner.external_request(call) else {
             return self.inner.approve_external(session, call).await;
         };
-        let adapter = ClientApprovalPrompt {
-            prompt: Arc::clone(prompt),
-            timeout: self.timeout,
-        };
+        let adapter = hermes_tools::prompt_hooks::with_human_input_approval_hooks(
+            Arc::new(ClientApprovalPrompt {
+                prompt: Arc::clone(prompt),
+                timeout: self.timeout,
+            }),
+            self.inner.turn_hook_handle(),
+            "rpc",
+            session.as_str(),
+        );
         let question = ApprovalRequest {
             tool_name: &request.tool,
             description: &request.description,
             scope: hermes_runtime::approval::ApprovalScope::Permanent(&request.rule),
         };
         self.approvals
-            .decide(session, &question, Some(&adapter))
+            .decide(session, &question, Some(adapter.as_ref()))
             .await
     }
 
@@ -1542,6 +1556,12 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
+            let built = built.with_error_classification_hook(
+                plugin_runtime
+                    .plugin_host()
+                    .cloned()
+                    .map(|host| host as Arc<dyn hermes_providers::pool::ErrorClassificationHook>),
+            );
             let mut built = auxiliary::apply_for_native_with_headers_and_trigger(
                 &root,
                 Some(request.session_id.as_str()),
@@ -1601,28 +1621,40 @@ impl ProfileBackend {
         .with_reasoning_redactor(hermes_tools::redact::reasoning_redactor_for_profile(
             &self.profile_root,
         ));
+        let mut hook_layers = plugin_runtime.turn_hook_layers();
+        let turn_hooks: Option<Arc<dyn hermes_runtime::TurnHooks>> = if hook_layers.is_empty() {
+            None
+        } else if hook_layers.len() == 1 {
+            Some(hook_layers.remove(0))
+        } else {
+            Some(Arc::new(
+                hermes_tools::memory_turn::CompositeTurnHooks::new(hook_layers),
+            ))
+        };
         if let Some(prompt) = request.prompts.as_ref() {
-            mcp_context.set_clarify(Arc::new(ClientClarifyPrompt {
-                prompt: Arc::clone(prompt),
-                timeout: clarify_timeout,
-            }));
-            mcp_context.set_approval(Arc::new(ClientApprovalPrompt {
-                prompt: Arc::clone(prompt),
-                timeout: approval_timeout,
-            }));
+            mcp_context.set_clarify(hermes_tools::prompt_hooks::with_human_input_clarify_hooks(
+                Arc::new(ClientClarifyPrompt {
+                    prompt: Arc::clone(prompt),
+                    timeout: clarify_timeout,
+                }),
+                turn_hooks.clone(),
+                "rpc",
+                request.session_id.as_str(),
+            ));
+            mcp_context.set_approval(hermes_tools::prompt_hooks::with_human_input_approval_hooks(
+                Arc::new(ClientApprovalPrompt {
+                    prompt: Arc::clone(prompt),
+                    timeout: approval_timeout,
+                }),
+                turn_hooks.clone(),
+                "rpc",
+                request.session_id.as_str(),
+            ));
             mcp_context.set_progress(Arc::new(ClientProgress {
                 prompt: Arc::clone(prompt),
             }));
         }
-        let mut hook_layers = plugin_runtime.turn_hook_layers();
-        if !hook_layers.is_empty() {
-            let hooks: Arc<dyn hermes_runtime::TurnHooks> = if hook_layers.len() == 1 {
-                hook_layers.remove(0)
-            } else {
-                Arc::new(hermes_tools::memory_turn::CompositeTurnHooks::new(
-                    hook_layers,
-                ))
-            };
+        if let Some(hooks) = turn_hooks {
             tools = tools.with_turn_hooks(hooks);
         }
         Ok(Prepared {

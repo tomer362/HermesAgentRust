@@ -1556,8 +1556,9 @@ mod lease;
 mod seeding;
 pub use binding::{Binding, rotates_on};
 pub use classifier::{
-    ErrorContext, FAILURE_REASON_AUTH, FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED,
-    FAILURE_REASON_MODEL_ENTITLEMENT, FAILURE_REASON_USAGE_WINDOW, classify_failure,
+    ErrorClassificationHook, ErrorContext, FAILURE_REASON_AUTH, FAILURE_REASON_BILLING,
+    FAILURE_REASON_BILLING_UNVERIFIED, FAILURE_REASON_MODEL_ENTITLEMENT,
+    FAILURE_REASON_USAGE_WINDOW, classify_failure, classify_failure_with_hook,
     normalize_error_context, redact_error_text, should_rotate_reason,
 };
 pub use fork::heal_forked_single_use_grants;

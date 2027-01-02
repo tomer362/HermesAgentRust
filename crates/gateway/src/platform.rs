@@ -312,6 +312,10 @@ fn unsupported(what: &str) -> SendResult {
     SendResult::failed(format!("{what} is not supported"), SendErrorKind::Unknown)
 }
 
+/// Gateway-owned platform-boundary hook (`gateway_platform_event`). Receives the normalized
+/// `{platform, event_type, payload}` envelope and the already-extracted auth source.
+pub type PlatformEventHook = std::sync::Arc<dyn Fn(serde_json::Value, SessionSource) + Send + Sync>;
+
 /// A messaging platform (upstream `BasePlatformAdapter`). Inbound events are produced by the
 /// platform's own listener; the gateway core consumes them as [`MessageEvent`]s.
 #[async_trait]
@@ -476,6 +480,9 @@ pub trait Platform: Send + Sync {
         _registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
     ) {
     }
+
+    /// Attach the gateway platform-boundary observer (`gateway_platform_event`).
+    fn attach_platform_event_handler(&self, _handler: PlatformEventHook) {}
 
     /// Attach the gateway slash-confirm registry so confirmation callbacks run pending handlers.
     fn attach_slash_confirm_registry(

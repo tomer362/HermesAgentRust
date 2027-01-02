@@ -2513,6 +2513,44 @@ async fn platform_event_handler_receives_authorized_edits_and_reactions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_event_boundary_hook_receives_envelope_value() {
+    let (_fake, base) = server().await;
+    let seen: Arc<Mutex<Vec<(Value, SessionSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&seen);
+    let telegram = platform(&base).with_allowed_users(["42".to_owned()]);
+    Platform::attach_platform_event_handler(
+        &telegram,
+        Arc::new(move |event, source| {
+            captured.lock().unwrap().push((event, source));
+        }),
+    );
+    let (sender, _receiver) = mpsc::channel(4);
+    let mut albums = AlbumBuffer::new();
+    let edited = json!({
+        "update_id": 1,
+        "edited_message": {
+            "message_id": 8,
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "username": "ann"},
+            "edit_date": 1767225600,
+            "text": "changed"
+        }
+    });
+    assert!(
+        telegram
+            .dispatch_update(&edited, &mut albums, 0, &sender)
+            .await
+    );
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0["platform"], "telegram");
+    assert_eq!(events[0].0["event_type"], "message_edited");
+    assert_eq!(events[0].0["payload"]["text"], "changed");
+    assert_eq!(events[0].0["payload"]["message_id"], "8");
+    assert_eq!(events[0].1.chat_id, "42");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_store_authorizes_callback_queries() {
     let (_fake, base) = server().await;
     let directory = tempfile::tempdir().unwrap();

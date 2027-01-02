@@ -182,6 +182,7 @@ pub struct TelegramPlatform {
     forum_commands_registered: Mutex<HashSet<String>>,
     forum_commands_lock: tokio::sync::Mutex<()>,
     platform_event_handler: Mutex<Option<PlatformEventHandler>>,
+    platform_event_hook: Mutex<Option<crate::platform::PlatformEventHook>>,
     topic_lanes: Mutex<HashMap<String, i64>>,
     pairing: Mutex<Option<PairingStore>>,
     live_gates: Mutex<Option<live_config::TelegramLiveGates>>,
@@ -761,6 +762,7 @@ impl TelegramPlatform {
             forum_commands_registered: Mutex::default(),
             forum_commands_lock: tokio::sync::Mutex::new(()),
             platform_event_handler: Mutex::default(),
+            platform_event_hook: Mutex::default(),
             topic_lanes: Mutex::default(),
             pairing: Mutex::default(),
             live_gates: Mutex::default(),
@@ -2625,9 +2627,14 @@ impl TelegramPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let Some(handler) = handler else {
+        let hook = self
+            .platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if handler.is_none() && hook.is_none() {
             return true;
-        };
+        }
         self.refresh_live_config();
         let pairing = self.pairing_store();
         if !is_authorized_with_config(
@@ -2639,7 +2646,12 @@ impl TelegramPlatform {
         ) {
             return true;
         }
-        handler(event, source);
+        if let Some(hook) = hook {
+            hook(event.to_value(), source.clone());
+        }
+        if let Some(handler) = handler {
+            handler(event, source);
+        }
         true
     }
 
@@ -2648,6 +2660,11 @@ impl TelegramPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+            || self
+                .platform_event_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
     }
 
     async fn flush_albums(
@@ -2998,6 +3015,13 @@ fn collect_message_ids(result: &Value, ids: &mut Vec<String>) {
 impl Platform for TelegramPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("telegram")
+    }
+
+    fn attach_platform_event_handler(&self, handler: crate::platform::PlatformEventHook) {
+        *self
+            .platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handler);
     }
 
     fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {

@@ -447,16 +447,29 @@ impl GatewayState {
         );
         dashboard.spawn_background_reapers();
         dashboard.configure_refresh_warmers(&profile_root);
+        let profile_root = profile_root.clone();
+        let prompt_hook_runtime = Arc::new(crate::prompt_hooks::LazyProfileHookRuntime::new(
+            &profile_root,
+        ));
+        let prompt_observer: Arc<dyn crate::prompt_hooks::PromptHookObserver> =
+            Arc::new(crate::prompt_hooks::RuntimePromptHookObserver::new(
+                Arc::clone(&prompt_hook_runtime) as Arc<dyn hermes_runtime::TurnHooks>,
+            ));
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
             profile_root: profile_root.clone(),
             idempotency_scope: Arc::from(idempotency_scope),
             profile_name: served_profile,
-            approvals: Arc::new(ApprovalRegistry::with_queue(Arc::new(
-                hermes_sqlite::SqliteApprovalQueue::open(&profile_root),
-            ))),
-            clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
+            approvals: Arc::new(
+                ApprovalRegistry::with_queue(Arc::new(hermes_sqlite::SqliteApprovalQueue::open(
+                    &profile_root,
+                )))
+                .with_prompt_observer(Arc::clone(&prompt_observer)),
+            ),
+            clarify: Arc::new(
+                crate::clarify::ClarifyRegistry::new().with_prompt_observer(prompt_observer),
+            ),
             runs: Arc::new(
                 runs::RunRegistry::durable(max_concurrent_runs, profile_root.clone())
                     .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
@@ -2376,6 +2389,12 @@ async fn prepare_gateway_turn_with_surfaces(
         profile_root,
         pool_key.as_deref(),
     ))?;
+    let model = model.with_error_classification_hook(
+        plugin_runtime
+            .plugin_host()
+            .cloned()
+            .map(|host| host as Arc<dyn hermes_providers::pool::ErrorClassificationHook>),
+    );
     let review_main = crate::background_review::MainRoute {
         base_url: base_url.clone(),
         model: main_model_name.clone(),

@@ -26,6 +26,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::platform::{Platform, PlatformId, SendErrorKind, SessionSource};
+use crate::prompt_hooks::{PromptHookObserver, PromptOpened, PromptSettled};
+use hermes_tools::prompt_hooks::approval_choice_outcome;
 
 /// Finished API runs kept so a late answer reports `approval_not_active`.
 const RETAINED_RUNS: usize = 256;
@@ -589,6 +591,8 @@ pub struct PendingApproval {
     pub chat_id: Option<String>,
     pub thread_id: Option<String>,
     pub sequence: u64,
+    /// Live session id for `on_session_prompt`/`on_human_input_*` observers when known.
+    pub session_id: String,
 }
 
 impl PendingApproval {
@@ -763,6 +767,8 @@ pub struct ApprovalRegistry {
     counter: AtomicU64,
     /// Optional durable projection (`sessions.sqlite3`); live waits remain process-local.
     queue: Option<Arc<SqliteApprovalQueue>>,
+    /// Optional observer for `on_human_input_*` / `on_session_prompt*` hooks.
+    observer: Option<Arc<dyn PromptHookObserver>>,
 }
 
 fn now_secs() -> f64 {
@@ -822,6 +828,70 @@ impl ApprovalRegistry {
             queue: Some(queue),
             ..Self::default()
         }
+    }
+
+    /// Attach the prompt observer that fires `on_human_input_*` and `on_session_prompt*`.
+    #[must_use]
+    pub fn with_prompt_observer(mut self, observer: Arc<dyn PromptHookObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn approval_params(snapshot: &PendingApproval) -> Value {
+        serde_json::json!({
+            "event": "approval.request",
+            "type": "approval.request",
+            "request_id": snapshot.request_id,
+            "prompt_id": snapshot.request_id,
+            "session_key": snapshot.session_key,
+            "run_id": snapshot.run_id,
+            "tool_name": snapshot.tool_name,
+            "command": snapshot.command,
+            "description": snapshot.description,
+            "pattern_keys": [snapshot.tool_name],
+            "allow_once": snapshot.allow_once,
+            "allow_session": snapshot.allow_session,
+            "allow_permanent": snapshot.allow_permanent,
+            "smart_denied": snapshot.smart_denied,
+        })
+    }
+
+    fn observer_platform(snapshot: &PendingApproval) -> String {
+        snapshot
+            .platform
+            .as_ref()
+            .map_or_else(|| "gateway".to_owned(), ToString::to_string)
+    }
+
+    fn notify_opened(&self, snapshot: &PendingApproval) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        observer.opened(PromptOpened {
+            kind: "approval",
+            prompt_id: snapshot.request_id.clone(),
+            session_id: snapshot.session_id.clone(),
+            session_key: snapshot.session_key.clone(),
+            platform: Self::observer_platform(snapshot),
+            prompt: snapshot.command.clone(),
+            params: Self::approval_params(snapshot),
+        });
+    }
+
+    fn notify_settled(&self, snapshot: &PendingApproval, outcome: &'static str) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        observer.settled(PromptSettled {
+            kind: "approval",
+            prompt_id: snapshot.request_id.clone(),
+            session_id: snapshot.session_id.clone(),
+            session_key: snapshot.session_key.clone(),
+            platform: Self::observer_platform(snapshot),
+            prompt: snapshot.command.clone(),
+            outcome,
+            reason: "settled",
+        });
     }
 
     pub fn queue(&self) -> Option<&Arc<SqliteApprovalQueue>> {
@@ -935,6 +1005,10 @@ impl ApprovalRegistry {
                         && entry.settle(ApprovalSettlement::Cancelled("run restarted".to_owned()))
                     {
                         wake(&entry);
+                        let snapshot = entry.snapshot.clone();
+                        drop(state);
+                        self.notify_settled(&snapshot, "cancelled");
+                        state = self.lock();
                     }
                 }
             }
@@ -973,6 +1047,9 @@ impl ApprovalRegistry {
         }
         drop(state);
         self.persist_scope(None, Some(run_id), ApprovalQueueStatus::Cancelled);
+        for snapshot in &retired {
+            self.notify_settled(snapshot, "cancelled");
+        }
         retired
     }
 
@@ -987,6 +1064,18 @@ impl ApprovalRegistry {
     pub fn begin_run_request(
         &self,
         run_id: &str,
+        request: &ApprovalRequest<'_>,
+        authority: Option<ApprovalAuthority>,
+    ) -> Option<String> {
+        self.begin_run_request_with_session(run_id, "", request, authority)
+    }
+
+    /// Register one pending request for an active API run with the live session id for prompt
+    /// observers (`on_session_prompt` / `on_human_input_*`).
+    pub fn begin_run_request_with_session(
+        &self,
+        run_id: &str,
+        session_id: &str,
         request: &ApprovalRequest<'_>,
         authority: Option<ApprovalAuthority>,
     ) -> Option<String> {
@@ -1014,6 +1103,7 @@ impl ApprovalRegistry {
             chat_id: None,
             thread_id: None,
             sequence,
+            session_id: session_id.to_owned(),
         };
         let entry = Arc::new(Entry {
             snapshot: snapshot.clone(),
@@ -1029,6 +1119,7 @@ impl ApprovalRegistry {
         self.trim_entries(&mut state);
         drop(state);
         self.persist_pending(&snapshot);
+        self.notify_opened(&snapshot);
         Some(request_id)
     }
 
@@ -1056,6 +1147,7 @@ impl ApprovalRegistry {
             chat_id: approval.source.map(|source| source.chat_id.clone()),
             thread_id: approval.source.and_then(|source| source.thread_id.clone()),
             sequence,
+            session_id: String::new(),
         }
     }
 
@@ -1089,6 +1181,7 @@ impl ApprovalRegistry {
         let request_id = self.insert_snapshot(&mut state, snapshot.clone());
         drop(state);
         self.persist_pending(&snapshot);
+        self.notify_opened(&snapshot);
         request_id
     }
 
@@ -1113,6 +1206,7 @@ impl ApprovalRegistry {
             chat_id: approval.source.map(|source| source.chat_id.clone()),
             thread_id: approval.source.and_then(|source| source.thread_id.clone()),
             sequence: 0,
+            session_id: String::new(),
         };
         let leader = state
             .session_index
@@ -1130,6 +1224,7 @@ impl ApprovalRegistry {
         let request_id = self.insert_snapshot(&mut state, snapshot.clone());
         drop(state);
         self.persist_pending(&snapshot);
+        self.notify_opened(&snapshot);
         PendingRegistration::Leader(request_id)
     }
 
@@ -1244,6 +1339,7 @@ impl ApprovalRegistry {
                 ApprovalQueueStatus::Resolved,
                 Some(choice_name(choice)),
             );
+            self.notify_settled(snapshot, approval_choice_outcome(choice));
         }
         if resolved == 0 {
             Resolution::NotPending
@@ -1317,6 +1413,7 @@ impl ApprovalRegistry {
                 ApprovalQueueStatus::Resolved,
                 Some(choice_name(choice)),
             );
+            self.notify_settled(snapshot, approval_choice_outcome(choice));
         }
         Ok(resolved)
     }
@@ -1353,6 +1450,7 @@ impl ApprovalRegistry {
                 ApprovalQueueStatus::Resolved,
                 Some(choice_name(choice)),
             );
+            self.notify_settled(&snapshot, approval_choice_outcome(choice));
             Ok(Some(snapshot))
         } else {
             Ok(None)
@@ -1428,6 +1526,7 @@ impl ApprovalRegistry {
         drop(state);
         if settled {
             self.persist_settled(&snapshot, ApprovalQueueStatus::TimedOut, None);
+            self.notify_settled(&snapshot, "timeout");
         }
         settled
     }
@@ -1445,6 +1544,7 @@ impl ApprovalRegistry {
             wake(&entry);
             drop(state);
             self.persist_settled(&snapshot, ApprovalQueueStatus::Cancelled, None);
+            self.notify_settled(&snapshot, "cancelled");
             Some(snapshot)
         } else {
             None
@@ -1467,6 +1567,9 @@ impl ApprovalRegistry {
         }
         drop(state);
         self.persist_scope(Some(session_key), None, ApprovalQueueStatus::Cancelled);
+        for snapshot in &retired {
+            self.notify_settled(snapshot, "cancelled");
+        }
         retired
     }
 
@@ -1486,6 +1589,9 @@ impl ApprovalRegistry {
         }
         drop(state);
         self.persist_scope(None, None, ApprovalQueueStatus::Cancelled);
+        for snapshot in &retired {
+            self.notify_settled(snapshot, "cancelled");
+        }
         retired
     }
 
@@ -1571,6 +1677,7 @@ impl ApprovalRegistry {
         drop(state);
         if withdrawn {
             self.persist_settled(&snapshot, ApprovalQueueStatus::Cancelled, None);
+            self.notify_settled(&snapshot, "cancelled");
         }
     }
 }
@@ -2770,5 +2877,119 @@ mod tests {
             .resolve_request_for_actor(&follower.request_id, PromptChoice::Deny, "1", &[], true)
             .unwrap();
         assert_eq!(fourth.await.unwrap(), PromptChoice::Deny);
+    }
+}
+
+#[cfg(test)]
+mod prompt_observer_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        opened: StdMutex<Vec<PromptOpened>>,
+        settled: StdMutex<Vec<PromptSettled>>,
+    }
+
+    impl PromptHookObserver for RecordingObserver {
+        fn opened(&self, event: PromptOpened) {
+            self.opened.lock().unwrap().push(event);
+        }
+        fn settled(&self, event: PromptSettled) {
+            self.settled.lock().unwrap().push(event);
+        }
+    }
+
+    fn approval() -> NewApproval<'static> {
+        NewApproval {
+            session_key: "agent:main:telegram:dm:1",
+            tool_name: "terminal",
+            description: "rm -rf /tmp/x",
+            allow_once: true,
+            allow_session: true,
+            allow_permanent: false,
+            smart_denied: false,
+            authority: ApprovalAuthority::default(),
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_registry_reports_prompt_open_and_settle_once() {
+        let observer = Arc::new(RecordingObserver::default());
+        let registry = ApprovalRegistry::default().with_prompt_observer(Arc::clone(&observer) as _);
+        let id = registry.register_pending(approval());
+        {
+            let opened = observer.opened.lock().unwrap();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].kind, "approval");
+            assert_eq!(opened[0].prompt_id, id);
+            assert_eq!(opened[0].session_key, "agent:main:telegram:dm:1");
+            assert_eq!(opened[0].platform, "gateway");
+            assert_eq!(opened[0].prompt, "rm -rf /tmp/x");
+            assert_eq!(opened[0].params["event"], "approval.request");
+            assert_eq!(opened[0].params["request_id"], id);
+            assert_eq!(opened[0].params["command"], "rm -rf /tmp/x");
+        }
+        // A coalesced follower shares the leader prompt and does not open a second one.
+        let follower = registry.register_pending_coalesced(approval());
+        assert!(matches!(follower, PendingRegistration::Follower { leader_id } if leader_id == id));
+        assert_eq!(observer.opened.lock().unwrap().len(), 1);
+        let resolved = registry
+            .resolve_request_for_actor(&id, PromptChoice::Session, "1", &[], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.request_id, id);
+        {
+            let settled = observer.settled.lock().unwrap();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].prompt_id, id);
+            assert_eq!(settled[0].outcome, "session");
+            assert_eq!(settled[0].reason, "settled");
+            assert_eq!(settled[0].prompt, "rm -rf /tmp/x");
+        }
+        let second = registry.register_pending(NewApproval {
+            session_key: "sk",
+            ..approval()
+        });
+        assert_eq!(observer.opened.lock().unwrap().len(), 2);
+        assert!(registry.settle_timeout(&second));
+        assert_eq!(observer.settled.lock().unwrap()[1].outcome, "timeout");
+        let third = registry.register_pending(NewApproval {
+            session_key: "sk",
+            ..approval()
+        });
+        registry.clear_session("sk", "turn ended");
+        assert_eq!(observer.opened.lock().unwrap().len(), 3);
+        let settled = observer.settled.lock().unwrap();
+        assert_eq!(settled.len(), 3);
+        assert_eq!(settled[2].prompt_id, third);
+        assert_eq!(settled[2].outcome, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn api_run_request_observer_keeps_session_id() {
+        let observer = Arc::new(RecordingObserver::default());
+        let registry = ApprovalRegistry::default().with_prompt_observer(Arc::clone(&observer) as _);
+        registry.register("run-1", &Arc::<str>::from("owner"));
+        let request = ApprovalRequest {
+            tool_name: "terminal",
+            description: "danger",
+            scope: ApprovalScope::Once,
+        };
+        let id = registry
+            .begin_run_request_with_session("run-1", "sess-1", &request, None)
+            .unwrap();
+        {
+            let opened = observer.opened.lock().unwrap();
+            assert_eq!(opened[0].session_id, "sess-1");
+            assert_eq!(opened[0].session_key, "run-1");
+            assert_eq!(opened[0].platform, "gateway");
+        }
+        let _ = registry.resolve("run-1", "owner", Some(&id), false, PromptChoice::Deny);
+        let settled = observer.settled.lock().unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].session_id, "sess-1");
+        assert_eq!(settled[0].outcome, "deny");
     }
 }

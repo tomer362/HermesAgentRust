@@ -136,6 +136,33 @@ fn dm(user: &str, text: &str) -> MessageEvent {
 }
 
 #[tokio::test]
+async fn gateway_platform_event_is_authorized_and_dispatched() {
+    let h = harness(HookRunner::default());
+    let mut source = SessionSource::new(PlatformId::new("telegram"), "1");
+    source.user_id = Some("1".to_owned());
+    let event = json!({
+        "platform": "telegram",
+        "event_type": "reaction",
+        "payload": {"emojis": ["👍"], "chat_id": "1", "message_id": "9"},
+    });
+    assert!(
+        h.router
+            .handle_platform_event(event.clone(), source.clone())
+            .await
+    );
+    let calls = h.runner.hook_calls("gateway_platform_event");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["platform"], "telegram");
+    assert_eq!(calls[0]["event_type"], "reaction");
+    assert_eq!(calls[0]["payload"]["emojis"][0], "👍");
+
+    let mut denied = source.clone();
+    denied.user_id = Some("2".to_owned());
+    assert!(!h.router.handle_platform_event(event, denied).await);
+    assert_eq!(h.runner.hook_calls("gateway_platform_event").len(), 1);
+}
+
+#[tokio::test]
 async fn gateway_pre_dispatch_rewrites_and_skips_before_admission() {
     let h = harness(HookRunner::with_handler(|name, payload| match name {
         "pre_gateway_dispatch" => match payload["text"].as_str() {

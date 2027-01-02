@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -883,6 +885,122 @@ async fn binding_recover_error_classifies_body_redacts_secret_and_records_verdic
             .entries()
             .iter()
             .all(|entry| entry.last_status.is_none())
+    );
+}
+
+struct RecordingClassificationHook {
+    seen: std::sync::Mutex<Vec<Value>>,
+    verdict: Option<Value>,
+}
+
+#[async_trait::async_trait]
+impl ErrorClassificationHook for RecordingClassificationHook {
+    async fn classify(&self, payload: Value) -> Option<Value> {
+        self.seen.lock().unwrap().push(payload);
+        self.verdict.clone()
+    }
+}
+
+#[tokio::test]
+async fn binding_consults_plugin_error_classification_before_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    pool_for(
+        &dir,
+        "openrouter",
+        &["sk-key-one-secret", "sk-key-two-secret"],
+    );
+    let hook = Arc::new(RecordingClassificationHook {
+        seen: std::sync::Mutex::new(Vec::new()),
+        verdict: Some(json!({
+            "reason": "billing",
+            "message": "plugin classified as billing",
+            "retryable": false,
+            "should_rotate_credential": true,
+        })),
+    });
+    let mut binding = Binding::attach(dir.path(), "openrouter")
+        .unwrap()
+        .unwrap()
+        .with_error_classification_hook(
+            Some(Arc::clone(&hook) as Arc<dyn ErrorClassificationHook>),
+        );
+    let mut refreshed = false;
+    let body = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
+            "message": "Rate limit exceeded for sk-key-one-secret"
+        }
+    })
+    .to_string();
+    let key = binding
+        .recover_error(
+            429,
+            Some(&body),
+            &[],
+            Some("openrouter/model"),
+            "model HTTP status 429",
+            &mut refreshed,
+        )
+        .await;
+    assert_eq!(key.as_deref(), Some("sk-key-two-secret"));
+    let seen = hook.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["provider"], "openrouter");
+    assert_eq!(seen[0]["model"], "openrouter/model");
+    assert_eq!(seen[0]["status_code"], 429);
+    assert_eq!(seen[0]["error_type"], "rate_limit_error");
+    assert_eq!(seen[0]["error_code"], "rate_limit_exceeded");
+    assert_eq!(seen[0]["error_body"]["error"]["type"], "rate_limit_error");
+    let stored =
+        Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &|_| None).unwrap();
+    let failed = stored
+        .entries()
+        .iter()
+        .find(|entry| entry.access_token == "sk-key-one-secret")
+        .unwrap();
+    assert_eq!(
+        failed.extra.get("failure_reason").and_then(Value::as_str),
+        Some("billing")
+    );
+    assert_eq!(
+        failed.last_error_message.as_deref(),
+        Some("plugin classified as billing")
+    );
+}
+
+#[tokio::test]
+async fn binding_ignores_invalid_plugin_classification_and_uses_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    pool_for(
+        &dir,
+        "openrouter",
+        &["sk-key-one-secret", "sk-key-two-secret"],
+    );
+    let hook = Arc::new(RecordingClassificationHook {
+        seen: std::sync::Mutex::new(Vec::new()),
+        verdict: Some(json!({"reason": "not-a-real-reason"})),
+    });
+    let mut binding = Binding::attach(dir.path(), "openrouter")
+        .unwrap()
+        .unwrap()
+        .with_error_classification_hook(Some(hook as Arc<dyn ErrorClassificationHook>));
+    let mut refreshed = false;
+    let body = json!({"error": {"message": "Rate limit exceeded"}}).to_string();
+    let key = binding
+        .recover_error(429, Some(&body), &[], Some("m"), "429", &mut refreshed)
+        .await;
+    assert_eq!(key.as_deref(), Some("sk-key-two-secret"));
+    let stored =
+        Pool::load_with_env(dir.path(), "openrouter", Strategy::FillFirst, &|_| None).unwrap();
+    let failed = stored
+        .entries()
+        .iter()
+        .find(|entry| entry.access_token == "sk-key-one-secret")
+        .unwrap();
+    assert_eq!(
+        failed.extra.get("failure_reason").and_then(Value::as_str),
+        Some("rate_limit")
     );
 }
 

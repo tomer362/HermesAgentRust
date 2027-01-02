@@ -180,6 +180,24 @@ impl ChatModel {
         Ok(self)
     }
 
+    /// Attach the plugin `transform_api_error_classification` hook consulted before the built-in
+    /// error classifier (a pool without a lease ignores it).
+    #[must_use]
+    pub fn with_error_classification_hook(
+        mut self,
+        hook: Option<Arc<dyn crate::pool::ErrorClassificationHook>>,
+    ) -> Self {
+        let Some(hook) = hook else {
+            return self;
+        };
+        if let Some(slot) = self.pool_slot()
+            && let Some(binding) = slot.as_deref_mut()
+        {
+            binding.set_error_classification_hook(Some(hook));
+        }
+        self
+    }
+
     /// Draw this client's bearer from a `key_cmd` token source on every request.
     pub fn with_key_source(mut self, source: Arc<CommandTokenSource>) -> Self {
         match &mut self {

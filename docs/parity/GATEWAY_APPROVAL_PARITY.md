@@ -67,7 +67,8 @@ compared with upstream `403e21026342e4fb5856fee10926213e10b9e678` (`approval/gat
 - `crates/gateway/src/approval.rs` unit tests: authority/config/timeout formatting; registry
   resolution, refusal, FIFO, resolve-all, clear and fake-clock timeout/cancel; messaging prompt
   card/text resolution, timeout retirement, cancellation retirement, forbidden delivery
-  fail-closed, and `SessionApprovals` binding.
+  fail-closed, `SessionApprovals` binding, and prompt-observer open/settle/coalesced/API-session
+  reporting; `crates/gateway/src/clarify.rs` observer open/resolve/cancel coverage.
 - `crates/gateway/src/router/tests.rs`: `/approve`/`/deny` actor authorization, all/scope/reason,
   no-pending replies, card retirement, stop/reset/busy-interrupt cancellation, and a
   messaging-turn approval end-to-end text resolution through `TurnRequest.approval`.
@@ -109,8 +110,10 @@ compared with upstream `403e21026342e4fb5856fee10926213e10b9e678` (`approval/gat
 
 - Entries are process-local live waiters (projections are durable, but a restarted host does not
   reattach waiters); session-authority execution generations/epoch fencing, background-child
-  approval leases, smart-approval/denial-breaker flows and approval plugin lifecycle hooks are not
-  ported.
+  approval leases, smart-approval/denial-breaker flows and approval plugin lifecycle hooks on
+  non-gateway transports remain ported only for the gateway approval/clarify registries and
+  CLI/RPC `on_human_input_*` prompt wrappers (`on_session_prompt*` fires from the gateway
+  registries).
 - Slash-policy admin lists are read for the approval's own chat scope on messaging authority
   resolution; full relay/native platform-extra policy propagation and `approvers_only` silent
   refusal in every peer-bot UI variant remain bounded.

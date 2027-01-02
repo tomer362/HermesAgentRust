@@ -64,6 +64,7 @@ pub mod portal_connectors;
 pub mod post_setup;
 pub use hermes_config::profile_config;
 pub mod profile_store;
+pub mod prompt_hooks;
 pub mod read_file;
 pub mod redact;
 pub mod registry;

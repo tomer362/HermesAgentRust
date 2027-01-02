@@ -9,6 +9,7 @@
 
 use std::sync::OnceLock;
 
+use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
 
@@ -577,6 +578,106 @@ pub fn should_rotate_reason(reason: Option<&str>) -> bool {
                 | FAILURE_REASON_MODEL_ENTITLEMENT
         )
     )
+}
+
+/// Injectable plugin hook for upstream `transform_api_error_classification`.
+///
+/// Implementations receive the failed-call payload before the built-in classifier and return
+/// the first valid override object (`{"reason": <FailoverReason>, ...}`) or `None`.
+#[async_trait]
+pub trait ErrorClassificationHook: Send + Sync {
+    async fn classify(&self, payload: Value) -> Option<Value>;
+}
+
+/// Convert one validated plugin override into a pool [`Failure`]. The reason has already been
+/// checked against upstream `FailoverReason` names and the message/context bounded.
+fn failure_from_override(
+    verdict: &Value,
+    status: Option<u16>,
+    context: ErrorContext,
+    model: Option<&str>,
+) -> Failure {
+    let reason = verdict
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    let message = verdict
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .or(context.message.clone());
+    Failure {
+        status,
+        reason: context.reason.clone(),
+        message,
+        reset_at: context.reset_at,
+        dead: false,
+        failure_reason: Some(reason),
+        model: model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned),
+        model_scoped: false,
+    }
+}
+
+fn error_type_of(body: &Value) -> String {
+    body.get("error")
+        .and_then(|error| {
+            error
+                .get("type")
+                .or_else(|| error.get("code"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| body.get("type").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Classify one failed provider response, consulting the optional plugin hook first
+/// (run-all-then-pick-first upstream `get_plugin_error_classification`). Any invalid or missing
+/// hook result falls through to [`classify_failure`].
+#[allow(clippy::too_many_arguments)]
+pub async fn classify_failure_with_hook(
+    hook: Option<&dyn ErrorClassificationHook>,
+    status: Option<u16>,
+    body: &str,
+    headers: &[(String, String)],
+    provider: Option<&str>,
+    model: Option<&str>,
+    now: f64,
+    known_secrets: &[&str],
+) -> Failure {
+    if let Some(hook) = hook {
+        let json: Option<Value> = serde_json::from_str(body).ok();
+        let body_value = json.unwrap_or_else(|| Value::String(body.trim().to_owned()));
+        let context = normalize_error_context(&body_value, headers, known_secrets, now);
+        let error_body = body_value.as_object().map(|_| &body_value);
+        let payload = hermes_runtime::native_hooks::build_error_classification_payload(
+            provider.unwrap_or_default(),
+            model.unwrap_or_default(),
+            status,
+            &error_type_of(&body_value),
+            context.reason.as_deref().unwrap_or_default(),
+            context.message.as_deref().unwrap_or(body),
+            error_body,
+            0,
+            0,
+            0,
+        );
+        if let Some(raw) = hook.classify(payload).await
+            && let Some(verdict) =
+                hermes_runtime::native_hooks::error_classification_override(&[raw])
+        {
+            return failure_from_override(&verdict, status, context, model);
+        }
+    }
+    classify_failure(status, body, headers, provider, model, now, known_secrets)
 }
 
 /// Classify one failed provider response into a pool [`Failure`].

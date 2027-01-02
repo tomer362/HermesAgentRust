@@ -3949,3 +3949,85 @@ async fn discord_send_multiple_images_batches_ten_and_rejects_empty() {
     .await;
     assert!(!missing.success);
 }
+
+#[test]
+fn platform_events_normalize_discord_edits_deletes_and_threads() {
+    let platform = platform("http://127.0.0.1:1");
+    let seen: Arc<Mutex<Vec<(Value, SessionSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&seen);
+    let platform = platform.with_platform_event_handler(move |event, source| {
+        captured.lock().unwrap().push((event, source));
+    });
+    // Cache a thread channel and a message author.
+    platform.cache_channel(
+        &json!({"id": "600", "type": 11, "name": "ops", "parent_id": "500", "guild_id": "900"}),
+        None,
+        None,
+    );
+    platform.remember_message_author(&json!({
+        "id": "10",
+        "channel_id": "600",
+        "author": {"id": "200", "username": "ann", "global_name": "Ann Lee", "bot": false},
+    }));
+    platform.emit_message_edited_event(&json!({
+        "id": "10",
+        "channel_id": "600",
+        "content": "changed",
+        "edited_timestamp": "2026-01-02T00:00:00+00:00",
+        "author": {"id": "200", "username": "ann", "global_name": "Ann Lee"},
+    }));
+    platform.emit_message_deleted_event(&json!({"id": "10", "channel_id": "600"}));
+    platform.emit_thread_created_event(&json!({
+        "id": "601",
+        "parent_id": "500",
+        "name": "triage",
+        "owner_id": "300",
+    }));
+    platform.emit_thread_renamed_event(
+        &json!({"id": "601", "parent_id": "500", "name": "triage-v2", "owner_id": "300"}),
+        Some("triage".to_owned()),
+    );
+    // Bot edits, uncached deletions and no-op renames never fire.
+    platform.emit_message_edited_event(&json!({
+        "id": "11",
+        "channel_id": "600",
+        "content": "stream",
+        "author": {"id": "1100", "username": "bot", "bot": true},
+    }));
+    platform.emit_message_deleted_event(&json!({"id": "999", "channel_id": "600"}));
+    platform.emit_thread_renamed_event(
+        &json!({"id": "601", "parent_id": "500", "name": "triage-v2", "owner_id": "300"}),
+        Some("triage-v2".to_owned()),
+    );
+
+    let events = seen.lock().unwrap();
+    let types: Vec<&str> = events
+        .iter()
+        .map(|(event, _)| event["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "message_edited",
+            "message_deleted",
+            "thread_created",
+            "thread_renamed"
+        ]
+    );
+    assert_eq!(events[0].0["platform"], "discord");
+    assert_eq!(events[0].0["payload"]["chat_id"], "600");
+    assert_eq!(events[0].0["payload"]["thread_id"], "600");
+    assert_eq!(events[0].0["payload"]["text"], "changed");
+    assert_eq!(
+        events[0].0["payload"]["edited_at"],
+        "2026-01-02T00:00:00+00:00"
+    );
+    assert_eq!(events[0].1.user_id.as_deref(), Some("200"));
+    assert_eq!(events[0].1.chat_type, ChatType::Thread);
+    assert_eq!(events[1].0["payload"]["author_id"], "200");
+    assert_eq!(events[2].0["payload"]["name"], "triage");
+    assert_eq!(events[2].0["payload"]["owner_id"], "300");
+    assert_eq!(events[2].1.user_id.as_deref(), Some("300"));
+    assert_eq!(events[3].0["payload"]["old_name"], "triage");
+    assert_eq!(events[3].0["payload"]["new_name"], "triage-v2");
+}
