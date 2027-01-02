@@ -197,6 +197,37 @@ fn builtin_usage_fetcher_reads_nous_portal_and_opencode_go_through_injected_json
 }
 
 #[test]
+fn builtin_usage_fetcher_surfaces_nous_portal_error_payloads() {
+    let root = tempdir().unwrap();
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {"nous": {
+                "access_token": "portal-secret-token",
+                "portal_base_url": "https://portal.loopback"
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        "https://portal.loopback/api/oauth/account".to_owned(),
+        json!({"error": "token_expired"}),
+    );
+    let source = Arc::new(FakeSource {
+        responses,
+        seen: Mutex::new(Vec::new()),
+    });
+    let fetcher = BuiltinUsageFetcher::new(root.path(), source);
+    let error = fetcher
+        .fetch(&UsageWarmRequest::provider("nous"), 1_000.0)
+        .unwrap_err();
+    assert_eq!(error, "token_expired");
+}
+
+#[test]
 fn opencode_go_parser_skips_missing_and_invalid_percent_rows() {
     let snapshot = parse_opencode_go_usage_payload(
         &json!({"usage": {

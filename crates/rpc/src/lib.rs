@@ -60,6 +60,7 @@ pub mod admissions;
 pub mod attachments;
 pub mod backend;
 pub mod billing;
+pub mod billing_portal;
 pub mod browser;
 pub mod cli_ops;
 pub mod commands;

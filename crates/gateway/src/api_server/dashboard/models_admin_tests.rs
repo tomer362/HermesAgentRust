@@ -2383,3 +2383,118 @@ async fn model_options_non_refresh_warms_registered_plugin_provider_through_hook
     assert_eq!(row["usage"]["windows"][0]["used_percent"], 42.0);
     assert_eq!(usage_worker.pending(), 0, "usage refresh throttled");
 }
+
+struct FakePortalAccountSeams {
+    document: Value,
+    account: Value,
+}
+
+impl hermes_providers::nous_account::PortalAccountSeams for FakePortalAccountSeams {
+    fn auth_document(
+        &self,
+        _profile: &std::path::Path,
+    ) -> Result<Option<Value>, hermes_providers::nous_account::PortalAccountError> {
+        Ok(Some(self.document.clone()))
+    }
+
+    fn fetch_account(
+        &self,
+        _portal_base_url: &str,
+        _token: &str,
+    ) -> Result<Value, hermes_providers::nous_account::PortalAccountError> {
+        Ok(self.account.clone())
+    }
+
+    fn env(&self, _profile: &std::path::Path, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn dashboard_nous_row_reads_plan_usage_from_normalized_account_snapshot_cache() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: z-ai/glm-5.3\n  provider: nous\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env"), "NOUS_API_KEY=nous-live-test-key\n").unwrap();
+    let auth = json!({
+        "version": 1,
+        "providers": {
+            "nous": {
+                "access_token": "opaque-snapshot-token",
+                "portal_base_url": "https://portal.example.test"
+            }
+        }
+    });
+    std::fs::write(root.join("auth.json"), auth.to_string()).unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seams = FakePortalAccountSeams {
+        document: auth,
+        account: json!({
+            "subscription": {"plan": "Window Plan"},
+            "paid_service_access": {
+                "allowed": true,
+                "paid_access": true,
+                "purchased_credits_remaining": 5.0
+            },
+            "usage_window": {
+                "gauges": [
+                    {"id": "day", "scope": "all", "label": "Today", "used_bp": 5000,
+                     "resets_at_ms": now_ms + 3_600_000},
+                    {"id": "week", "scope": "all", "label": "This week", "used_bp": 2500,
+                     "resets_at_ms": now_ms + 86_400_000}
+                ],
+                "featured_model_ids": ["openai/gpt-6.2-sol"],
+                "keep_going_on_credits": true
+            }
+        }),
+    };
+    hermes_providers::nous_account::reset_nous_portal_account_info_cache(&root);
+    let info = hermes_providers::nous_account::get_nous_portal_account_info_with(
+        &root,
+        &seams,
+        &hermes_providers::nous_account::PortalAccountOptions {
+            force_fresh: true,
+            ..hermes_providers::nous_account::PortalAccountOptions::default()
+        },
+    );
+    assert_eq!(info.org_slug, None);
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let options: Value = admin_client()
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nous = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "nous")
+        .unwrap();
+    assert_eq!(nous["plan_usage"]["kind"], "usage_window", "{nous}");
+    assert_eq!(
+        nous["usage"]["plan_usage"]["kind"], "usage_window",
+        "{nous}"
+    );
+    assert_eq!(
+        nous["plan_usage"]["plan"].as_str(),
+        Some("Window Plan"),
+        "{nous}"
+    );
+    assert_eq!(
+        nous["plan_usage"]["gauges"].as_array().unwrap().len(),
+        2,
+        "{nous}"
+    );
+    assert_eq!(
+        nous["plan_usage"]["gauges"][0]["left_fraction"], 0.5,
+        "{nous}"
+    );
+    hermes_providers::nous_account::reset_nous_portal_account_info_cache(&root);
+}

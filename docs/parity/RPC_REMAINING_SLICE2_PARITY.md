@@ -51,10 +51,12 @@ services are injectable seams with typed fail-closed defaults; no tests use netw
   and `connection.respond` with owner/params/answer validation, upstream refusal envelopes
   (`4000/4001/4002/4004/4031/4032/5034`), and injectable `ConnectorRegistry` seam (default
   fail-closed).
-- **Billing** (`crates/rpc/src/billing.rs`): `billing.state/step_up/charge/charge_status/
+- **Billing** (`crates/rpc/src/billing.rs`, `billing_portal.rs`): `billing.state/step_up/charge/charge_status/
   auto_reload/keep_going_on_credits`, `subscription.state/preview/change/resume/upgrade`,
   `usage.bars` — fail-open structured envelopes, upstream invalid-request messages, idempotency
-  key echo, injectable `BillingBackend`.
+  key echo, injectable `BillingBackend`; the default `ProfileBillingBackend` reads Portal
+  billing/subscription state through `BillingPortal` and attaches normalized account snapshot
+  `usage`/`plan_usage` (`crates/rpc/tests/billing_profile_depth.rs`).
 - **Cron** (`crates/rpc/src/cron.rs`): `cron.manage` over `hermes_tools::cronjob_manage` plus
   canonical `cron.submit/status/cancel/recover` backed by `gateway_admissions` and `state_meta`
   request projection (deterministic session ids, idempotent retries, `missing`/`admission_conflict`
