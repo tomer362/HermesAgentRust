@@ -8,9 +8,11 @@
 //! All network and auth-store seams are injectable: tests drive the portal create/exchange/account
 //! probes through [`crate::hosted_connectors::PortalTransport`] and a fixed clock without I/O
 //! beyond the temp profile's `auth.json` and the root's `shared/nous_auth.json` store. The shared
-//! cross-profile store is adopted/reconciled and dead guests are retired (`clear_dead_guest`);
-//! browser challenges and proof-of-work are not ported, so a challenge answer maps to the upstream
-//! refusal copy.
+//! cross-profile store is adopted/reconciled under a cross-process lock file and dead guests are
+//! retired (`clear_dead_guest`). Browser challenges (`428 challenge_required`) are parsed and
+//! worked through [`crate::guest_challenge`] with an injectable presenter/clock/sleeper seam:
+//! poll `/api/anonymous/challenge/status`, re-mint once, then surface the pending refusal; a
+//! `pow_` response remains the separate proof-of-work refusal (the portal page owns that check).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,10 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
+use crate::guest_challenge::{
+    BrowserChallenge, CHALLENGE_WAIT_SECONDS, ChallengeOptions, ChallengeSurface, clear_pending,
+    gave_up_recently, give_up, host_outcome, parse_browser_challenge, record_challenge,
+};
 use crate::hosted_connectors::{
     PortalHttpRequest, PortalHttpResponse, PortalTransport, ReqwestPortalTransport,
     profile_for_auth,
@@ -105,6 +111,8 @@ pub struct GuestMintError {
     pub message: String,
     pub retryable: bool,
     pub retry_after: f64,
+    /// A parsed browser challenge the caller may work before retrying the exchange.
+    pub challenge: Option<Box<BrowserChallenge>>,
 }
 
 impl std::fmt::Display for GuestMintError {
@@ -134,7 +142,33 @@ impl MintFailure {
             message: anon_failure_copy(&self.code, Some(self.retry_after)),
             retryable: self.retryable,
             retry_after: self.retry_after,
+            challenge: None,
         }
+    }
+}
+
+fn challenge_required_error(challenge: BrowserChallenge) -> GuestMintError {
+    GuestMintError {
+        code: ANON_CHALLENGE_REQUIRED.to_owned(),
+        message: anon_failure_copy(ANON_CHALLENGE_REQUIRED, None),
+        retryable: true,
+        retry_after: 0.0,
+        challenge: Some(Box::new(challenge)),
+    }
+}
+
+fn still_pending_error(host_hint: bool) -> GuestMintError {
+    let message = if host_hint {
+        "The quick check couldn't finish. Try again.".to_owned()
+    } else {
+        anon_failure_copy(ANON_CHALLENGE_REQUIRED, None)
+    };
+    GuestMintError {
+        code: ANON_CHALLENGE_REQUIRED.to_owned(),
+        message,
+        retryable: true,
+        retry_after: 0.0,
+        challenge: None,
     }
 }
 
@@ -434,7 +468,22 @@ fn shared_shape(state: &Value) -> Map<String, Value> {
     shape
 }
 
-fn write_shared_nous_state(profile: &Path, state: &Value, renewal: bool) {
+/// Cross-process lock for the shared Nous store (`<shared>/nous_auth.lock`, matching upstream
+/// `_nous_shared_store_lock`'s `with_suffix(".lock")`). Lock files are opened create-if-missing;
+/// a failure to create/open the lock falls back to the unlocked path (best-effort, never blocks
+/// a guest mint on a read-only shared directory).
+fn with_shared_store_lock<T>(profile: &Path, action: impl FnOnce() -> T) -> T {
+    let path = shared_store_path(profile).with_extension("lock");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(_guard) = hermes_config::file_lock::FileLock::acquire(&path) else {
+        return action();
+    };
+    action()
+}
+
+fn write_shared_nous_state_locked(profile: &Path, state: &Value, renewal: bool) {
     let shareable = nonempty_string(state.get("anon_token")).is_some()
         || (nonempty_string(state.get("refresh_token")).is_some()
             && nonempty_string(state.get("access_token")).is_some());
@@ -469,41 +518,54 @@ fn write_shared_nous_state(profile: &Path, state: &Value, renewal: bool) {
     );
 }
 
+fn write_shared_nous_state(profile: &Path, state: &Value, renewal: bool) {
+    with_shared_store_lock(profile, || {
+        write_shared_nous_state_locked(profile, state, renewal)
+    });
+}
+
 /// Adopt the shared store's identity when it differs from this profile's and the profile
 /// is not keeping an account over a shared guest (`_reconcile_and_provision`), or seed the
 /// shared store from the profile's existing identity when it is empty.
 fn reconcile_shared_identity(profile: &Path) -> Option<Value> {
-    let profile_state = raw_nous_state(profile);
-    let shared = read_shared_nous_state(profile);
-    let account_kept = profile_state
-        .as_ref()
-        .is_some_and(|state| !is_guest_state(state))
-        && shared.as_ref().is_some_and(is_guest_state);
-    if shared.is_some()
-        && !account_kept
-        && shared_identity_key(shared.as_ref()) != shared_identity_key(profile_state.as_ref())
-    {
-        let mut adopted = shared.clone().unwrap_or_else(|| json!({}));
-        if let Some(object) = adopted.as_object_mut() {
-            object.remove("renewal");
+    with_shared_store_lock(profile, || {
+        let profile_state = raw_nous_state(profile);
+        let shared = read_shared_nous_state(profile);
+        let account_kept = profile_state
+            .as_ref()
+            .is_some_and(|state| !is_guest_state(state))
+            && shared.as_ref().is_some_and(is_guest_state);
+        if shared.is_some()
+            && !account_kept
+            && shared_identity_key(shared.as_ref()) != shared_identity_key(profile_state.as_ref())
+        {
+            let mut adopted = shared.clone().unwrap_or_else(|| json!({}));
+            if let Some(object) = adopted.as_object_mut() {
+                object.remove("renewal");
+            }
+            if save_adopted_nous_state(profile, &adopted).is_ok() {
+                return Some(adopted);
+            }
         }
-        if save_adopted_nous_state(profile, &adopted).is_ok() {
-            return Some(adopted);
+        if let Some(state) = profile_state {
+            if shared.is_none() {
+                write_shared_nous_state_locked(profile, &state, false);
+            }
+            return Some(state);
         }
-    }
-    if let Some(state) = profile_state {
-        if shared.is_none() {
-            write_shared_nous_state(profile, &state, false);
-        }
-        return Some(state);
-    }
-    None
+        None
+    })
 }
 
 /// Retire a dead guest so the next need re-mints (`anon_auth.clear_dead_guest`). Only the
 /// identity that actually failed is removed from the shared store; a profile's non-guest
 /// account is never removed, and the mint failure memo is cleared.
 pub fn clear_dead_guest(profile: &Path, _reason: &str, dead_token: Option<&str>) {
+    with_shared_store_lock(profile, || clear_dead_guest_locked(profile, dead_token));
+    clear_failure(profile);
+}
+
+fn clear_dead_guest_locked(profile: &Path, dead_token: Option<&str>) {
     let path = auth_store_path(profile);
     if let Ok(text) = std::fs::read_to_string(&path) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -569,7 +631,6 @@ pub fn clear_dead_guest(profile: &Path, _reason: &str, dead_token: Option<&str>)
             let _ = std::fs::remove_file(shared_store_path(profile));
         }
     }
-    clear_failure(profile);
 }
 
 fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -891,6 +952,12 @@ fn exchange_and_save(
         transport,
     )
     .map_err(|_| note_failure(profile, ANON_UNREACHABLE, None, now))?;
+    if response.status == 428
+        && response.body.get("error").and_then(Value::as_str) == Some("challenge_required")
+        && let Some(challenge) = parse_browser_challenge(&response.body, portal_origin)
+    {
+        return Err(challenge_required_error(challenge));
+    }
     if let Some((code, hint)) = failure_from_response(
         AnonAction::Token,
         profile,
@@ -920,13 +987,211 @@ fn exchange_and_save(
     Ok(())
 }
 
+fn poll_challenge_status(
+    profile: &Path,
+    portal_origin: &str,
+    anon_token: &str,
+    transport: &dyn PortalTransport,
+) -> String {
+    let Ok(response) = anon_send(
+        portal_origin,
+        "/api/anonymous/challenge/status",
+        profile,
+        json!({"token": anon_token}),
+        transport,
+    ) else {
+        return "pending".to_owned();
+    };
+    if (400..500).contains(&response.status) && response.status != 429 {
+        // The service will not answer this poll (credential reaped, surface off): waiting
+        // cannot change that; the exchange that follows is the authority.
+        return "none".to_owned();
+    }
+    if response.status == 200
+        && let Some(status) = response.body.get("status").and_then(Value::as_str)
+    {
+        return status.to_owned();
+    }
+    "pending".to_owned()
+}
+
+fn challenge_waiting(status: &str) -> bool {
+    matches!(status, "pending" | "needs_interaction")
+}
+
+fn present_challenge(options: &ChallengeOptions, challenge: &BrowserChallenge) {
+    if options.surface == ChallengeSurface::Desktop
+        || (challenge.required
+            && !options.background
+            && options.surface != ChallengeSurface::Gateway)
+    {
+        (options.presenter).present(challenge);
+    }
+}
+
+fn wait_for_challenge(
+    profile: &Path,
+    challenge: &BrowserChallenge,
+    anon_token: &str,
+    portal_origin: &str,
+    transport: &dyn PortalTransport,
+    options: &ChallengeOptions,
+) -> bool {
+    if gave_up_recently(profile, options.now()) {
+        return false;
+    }
+    let deadline = options.now() + CHALLENGE_WAIT_SECONDS.min(challenge.expires_in);
+    // Poll first under the trust the credential was minted with: a caller queued behind another
+    // finds the ticket already settled and returns without presenting anything.
+    if !challenge_waiting(&poll_challenge_status(
+        profile,
+        portal_origin,
+        anon_token,
+        transport,
+    )) {
+        return true;
+    }
+    let recorded = record_challenge(profile, challenge, true, options.now());
+    present_challenge(options, &recorded);
+    let mut iterations = 0usize;
+    while options.now() < deadline {
+        if host_outcome(profile, &recorded, options.now()).is_some() {
+            return true;
+        }
+        options.sleep(recorded.interval);
+        let status = poll_challenge_status(profile, portal_origin, anon_token, transport);
+        if !challenge_waiting(&status) {
+            return true;
+        }
+        iterations += 1;
+        if iterations > 100_000 {
+            break;
+        }
+    }
+    give_up(profile, options.now(), options.gave_up_cooldown);
+    false
+}
+
+#[derive(Clone, Copy)]
+struct ExchangeContext<'a> {
+    profile: &'a Path,
+    existing: &'a Map<String, Value>,
+    anon_token: &'a str,
+    portal_origin: &'a str,
+    transport: &'a dyn PortalTransport,
+    now: f64,
+    options: &'a ChallengeOptions,
+}
+
+fn exchange_and_retry(
+    context: &ExchangeContext<'_>,
+    first: GuestMintError,
+) -> Result<(), GuestMintError> {
+    let ExchangeContext {
+        profile,
+        existing,
+        anon_token,
+        portal_origin,
+        transport,
+        now,
+        options,
+    } = *context;
+    let Some(challenge) = first.challenge.as_deref().cloned() else {
+        return Err(first);
+    };
+    if options.background || options.surface == ChallengeSurface::Gateway {
+        // A background reader or a messaging gateway has nobody to wait on a check: publish the
+        // challenge for a desktop client and return the retryable pending refusal immediately.
+        let recorded = record_challenge(profile, &challenge, false, options.now());
+        present_challenge(options, &recorded);
+        return Err(still_pending_error(false));
+    }
+    let _result_arrived = wait_for_challenge(
+        profile,
+        &challenge,
+        anon_token,
+        portal_origin,
+        transport,
+        options,
+    );
+    match exchange_and_save(profile, existing, anon_token, portal_origin, transport, now) {
+        Ok(()) => {
+            clear_pending(profile);
+            Ok(())
+        }
+        Err(error) if error.code == ANON_CHALLENGE_REQUIRED => {
+            let again = error.challenge.as_deref().unwrap_or(&challenge);
+            let recorded = record_challenge(profile, again, false, options.now());
+            give_up(profile, options.now(), options.gave_up_cooldown);
+            let host_hint = host_outcome(profile, &recorded, options.now()).is_some();
+            Err(still_pending_error(host_hint))
+        }
+        Err(error) => {
+            if !error.retryable {
+                clear_pending(profile);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn exchange_with_challenge(
+    profile: &Path,
+    existing: &Map<String, Value>,
+    anon_token: &str,
+    portal_origin: &str,
+    transport: &dyn PortalTransport,
+    now: f64,
+    options: &ChallengeOptions,
+) -> Result<(), GuestMintError> {
+    match exchange_and_save(profile, existing, anon_token, portal_origin, transport, now) {
+        Ok(()) => {
+            clear_pending(profile);
+            Ok(())
+        }
+        Err(error) if error.code == ANON_CHALLENGE_REQUIRED && error.challenge.is_some() => {
+            let context = ExchangeContext {
+                profile,
+                existing,
+                anon_token,
+                portal_origin,
+                transport,
+                now,
+                options,
+            };
+            exchange_and_retry(&context, error)
+        }
+        Err(error) => {
+            if !error.retryable {
+                clear_pending(profile);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Create the guest identity on the first hosted connector action, synchronously, over an
 /// injectable transport and clock. Returns Ok when an identity exists, was created, or no guest
 /// may be created; Err carries the failure code and model-facing copy.
+///
+/// This preserves the synchronous no-wait contract: a `428 challenge_required` returns its
+/// pending refusal immediately. Use [`ensure_guest_identity_with_options`] with
+/// [`ChallengeOptions::interactive`] to present and poll the browser challenge.
 pub fn ensure_guest_identity_with(
     profile: &Path,
     transport: &dyn PortalTransport,
     now: f64,
+) -> Result<(), GuestMintError> {
+    ensure_guest_identity_with_options(profile, transport, now, &ChallengeOptions::no_wait())
+}
+
+/// Like [`ensure_guest_identity_with`], but works a `browser-v1` challenge through the injectable
+/// presenter/clock/sleeper seams (polls `/api/anonymous/challenge/status` and re-mints once).
+pub fn ensure_guest_identity_with_options(
+    profile: &Path,
+    transport: &dyn PortalTransport,
+    now: f64,
+    options: &ChallengeOptions,
 ) -> Result<(), GuestMintError> {
     if !guest_allowed(profile) {
         return Ok(());
@@ -965,19 +1230,26 @@ pub fn ensure_guest_identity_with(
         else {
             return Ok(());
         };
-        return match exchange_and_save(profile, state, &anon_token, &portal_origin, transport, now)
-        {
+        return match exchange_with_challenge(
+            profile,
+            state,
+            &anon_token,
+            &portal_origin,
+            transport,
+            now,
+            options,
+        ) {
             Ok(()) => Ok(()),
             // A reaped/claimed guest is replaced silently, once (`refresh_guest_state` +
             // `_replace_dead_guest_token`).
             Err(error) if error.code == ANON_CREDENTIAL_DEAD => {
                 clear_dead_guest(profile, ANON_CREDENTIAL_DEAD, Some(&anon_token));
-                mint_fresh_guest(profile, &portal_origin, transport, now)
+                mint_fresh_guest(profile, &portal_origin, transport, now, options)
             }
             Err(error) => Err(error),
         };
     }
-    mint_fresh_guest(profile, &portal_origin, transport, now)
+    mint_fresh_guest(profile, &portal_origin, transport, now, options)
 }
 
 fn mint_fresh_guest(
@@ -985,6 +1257,7 @@ fn mint_fresh_guest(
     portal_origin: &str,
     transport: &dyn PortalTransport,
     now: f64,
+    options: &ChallengeOptions,
 ) -> Result<(), GuestMintError> {
     let minted = mint_guest(profile, portal_origin, transport, now)?;
     let anon_token = minted
@@ -1011,7 +1284,15 @@ fn mint_fresh_guest(
     save_nous_state(profile, &state_value)
         .map_err(|_| note_failure(profile, ANON_SERVER_ERROR, None, now))?;
     write_shared_nous_state(profile, &state_value, false);
-    exchange_and_save(profile, &state, &anon_token, portal_origin, transport, now)
+    exchange_with_challenge(
+        profile,
+        &state,
+        &anon_token,
+        portal_origin,
+        transport,
+        now,
+        options,
+    )
 }
 
 /// Production guest setup: reqwest transport and the wall clock.
@@ -1020,10 +1301,48 @@ pub fn ensure_guest_identity(profile: &Path) -> Option<String> {
     if !guest_identity_pending_with(profile, now) && raw_nous_state(profile).is_none() {
         return None;
     }
-    match ensure_guest_identity_with(profile, &ReqwestPortalTransport, now) {
+    match ensure_guest_identity_with_options(
+        profile,
+        &ReqwestPortalTransport,
+        now,
+        &ChallengeOptions::interactive(),
+    ) {
         Ok(()) => None,
         Err(error) => Some(setup_failure_copy(&error)),
     }
+}
+
+/// The browser challenge this profile is waiting on, for `free_tier.status` (default monotonic
+/// challenge clock, matching [`ChallengeOptions::interactive`]).
+pub fn pending_challenge(profile: &Path) -> Option<Value> {
+    crate::guest_challenge::pending_challenge(profile, crate::guest_challenge::monotonic_now())
+}
+
+/// Clock-injected form of [`pending_challenge`] for tests/embedders driving a custom clock.
+pub fn pending_challenge_at(profile: &Path, now: f64) -> Option<Value> {
+    crate::guest_challenge::pending_challenge(profile, now)
+}
+
+/// Record a presentation hint from the desktop host for the current challenge attempt.
+pub fn record_challenge_outcome(profile: &Path, url: &str, attempt: u32, outcome: &str) -> bool {
+    crate::guest_challenge::record_host_outcome(
+        profile,
+        url,
+        attempt,
+        outcome,
+        crate::guest_challenge::monotonic_now(),
+    )
+}
+
+/// Clock-injected form of [`record_challenge_outcome`] for tests/embedders.
+pub fn record_challenge_outcome_at(
+    profile: &Path,
+    url: &str,
+    attempt: u32,
+    outcome: &str,
+    now: f64,
+) -> bool {
+    crate::guest_challenge::record_host_outcome(profile, url, attempt, outcome, now)
 }
 
 /// The portal JWT claim's `managed_tools` verdict when the token is a valid unexpired JWT

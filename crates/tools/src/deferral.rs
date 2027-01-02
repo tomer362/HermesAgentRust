@@ -7,11 +7,14 @@
 //! are validated against the deferred tool's concrete schema after coercion.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use crate::arg_coercion::coerce_args_with_schema;
 use crate::arg_validation::validate_against_schema;
+use crate::connections::HostedConnectors;
+use crate::connector_search::{self, CONNECTOR_BATCH_SENTINEL};
 
 pub const TOOL_SEARCH_NAME: &str = "tool_search";
 pub const TOOL_DESCRIBE_NAME: &str = "tool_describe";
@@ -333,6 +336,8 @@ pub struct ToolSpec {
 pub struct CatalogEntry {
     pub name: String,
     pub toolset: Option<String>,
+    /// Connector slug for hosted-connector search entries (`source_name` in tool_search).
+    pub connector: Option<String>,
     pub description: String,
     pub parameters: Value,
     tokens: BTreeMap<String, usize>,
@@ -396,20 +401,67 @@ impl CatalogEntry {
         Self {
             name: spec.name.clone(),
             toolset: spec.toolset.clone(),
+            connector: None,
             description,
             parameters,
             tokens,
             required,
         }
     }
+
+    fn from_connector(entry: connector_search::ConnectorCatalogEntry) -> Self {
+        let mut tokens = BTreeMap::new();
+        let mut add = |text: &str| {
+            for token in tokenize(text) {
+                *tokens.entry(token).or_insert(0) += 1;
+            }
+        };
+        add(&entry.connector);
+        add(&entry.slug);
+        add(&entry.description);
+        let required = entry
+            .parameters
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            name: entry.name,
+            toolset: Some("connectors".to_owned()),
+            connector: Some(entry.connector),
+            description: entry.description,
+            parameters: entry.parameters,
+            tokens,
+            required,
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ToolCatalog {
     config: ToolSearchConfig,
     entries: Vec<CatalogEntry>,
     deferred_names: BTreeSet<String>,
     visible_names: BTreeSet<String>,
+    hosted_connectors: Option<Arc<dyn HostedConnectors>>,
+}
+
+impl std::fmt::Debug for ToolCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolCatalog")
+            .field("config", &self.config)
+            .field("entries", &self.entries.len())
+            .field("deferred_names", &self.deferred_names)
+            .field("visible_names", &self.visible_names)
+            .finish()
+    }
 }
 
 impl ToolCatalog {
@@ -430,7 +482,20 @@ impl ToolCatalog {
             entries,
             deferred_names,
             visible_names,
+            hosted_connectors: None,
         }
+    }
+
+    /// Attach the hosted-connector client used by `tool_search`/`tool_describe`/`tool_call`
+    /// when the session has `manage_connections` in scope.
+    pub fn with_hosted_connectors(mut self, hosted: Arc<dyn HostedConnectors>) -> Self {
+        self.hosted_connectors = Some(hosted);
+        self
+    }
+
+    fn connections_in_scope(&self) -> bool {
+        let name = crate::connections::TOOL;
+        self.visible_names.contains(name) || self.deferred_names.contains(name)
     }
 
     pub fn active(&self) -> bool {
@@ -497,13 +562,12 @@ impl ToolCatalog {
         out
     }
 
-    fn search(&self, query: &str, limit: usize) -> Vec<&CatalogEntry> {
+    fn search<'a>(entries: &'a [CatalogEntry], query: &str, limit: usize) -> Vec<&'a CatalogEntry> {
         let query_tokens = tokenize(query);
         if query_tokens.is_empty() {
             return Vec::new();
         }
-        let mut scored: Vec<(usize, &CatalogEntry)> = self
-            .entries
+        let mut scored: Vec<(usize, &CatalogEntry)> = entries
             .iter()
             .filter_map(|entry| {
                 let mut score = 0usize;
@@ -563,30 +627,111 @@ impl ToolCatalog {
                 self.config.max_search_limit as i64,
             ) as usize,
         };
+        let (remote_entries, mut hosted_failure) = self.connector_search_entries(&queries);
         let mut results = Vec::new();
         let mut tools = Map::new();
-        for query in &queries {
-            let hits = self.search(query, limit);
+        for (position, query) in queries.iter().enumerate() {
+            let mut corpus: Vec<CatalogEntry> = self.entries.clone();
+            corpus.extend(remote_entries.get(position).cloned().into_iter().flatten());
+            let hits = Self::search(&corpus, query, limit);
             let matches: Vec<String> = hits.iter().map(|entry| entry.name.clone()).collect();
             for entry in hits {
                 tools.entry(entry.name.clone()).or_insert_with(|| {
+                    let (source, source_name) = match &entry.connector {
+                        Some(connector) => ("connectors", connector.as_str()),
+                        None => (
+                            "local",
+                            entry.toolset.as_deref().unwrap_or("local"),
+                        ),
+                    };
                     json!({
-                        "source": entry.toolset.as_deref().unwrap_or("local"),
-                        "source_name": entry.toolset.as_deref().unwrap_or("local"),
+                        "source": source,
+                        "source_name": source_name,
                         "description": clip_description(&entry.description, 500),
-                        "required": entry.required,
+                        "required": entry.required.iter().map(|value| value.chars().take(64).collect::<String>()).take(32).collect::<Vec<_>>(),
                     })
                 });
             }
             results.push(json!({"query": query, "matches": matches}));
         }
-        json!({
+        let remote_count = tools
+            .keys()
+            .filter(|name| connector_search::is_connector_name(name))
+            .count();
+        let mut payload = json!({
             "queries": queries,
-            "total_available": self.entries.len(),
+            "total_available": self.entries.len() + remote_count,
             "results": results,
             "tools": Value::Object(tools),
-        })
-        .to_string()
+        });
+        if let Some(failure) = hosted_failure.take() {
+            payload["connectors"] =
+                connector_search::connectors_unavailable(&failure, "searched", None);
+        }
+        payload.to_string()
+    }
+
+    fn connector_search_entries(
+        &self,
+        queries: &[String],
+    ) -> (Vec<Vec<CatalogEntry>>, Option<String>) {
+        let empty = vec![Vec::new(); queries.len()];
+        if !self.connections_in_scope() {
+            return (empty, None);
+        }
+        let Some(hosted) = &self.hosted_connectors else {
+            return (empty, None);
+        };
+        if !hosted.available() {
+            return (empty, None);
+        }
+        let payload = match hosted.search_connectors(queries) {
+            Ok(payload) => payload,
+            Err(failure) => return (empty, Some(failure)),
+        };
+        match connector_search::connector_entries_by_group(queries, &payload) {
+            Some(groups) => (
+                groups
+                    .into_iter()
+                    .map(|group| {
+                        group
+                            .into_iter()
+                            .map(CatalogEntry::from_connector)
+                            .collect()
+                    })
+                    .collect(),
+                None,
+            ),
+            None => (empty, Some(connector_search::UNREACHABLE.to_owned())),
+        }
+    }
+
+    fn connector_describe_tools(&self, names: &[String]) -> (Map<String, Value>, Option<String>) {
+        let connector_names: Vec<String> = names
+            .iter()
+            .filter(|name| connector_search::is_connector_name(name))
+            .cloned()
+            .collect();
+        if connector_names.is_empty() || !self.connections_in_scope() {
+            return (Map::new(), None);
+        }
+        let Some(hosted) = &self.hosted_connectors else {
+            return (Map::new(), None);
+        };
+        if !hosted.available() {
+            return (Map::new(), None);
+        }
+        match hosted.describe_connectors(&connector_names) {
+            Ok(payload) => {
+                let tools = payload
+                    .get("tools")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                (tools, None)
+            }
+            Err(failure) => (Map::new(), Some(failure)),
+        }
     }
 
     pub fn dispatch_describe(&self, args: &Value) -> String {
@@ -603,8 +748,10 @@ impl ToolCatalog {
             Ok(names) => names,
             Err(error) => return tool_error(&json!({"error": error})),
         };
+        let (remote_tools, mut hosted_failure) = self.connector_describe_tools(&names);
         let mut tools = Map::new();
         let mut not_found = Vec::new();
+        let mut undescribed: Vec<String> = Vec::new();
         let mut errors = Map::new();
         for name in names {
             if let Some(entry) = self.entry(&name) {
@@ -615,6 +762,20 @@ impl ToolCatalog {
                         "parameters": entry.parameters,
                     }),
                 );
+            } else if let Some(remote) = remote_tools.get(&name) {
+                tools.insert(
+                    name,
+                    json!({
+                        "description": remote.get("description").cloned().unwrap_or_else(|| json!("")),
+                        "parameters": remote.get("parameters").cloned().unwrap_or_else(|| json!({})),
+                    }),
+                );
+            } else if connector_search::is_connector_name(&name) {
+                if hosted_failure.is_some() {
+                    undescribed.push(name);
+                } else {
+                    not_found.push(name);
+                }
             } else if is_bridge_tool(&name) {
                 errors.insert(
                     name.clone(),
@@ -655,6 +816,12 @@ impl ToolCatalog {
         }
         if !errors.is_empty() {
             result.insert("errors".to_owned(), Value::Object(errors));
+        }
+        if let Some(failure) = hosted_failure.take() {
+            result.insert(
+                "connectors".to_owned(),
+                connector_search::connectors_unavailable(&failure, "described", Some(&undescribed)),
+            );
         }
         Value::Object(result).to_string()
     }
@@ -704,6 +871,31 @@ impl ToolCatalog {
     /// errors for malformed batches, wrong-door direct names and unknown names.
     pub fn resolve_tool_call(&self, args: &Value) -> Result<(String, Value), String> {
         let entries = normalize_tool_call_entries(args)?;
+        let connector_flags: Vec<bool> = entries
+            .iter()
+            .map(|(name, _)| connector_search::is_connector_name(name))
+            .collect();
+        if connector_flags.iter().any(|is_connector| *is_connector) {
+            if connector_flags.iter().any(|is_connector| !*is_connector) {
+                return Err(local_batch_error(&entries));
+            }
+            for (name, _) in &entries {
+                if connector_search::parse_connector_name(name).is_none() {
+                    return Err(
+                        "Malformed connector tool name; expected connectors__<connector>__{tool}."
+                            .to_owned(),
+                    );
+                }
+            }
+            if !self.connections_in_scope() {
+                return Err("Connectors are not available in this session.".to_owned());
+            }
+            let calls: Vec<Value> = entries
+                .into_iter()
+                .map(|(name, arguments)| json!({"name": name, "arguments": arguments}))
+                .collect();
+            return Ok((CONNECTOR_BATCH_SENTINEL.to_owned(), json!({"calls": calls})));
+        }
         if entries.len() > 1 {
             return Err(local_batch_error(&entries));
         }
