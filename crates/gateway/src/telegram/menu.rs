@@ -7,11 +7,60 @@
 //! and group scopes with lazy per-forum-chat registration.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::TelegramPlatform;
+
+static PROCESS_COMMAND_CATALOG: LazyLock<Mutex<Vec<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Project the CLI command registry into the process-wide Telegram command catalog. `entry()`
+/// snapshots this into each adapter so the menu and inline picker expose CLI commands at startup.
+pub fn set_process_command_catalog(commands: impl IntoIterator<Item = (String, String)>) {
+    let mut catalog: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, description) in commands {
+        let name = name.trim().trim_start_matches('/').to_owned();
+        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        catalog.push((name, description.trim().to_owned()));
+    }
+    *PROCESS_COMMAND_CATALOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = catalog;
+}
+
+pub fn process_command_catalog() -> Vec<(String, String)> {
+    PROCESS_COMMAND_CATALOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Merge the projected CLI registry (core) with configured `command_menu.commands`; configured
+/// entries replace same-named catalog entries and keep their position elsewhere.
+pub fn merge_menu_candidates(
+    catalog: Vec<MenuCandidate>,
+    configured: Vec<MenuCandidate>,
+) -> Vec<MenuCandidate> {
+    let mut merged = catalog;
+    for candidate in configured {
+        let key = sanitize_telegram_name(&candidate.name);
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|entry| sanitize_telegram_name(&entry.name) == key)
+        {
+            *existing = candidate;
+        } else {
+            merged.push(candidate);
+        }
+    }
+    merged
+}
 
 pub const DEFAULT_TELEGRAM_MENU_MAX_COMMANDS: usize = 60;
 pub const TELEGRAM_BOT_API_MAX_COMMANDS: usize = 100;
@@ -496,10 +545,17 @@ impl TelegramPlatform {
         {
             return candidates;
         }
-        self.config
+        let configured = self
+            .config
             .as_ref()
             .map(|config| configured_candidates(&config.extra))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let catalog = self
+            .process_command_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        merge_menu_candidates(catalog, configured)
     }
 
     /// Commands built from the configured/registered catalog (used for lazy forum registration

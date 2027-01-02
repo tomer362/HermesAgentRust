@@ -205,6 +205,13 @@ pub fn match_profile_route<'a>(
     })
 }
 
+/// Whether a profile home carries the `gateway.parked` stop marker (`hermes -p X gateway stop`).
+/// The marker contents are irrelevant; a parked profile is not served and webhook deliveries to
+/// it answer retryable 503 so the provider redelivers after a rescan.
+pub fn profile_is_parked(profile_root: &std::path::Path) -> bool {
+    profile_root.join("gateway.parked").exists()
+}
+
 /// Resolve a bare webhook delivery's routed profile from its base profile config. An explicit
 /// `/p/<profile>/` prefix wins and is resolved by the caller before this check.
 pub fn webhook_profile_for_route(

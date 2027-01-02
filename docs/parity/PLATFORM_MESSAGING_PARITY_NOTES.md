@@ -1244,15 +1244,38 @@ album, approval/clarify or authz contracts.
 - Existing Telegram, gateway library and platform adapter tests preserved and passing.
 
 ## Remaining gaps
-- Telegram rich-message (`sendRichMessage`) formatting and inbound `edited_message` /
-  `message_reaction` platform-event triggers remain unported, as do DM topic creation/lane
-  persistence and pairing-store-backed callback authorization.
-- Telegram model-picker expensive-model confirmation warning (`combined_selection_warning`) and
-  usage-plan suffix metadata beyond `model_labels`/`plan_line` remain host/provider-catalog gaps.
-- The CLI command registry is not automatically projected into the Telegram menu or inline catalog
-  at startup; hosts configure `platforms.telegram.extra.command_menu.commands`, pass
-  `with_command_menu`, or call `set_command_menu`, and inject `with_inline_catalog` when a full
-  uncapped catalog is desired.
+- Telegram rich-message (`sendRichMessage`) formatting and Telegram model-picker expensive-model
+  confirmation warnings (`combined_selection_warning`) / usage-plan suffix metadata beyond
+  `model_labels`/`plan_line` remain host/provider-catalog gaps.
+- Inbound `edited_message`/`message_reaction` platform-event hooks, DM topic creation/rename/lane
+  persistence, pairing-store-backed callback/inline/vault authorization, and CLI command-registry
+  projection into the menu/inline catalog are implemented in
+  `docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md` ("Depth slice 5"); DM topic setup does not send
+  a seed message, and slash-confirm decisions remain local-only.
+
+---
+
+# Platform messaging depth slice 5 (bounded)
+
+Bounded follow-up across Telegram, Discord, Matrix and the webhook/email/SMS surface; full details
+and tests live in `docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md` and
+`docs/parity/PLATFORM_EXTENSIONS_GAPS.md`.
+
+- Telegram: `telegram/events.rs` normalizes `edited_message` (`message_edited`) and
+  `message_reaction` (`reaction`) envelopes with fail-closed authorization and a
+  `with_platform_event_handler` seam (polling advertises those updates only when a handler is
+  installed); `telegram/topics.rs` creates/renames DM topics through `createForumTopic`/
+  `editForumTopic` and persists lane bindings atomically to
+  `<profile>/gateway/telegram_dm_topics.json`; callbacks/inline/vault authorization consult the
+  profile pairing store; `set_process_command_catalog` projects the CLI registry into the Telegram
+  menu and inline catalog at gateway startup.
+- Discord: `no_thread_channels` and `free_response_auto_thread` config gates auto-threading;
+  Matrix choice pickers redact seeded reactions on resolution/expiry.
+- Webhook: paused profiles (`gateway.parked`) answer retryable 503 before recording deliveries;
+  outbound hook registration is idempotent with per-profile force-reload/unload and durable queue
+  secret re-resolution; receipt generations finalize only matching runs and stale non-terminal
+  receipts recover at startup; dashboard webhook enable refuses live-session restarts and coalesces
+  same-profile spawns with a restart log seam.
 
 ---
 

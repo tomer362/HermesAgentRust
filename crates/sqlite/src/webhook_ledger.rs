@@ -45,6 +45,9 @@ pub struct WebhookReceipt {
     pub status: String,
     pub created_at: f64,
     pub updated_at: f64,
+    /// Admission execution generation: incremented on every durable admission claim so a stale
+    /// settlement/recovery cannot finalize a newer run's receipt.
+    pub generation: i64,
 }
 
 impl SqliteWebhookLedger {
@@ -90,11 +93,24 @@ impl SqliteWebhookLedger {
                 delivery_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS webhook_receipts_updated_at
                 ON webhook_receipts(updated_at);",
         )?;
+        // Migrate receipts created before the generation column existed.
+        let has_generation: bool = connection
+            .prepare("PRAGMA table_info(webhook_receipts)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "generation");
+        if !has_generation {
+            connection.execute(
+                "ALTER TABLE webhook_receipts ADD COLUMN generation INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
         Ok(connection)
     }
 
@@ -225,24 +241,27 @@ impl SqliteWebhookLedger {
             "INSERT OR REPLACE INTO webhook_deliveries(identity, seen_at) VALUES (?1, ?2)",
             params![identity, now],
         )?;
-        let created_at: Option<f64> = transaction
+        let created: Option<(f64, i64)> = transaction
             .query_row(
-                "SELECT created_at FROM webhook_receipts WHERE identity = ?1",
+                "SELECT created_at, generation FROM webhook_receipts WHERE identity = ?1",
                 [identity],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let generation = created.map_or(1, |(_, generation)| generation.saturating_add(1));
+        let created_at = created.map_or(now, |(created_at, _)| created_at);
         transaction.execute(
             "INSERT OR REPLACE INTO webhook_receipts
-             (identity, route, profile, delivery_id, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'admitting', ?5, ?6)",
+             (identity, route, profile, delivery_id, status, created_at, updated_at, generation)
+             VALUES (?1, ?2, ?3, ?4, 'admitting', ?5, ?6, ?7)",
             params![
                 identity,
                 route,
                 profile,
                 delivery_id,
-                created_at.unwrap_or(now),
-                now
+                created_at,
+                now,
+                generation
             ],
         )?;
         transaction.execute(
@@ -445,18 +464,19 @@ impl SqliteWebhookLedger {
     ) -> Result<(), AdapterError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let created_at: Option<f64> = transaction
+        let existing: Option<(f64, i64)> = transaction
             .query_row(
-                "SELECT created_at FROM webhook_receipts WHERE identity = ?1",
+                "SELECT created_at, generation FROM webhook_receipts WHERE identity = ?1",
                 [identity],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let created_at = created_at.unwrap_or(now);
+        let created_at = existing.map_or(now, |(created_at, _)| created_at);
+        let generation = existing.map_or(1, |(_, generation)| generation);
         transaction.execute(
             "INSERT OR REPLACE INTO webhook_receipts
-             (identity, route, profile, delivery_id, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (identity, route, profile, delivery_id, status, created_at, updated_at, generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 identity,
                 route,
@@ -464,7 +484,8 @@ impl SqliteWebhookLedger {
                 delivery_id,
                 status,
                 created_at,
-                now
+                now,
+                generation
             ],
         )?;
         transaction.execute(
@@ -504,6 +525,70 @@ impl SqliteWebhookLedger {
         Ok(changed > 0)
     }
 
+    /// Finalize one run's receipt only when the stored generation matches (a stale generation or
+    /// an already-terminal receipt is refused). Returns whether a row changed.
+    pub fn finalize_receipt(
+        &self,
+        identity: &str,
+        generation: i64,
+        status: &str,
+        now: f64,
+    ) -> Result<bool, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(false);
+        }
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE webhook_receipts SET status = ?3, updated_at = ?4
+             WHERE identity = ?1 AND generation = ?2
+               AND status NOT IN ('settled', 'delivered', 'admission_failed', 'delivery_failed')",
+            params![identity, generation, status, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Recover non-terminal receipts left behind by a crashed/stopped process: only receipts
+    /// older than `stale_after_seconds` are marked `admission_failed` and their durable delivery
+    /// ids released so the provider retry is processed again. Returns the recovered identities.
+    pub fn recover_stale_receipts(
+        &self,
+        now: f64,
+        stale_after_seconds: f64,
+        ttl_seconds: f64,
+    ) -> Result<Vec<String>, AdapterError> {
+        if !Path::new(&self.db_path).exists() {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut statement = transaction.prepare(
+            "SELECT identity FROM webhook_receipts
+             WHERE status IN ('admitting', 'admitted') AND updated_at <= ?1
+             ORDER BY updated_at ASC LIMIT ?2",
+        )?;
+        let cutoff = now - stale_after_seconds.max(0.0);
+        let recovered: Vec<String> = statement
+            .query_map(params![cutoff, MAX_LEDGER_ROWS], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        for identity in &recovered {
+            transaction.execute(
+                "UPDATE webhook_receipts SET status = 'admission_failed', updated_at = ?2 WHERE identity = ?1",
+                params![identity, now],
+            )?;
+            transaction.execute(
+                "DELETE FROM webhook_deliveries WHERE identity = ?1",
+                [identity],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM webhook_receipts WHERE updated_at < ?1",
+            params![now - ttl_seconds],
+        )?;
+        transaction.commit()?;
+        Ok(recovered)
+    }
+
     pub fn receipt(&self, identity: &str) -> Result<Option<WebhookReceipt>, AdapterError> {
         if !Path::new(&self.db_path).exists() {
             return Ok(None);
@@ -511,7 +596,7 @@ impl SqliteWebhookLedger {
         let connection = self.connection()?;
         Ok(connection
             .query_row(
-                "SELECT identity, route, profile, delivery_id, status, created_at, updated_at
+                "SELECT identity, route, profile, delivery_id, status, created_at, updated_at, generation
                  FROM webhook_receipts WHERE identity = ?1",
                 [identity],
                 |row| {
@@ -523,6 +608,7 @@ impl SqliteWebhookLedger {
                         status: row.get(4)?,
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
+                        generation: row.get(7)?,
                     })
                 },
             )
@@ -695,5 +781,113 @@ mod tests {
                 .unwrap(),
             WebhookAdmissionClaim::Claimed
         );
+        // A new generation was minted for the retried admission while preserving creation time.
+        assert_eq!(receipt.generation, 2);
+        assert_eq!(receipt.created_at, 100.0);
+    }
+
+    #[test]
+    fn receipt_generation_finalization_and_stale_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        assert_eq!(
+            ledger
+                .claim_admission("default|r|d1", "r", None, "d1", 100.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
+        );
+        ledger
+            .record_receipt("default|r|d1", "r", None, "d1", "admitted", 101.0, 3600.0)
+            .unwrap();
+        let receipt = ledger.receipt("default|r|d1").unwrap().unwrap();
+        assert_eq!(receipt.generation, 1);
+        // Stale generation cannot finalize; matching generation settles once.
+        assert!(
+            !ledger
+                .finalize_receipt("default|r|d1", 2, "settled", 102.0)
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .finalize_receipt("default|r|d1", 1, "settled", 103.0)
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .finalize_receipt("default|r|d1", 1, "delivery_failed", 104.0)
+                .unwrap()
+        );
+        assert_eq!(
+            ledger.receipt("default|r|d1").unwrap().unwrap().status,
+            "settled"
+        );
+
+        // Stale admitted receipts recover: marked admission_failed and delivery id released.
+        assert_eq!(
+            ledger
+                .claim_admission("default|r|d2", "r", None, "d2", 200.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
+        );
+        ledger
+            .record_receipt("default|r|d2", "r", None, "d2", "admitted", 201.0, 3600.0)
+            .unwrap();
+        // Fresh receipts are not recovered.
+        assert!(
+            ledger
+                .recover_stale_receipts(250.0, 600.0, 3600.0)
+                .unwrap()
+                .is_empty()
+        );
+        let recovered = ledger
+            .recover_stale_receipts(1000.0, 600.0, 3600.0)
+            .unwrap();
+        assert_eq!(recovered, vec!["default|r|d2".to_owned()]);
+        let receipt = ledger.receipt("default|r|d2").unwrap().unwrap();
+        assert_eq!(receipt.status, "admission_failed");
+        // The provider retry can claim the delivery again with a new generation.
+        assert_eq!(
+            ledger
+                .claim_admission("default|r|d2", "r", None, "d2", 1001.0, 3600.0)
+                .unwrap(),
+            WebhookAdmissionClaim::Claimed
+        );
+        assert_eq!(
+            ledger.receipt("default|r|d2").unwrap().unwrap().generation,
+            2
+        );
+    }
+
+    #[test]
+    fn legacy_receipts_table_migrates_with_generation_column() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("sessions.sqlite3");
+        {
+            let connection = Connection::open(&db_path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE webhook_receipts (
+                        identity TEXT PRIMARY KEY NOT NULL,
+                        route TEXT NOT NULL,
+                        profile TEXT,
+                        delivery_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO webhook_receipts(identity, route, profile, delivery_id, status, created_at, updated_at)
+                     VALUES ('default|r|old', 'r', NULL, 'old', 'admitting', 1.0, 2.0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let ledger = SqliteWebhookLedger::open(directory.path());
+        let receipt = ledger.receipt("default|r|old").unwrap().unwrap();
+        assert_eq!(receipt.generation, 1);
+        assert_eq!(receipt.status, "admitting");
     }
 }
