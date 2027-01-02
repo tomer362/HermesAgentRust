@@ -3209,3 +3209,71 @@ async fn slack_send_multiple_images_batches_uploads_in_tens() {
     .await;
     assert!(!missing.success);
 }
+
+#[tokio::test]
+async fn channel_prompts_resolve_on_inbound_slack_messages_and_slash_events() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base)
+        .with_extra(BTreeMap::from([(
+            "channel_prompts".to_owned(),
+            json!({"C1": "Keep answers short."}),
+        )]))
+        .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U2".to_owned()));
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U2", "text": "hello", "ts": "1950.000001",
+        }
+    });
+    assert!(adapter.handle_event_payload(&payload, &sender).await);
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("slack event");
+    assert_eq!(event.channel_prompt.as_deref(), Some("Keep answers short."));
+
+    let slash = json!({
+        "team_id": "T1", "channel_id": "C1", "channel_name": "general",
+        "user_id": "U2", "user_name": "bob", "command": "/status",
+        "text": "", "trigger_id": "trig-1", "response_url": "https://example.invalid/hook",
+    });
+    assert!(adapter.handle_slash_payload(&slash, &sender).await);
+    let command = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("slash event");
+    assert_eq!(
+        command.channel_prompt.as_deref(),
+        Some("Keep answers short.")
+    );
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn sparse_auth_test_identity_falls_back_to_saved_token_metadata() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(
+        profile.path().join("slack_tokens.json"),
+        r#"{"T_META": {"token": "xoxb-meta", "team_name": "Meta Team", "bot_user_id": "UBOT9"}}"#,
+    )
+    .unwrap();
+    fake.workspace_tokens.lock().unwrap().insert(
+        "xoxb-meta".to_owned(),
+        (String::new(), String::new(), String::new(), String::new()),
+    );
+    let adapter = platform(&base).with_profile(profile.path());
+    assert!(adapter.connect().await.unwrap());
+    let workspaces = adapter.workspaces.lock().unwrap();
+    let meta = workspaces
+        .get("T_META")
+        .expect("workspace keyed by saved team id");
+    assert_eq!(meta.team_name.as_deref(), Some("Meta Team"));
+    assert_eq!(meta.bot_user_id, "UBOT9");
+    drop(workspaces);
+    // The primary configured token remains the primary identity; the sparse saved token still
+    // registers its workspace from saved metadata.
+    let primary = adapter.bot().unwrap();
+    assert_eq!(primary.team_id.as_deref(), Some("T1"));
+    assert_eq!(primary.team.as_deref(), Some("Team"));
+}

@@ -1002,6 +1002,7 @@ impl PhotonPlatform {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 reply_to_is_own_message: true,
+                channel_prompt: None,
                 timestamp,
                 admission_seq: None,
             };
@@ -1085,6 +1086,7 @@ impl PhotonPlatform {
             reply_to_message_id,
             reply_to_text,
             reply_to_is_own_message,
+            channel_prompt: None,
             timestamp,
             admission_seq: None,
         };
