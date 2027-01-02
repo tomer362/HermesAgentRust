@@ -792,6 +792,18 @@ pub async fn download_url(
     .await
 }
 
+/// Download a media URL with an explicit retry policy and injectable backoff sleeper.
+pub async fn download_url_with_policy(
+    profile: &Path,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    policy: DownloadPolicy,
+    sleeper: &dyn MediaSleeper,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    download_with_policy(profile, url, max_bytes, timeout, policy, sleeper).await
+}
+
 async fn download_with_policy(
     profile: &Path,
     url: &str,

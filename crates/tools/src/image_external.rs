@@ -1700,53 +1700,19 @@ impl ImageGenProvider for XaiImageProvider {
 // DeepInfra image wire
 // ---------------------------------------------------------------------------
 
-const DEEPINFRA_DEFAULT_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
-const DEEPINFRA_MODELS_QUERY: &str = "filter=true&sort_by=hermes";
-
-static DEEPINFRA_CATALOG_CACHE: LazyLock<CatalogCache<Vec<Value>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+const DEEPINFRA_DEFAULT_BASE_URL: &str = crate::deepinfra_catalog::DEFAULT_BASE_URL;
 
 async fn deepinfra_catalog(_profile: &Path, base: &str, api_key: Option<&str>) -> Vec<Value> {
-    if let Ok(cache) = DEEPINFRA_CATALOG_CACHE.lock()
-        && let Some((fetched_at, rows)) = cache.get(base)
-        && now_secs() - fetched_at < CATALOG_TTL_SECS
-    {
-        return rows.clone();
-    }
-    let client = reqwest::Client::new();
-    let mut request = client
-        .get(format!("{base}/models?{DEEPINFRA_MODELS_QUERY}"))
-        .header("User-Agent", "Hermes-Agent");
-    if let Some(key) = api_key {
-        request = request.bearer_auth(key);
-    }
-    let mut rows = Vec::new();
-    if let Ok((status, bytes)) = send_request(request, Duration::from_secs(5)).await
-        && (200..300).contains(&status)
-        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-    {
-        for item in value
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(metadata) = item.get("metadata").filter(|metadata| metadata.is_object())
-            else {
-                continue;
-            };
-            let tags: Vec<&str> = metadata
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if !tags.contains(&"image-gen") {
-                continue;
-            }
-            let display = id.split('/').next_back().unwrap_or(id);
+    let models =
+        crate::deepinfra_catalog::models_by_tag(base, api_key, "image-gen", Duration::from_secs(5))
+            .await
+            .unwrap_or_default();
+    models
+        .into_iter()
+        .map(|model| {
+            let id = model.id;
+            let metadata = model.metadata;
+            let display = id.split('/').next_back().unwrap_or(&id);
             let mut row = Map::new();
             row.insert("id".to_owned(), json!(id));
             row.insert("display".to_owned(), json!(display));
@@ -1770,13 +1736,9 @@ async fn deepinfra_catalog(_profile: &Path, base: &str, api_key: Option<&str>) -
                     row.insert(key.to_owned(), value.clone());
                 }
             }
-            rows.push(Value::Object(row));
-        }
-    }
-    if let Ok(mut cache) = DEEPINFRA_CATALOG_CACHE.lock() {
-        cache.insert(base.to_owned(), (now_secs(), rows.clone()));
-    }
-    rows
+            Value::Object(row)
+        })
+        .collect()
 }
 
 pub struct DeepInfraImageProvider {

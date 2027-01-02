@@ -29,8 +29,9 @@ use hermes_tools::speech_audio::SttAudioProcessor;
 use hermes_tools::speech_delivery::AudioPostProcessor;
 use hermes_tools::speech_tags::SpeechTagRewriter;
 use hermes_tools::video_generate::VideoGenerate;
+use hermes_tools::video_output::RetryingVideoOutputDownloader;
 use hermes_tools::video_xai::{XaiVideoAction, XaiVideoTool};
-use hermes_tools::vision_analyze::VisionAnalyze;
+use hermes_tools::vision_analyze::{VisionAnalyze, VisionImageConverter};
 use hermes_tools::vision_history::MemoryVisionHistory;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1769,10 +1770,28 @@ async fn mistral_and_deepinfra_speech_wire_subsets() {
                 "application/json",
             )
         }
+        "/deepinfra/models" => {
+            assert_eq!(header(call, "authorization"), "Bearer deepinfra-key");
+            (
+                200,
+                json!({"data": [
+                    {"id": "vendor/chat", "metadata": {"tags": ["chat"]}},
+                    {"id": "deepinfra/tts", "metadata": {"tags": ["tts"]}},
+                    {"id": "deepinfra/stt", "metadata": {"tags": ["stt"]}},
+                    {"id": "vendor/stub", "metadata": null}
+                ]})
+                .to_string(),
+                "application/json",
+            )
+        }
         "/deepinfra/audio/speech" => {
             assert_eq!(header(call, "authorization"), "Bearer deepinfra-key");
             let body = body_json(call);
-            assert_eq!(body["model"], "chatterbox");
+            let model = body["model"].as_str().unwrap();
+            assert!(
+                matches!(model, "chatterbox" | "deepinfra/tts"),
+                "{model}"
+            );
             assert_eq!(body["voice"], "default");
             assert_eq!(body["input"], "hello");
             assert_eq!(body["response_format"], "mp3");
@@ -1825,15 +1844,29 @@ async fn mistral_and_deepinfra_speech_wire_subsets() {
     assert_eq!(value["provider"], "deepinfra");
     assert_eq!(std::fs::read(&output).unwrap(), b"deepinfra-audio");
 
-    // Missing model pins the no-hardcoded-fallback error before any network call.
+    // Missing model resolves the first `tts`-tagged live catalog model (tags filter).
     std::fs::write(
         fixture.profile.join("config.yaml"),
         format!("tts:\n  provider: deepinfra\n  deepinfra:\n    base_url: {base}/deepinfra\n"),
     )
     .unwrap();
+    let output = fixture.profile.join("deepinfra-live.mp3");
     let value = parse(
         &tool
-            .invoke(&json!({"text": "hello", "output_path": fixture.profile.join("none.mp3").display().to_string()}))
+            .invoke(&json!({"text": "hello", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"deepinfra-audio");
+
+    // Empty/unreachable catalog keeps the honest no-model error.
+    let unreachable = Fixture::new(
+        "tts:\n  provider: deepinfra\n  deepinfra:\n    base_url: http://127.0.0.1:9/deepinfra-missing\n",
+    );
+    unreachable.env("DEEPINFRA_API_KEY", "deepinfra-key");
+    let value = parse(
+        &TextToSpeech::new(&unreachable.profile)
+            .invoke(&json!({"text": "hello", "output_path": unreachable.profile.join("none.mp3").display().to_string()}))
             .await,
     );
     assert_eq!(value["success"], false);
@@ -1846,9 +1879,7 @@ async fn mistral_and_deepinfra_speech_wire_subsets() {
 
     std::fs::write(
         fixture.profile.join("config.yaml"),
-        format!(
-            "stt:\n  provider: deepinfra\n  deepinfra:\n    model: deepinfra/stt\n    base_url: {base}/deepinfra\n"
-        ),
+        format!("stt:\n  provider: deepinfra\n  deepinfra:\n    base_url: {base}/deepinfra\n"),
     )
     .unwrap();
     let audio = fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
@@ -1860,7 +1891,15 @@ async fn mistral_and_deepinfra_speech_wire_subsets() {
     assert_eq!(value["success"], true, "{value}");
     assert_eq!(value["transcript"], "deepinfra transcript");
     assert_eq!(value["provider"], "deepinfra");
-    assert_eq!(calls.lock().unwrap().len(), 3);
+    // mistral speech + pinned deepinfra speech + one cached catalog fetch + live tts + live stt.
+    assert_eq!(calls.lock().unwrap().len(), 5);
+    let catalog_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.path == "/deepinfra/models")
+        .count();
+    assert_eq!(catalog_calls, 1);
 }
 
 #[tokio::test]
@@ -2927,6 +2966,7 @@ struct FakeAudioProcessor {
     passthrough_huge: bool,
     duration: Option<f64>,
     parts: Vec<Vec<u8>>,
+    trim_marker: Option<Vec<u8>>,
 }
 
 impl FakeAudioProcessor {
@@ -2937,6 +2977,7 @@ impl FakeAudioProcessor {
             passthrough_huge: false,
             duration: None,
             parts: Vec::new(),
+            trim_marker: None,
         }
     }
 
@@ -2947,7 +2988,13 @@ impl FakeAudioProcessor {
             passthrough_huge: true,
             duration: Some(duration),
             parts,
+            trim_marker: None,
         }
+    }
+
+    fn with_trim(mut self, bytes: &[u8]) -> Self {
+        self.trim_marker = Some(bytes.to_vec());
+        self
     }
 
     fn log(&self) -> Vec<String> {
@@ -3027,6 +3074,21 @@ impl SttAudioProcessor for FakeAudioProcessor {
             paths.push(path);
         }
         Ok(paths)
+    }
+
+    async fn trim_silence_for_cloud(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        _input: &std::path::Path,
+        work_dir: &std::path::Path,
+        _settings: hermes_tools::speech_audio::CloudTrimSettings,
+    ) -> Option<PathBuf> {
+        let bytes = self.trim_marker.as_ref()?;
+        self.log.lock().unwrap().push("trim".to_owned());
+        let path = work_dir.join("trimmed.m4a");
+        std::fs::write(&path, bytes).ok()?;
+        Some(path)
     }
 }
 
@@ -4082,4 +4144,357 @@ async fn xai_video_storage_options_response_extras_and_edit_payload() {
     assert_eq!(value["video"], "https://files.test/edit.mp4");
     assert_eq!(value["public_url"], "https://files.test/edit.mp4");
     assert_eq!(value["storage_enabled"], true);
+}
+
+#[tokio::test]
+async fn transcription_cloud_silence_trim_routes_trimmed_upload_and_opt_out() {
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/audio/transcriptions");
+        (200, "trimmed transcript".to_owned(), "text/plain")
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  cloud_trim_silence: true\n  cloud_trim_threshold_db: -45\n  cloud_trim_keep_ms: 250\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+    ));
+    fixture.env("OPENAI_API_KEY", "stt-key");
+    let audio = fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let processor = Arc::new(FakeAudioProcessor::new().with_trim(b"trimmed-m4a"));
+    let tool = TranscribeAudio::new(&fixture.profile)
+        .with_audio_processor(Arc::clone(&processor) as Arc<dyn SttAudioProcessor>);
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "trimmed transcript");
+    assert_eq!(processor.log(), vec!["trim".to_owned()]);
+    let upload = body_text(&calls.lock().unwrap()[0]);
+    assert!(upload.contains("trimmed.m4a"), "{upload}");
+    assert!(!upload.contains("clip.wav"), "{upload}");
+
+    // Explicit opt-out uploads the original bytes and never calls the trim seam.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "stt:\n  provider: openai\n  cloud_trim_silence: false\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+        ),
+    )
+    .unwrap();
+    let processor = Arc::new(FakeAudioProcessor::new().with_trim(b"trimmed-m4a"));
+    let tool = TranscribeAudio::new(&fixture.profile)
+        .with_audio_processor(Arc::clone(&processor) as Arc<dyn SttAudioProcessor>);
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert!(processor.log().is_empty(), "{:?}", processor.log());
+    let upload = body_text(&calls.lock().unwrap()[1]);
+    assert!(upload.contains("clip.wav"), "{upload}");
+}
+
+#[tokio::test]
+async fn deepinfra_video_catalog_submit_poll_download_and_content_fallback() {
+    let (base, calls) =
+        serve_dynamic(
+            |call, base| match (call.method.as_str(), call.path.as_str()) {
+                ("GET", "/di/models") => {
+                    assert_eq!(header(call, "authorization"), "Bearer di-key");
+                    (
+                        200,
+                        json!({"data": [
+                            {"id": "vendor/chat", "metadata": {"tags": ["chat"]}},
+                            {"id": "deepinfra/wan", "metadata": {"tags": ["video-gen"]}}
+                        ]})
+                        .to_string(),
+                        "application/json",
+                    )
+                }
+                ("POST", "/di/videos") => {
+                    assert_eq!(header(call, "authorization"), "Bearer di-key");
+                    let body = body_json(call);
+                    let prompt = body["prompt"].as_str().unwrap();
+                    match prompt {
+                        "content only" => (
+                            200,
+                            json!({"id": "job-2", "status": "queued"}).to_string(),
+                            "application/json",
+                        ),
+                        "fails" => (
+                            200,
+                            json!({"id": "job-3", "status": "queued"}).to_string(),
+                            "application/json",
+                        ),
+                        _ => {
+                            assert_eq!(body["model"], "deepinfra/wan");
+                            assert_eq!(body["seconds"], "5");
+                            assert_eq!(body["size"], "720p");
+                            assert_eq!(body["negative_prompt"], "blur");
+                            assert_eq!(body["aspect_ratio"], "16:9");
+                            assert_eq!(body["seed"], 7);
+                            assert!(
+                                body["image_url"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("data:image/png;base64,"),
+                                "{body}"
+                            );
+                            (
+                                200,
+                                json!({"id": "job-1", "status": "queued"}).to_string(),
+                                "application/json",
+                            )
+                        }
+                    }
+                }
+                ("GET", "/di/videos/job-1") => (
+                    200,
+                    json!({
+                        "id": "job-1",
+                        "status": "succeeded",
+                        "data": [{"url": format!("{base}/files/di.mp4")}]
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+                ("GET", "/files/di.mp4") => (200, "di-video-bytes".to_owned(), "video/mp4"),
+                ("GET", "/di/videos/job-2") => (
+                    200,
+                    json!({"id": "job-2", "status": "completed", "data": []}).to_string(),
+                    "application/json",
+                ),
+                ("GET", "/di/videos/job-2/content") => {
+                    (200, "content-video-bytes".to_owned(), "video/mp4")
+                }
+                ("GET", "/di/videos/job-3") => (
+                    200,
+                    json!({"id": "job-3", "status": "failed", "error": "policy rejected"})
+                        .to_string(),
+                    "application/json",
+                ),
+                (_, other) => (404, format!("not found: {other}"), "text/plain"),
+            },
+        )
+        .await;
+    let fixture = Fixture::new(&format!(
+        "security:\n  allow_private_urls: true\nvideo_gen:\n  provider: deepinfra\n  deepinfra:\n    base_url: {base}/di\n"
+    ));
+    fixture.env("DEEPINFRA_API_KEY", "di-key");
+    let image = fixture.write_file("source.png", PNG);
+    let tool = VideoGenerate::new(&fixture.profile);
+    let value = parse(
+        &tool
+            .invoke(&json!({
+                "prompt": "a wave",
+                "image_url": image.display().to_string(),
+                "duration": 5,
+                "resolution": "720p",
+                "negative_prompt": "blur",
+                "seed": 7
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "deepinfra");
+    assert_eq!(value["model"], "deepinfra/wan");
+    assert_eq!(value["modality"], "image");
+    assert_eq!(value["duration"], 5);
+    assert_eq!(value["job_id"], "job-1");
+    assert_eq!(value["aspect_ratio"], "16:9");
+    let saved = PathBuf::from(value["video"].as_str().unwrap());
+    let cache = std::fs::canonicalize(fixture.profile.join("cache/generated/videos")).unwrap();
+    assert!(saved.starts_with(&cache), "{}", saved.display());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"di-video-bytes");
+
+    // Pinned model with no data URL falls back to GET /videos/{id}/content.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nvideo_gen:\n  provider: deepinfra\n  deepinfra:\n    model: deepinfra/wan\n    base_url: {base}/di\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(&tool.invoke(&json!({"prompt": "content only"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["modality"], "text");
+    assert_eq!(value["job_id"], "job-2");
+    let saved = PathBuf::from(value["video"].as_str().unwrap());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"content-video-bytes");
+
+    // Terminal failed jobs surface the provider error.
+    let value = parse(&tool.invoke(&json!({"prompt": "fails"})).await);
+    assert_eq!(value["success"], false, "{value}");
+    assert_eq!(value["error_type"], "job_failed");
+    assert!(value["error"].as_str().unwrap().contains("policy rejected"));
+
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.path == "/di/models")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn video_output_download_retries_caches_refreshes_and_keeps_url_on_failure() {
+    let file_calls = Arc::new(Mutex::new(0usize));
+    let fail_always = Arc::new(Mutex::new(false));
+    let file_calls_for_handler = Arc::clone(&file_calls);
+    let fail_for_handler = Arc::clone(&fail_always);
+    let (base, _calls) =
+        serve_dynamic(
+            move |call, base| match (call.method.as_str(), call.path.as_str()) {
+                ("POST", "/fal-ai/pixverse/v6/text-to-video") => (
+                    200,
+                    json!({"video": {"url": format!("{base}/files/output.mp4")}}).to_string(),
+                    "application/json",
+                ),
+                ("GET", "/files/output.mp4") => {
+                    let count = {
+                        let mut count = file_calls_for_handler.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    if *fail_for_handler.lock().unwrap() || count < 3 {
+                        (500, "temporarily unavailable".to_owned(), "text/plain")
+                    } else {
+                        (200, "retry-video-bytes".to_owned(), "video/mp4")
+                    }
+                }
+                (_, other) => (404, format!("not found: {other}"), "text/plain"),
+            },
+        )
+        .await;
+    let fixture = Fixture::new(&format!(
+        "security:\n  allow_private_urls: true\nvideo_gen:\n  provider: fal\n  model: pixverse-v6\n  fal:\n    base_url: {base}\n"
+    ));
+    fixture.env("FAL_KEY", "fal-video-key");
+    let sleeps = Arc::new(Mutex::new(Vec::new()));
+    let sleeper: Arc<dyn hermes_tools::media::MediaSleeper> = Arc::new(RecordingSleeper {
+        sleeps: Arc::clone(&sleeps),
+    });
+    let tool = VideoGenerate::new(&fixture.profile).with_video_output_downloader(Arc::new(
+        RetryingVideoOutputDownloader::with_sleeper(sleeper),
+    ));
+
+    // 500, 500, 200: the retry ladder backs off through the injected sleeper and saves the file.
+    let first = parse(&tool.invoke(&json!({"prompt": "retry video"})).await);
+    assert_eq!(first["success"], true, "{first}");
+    let saved = PathBuf::from(first["video"].as_str().unwrap());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"retry-video-bytes");
+    assert_eq!(*file_calls.lock().unwrap(), 3);
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0, 4.0]);
+
+    // Repeated generation with the same output URL reuses the non-empty cached file.
+    let second = parse(&tool.invoke(&json!({"prompt": "retry video"})).await);
+    assert_eq!(second["success"], true, "{second}");
+    assert_eq!(second["video"], first["video"]);
+    assert_eq!(*file_calls.lock().unwrap(), 3);
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0, 4.0]);
+
+    // An empty/removed cache entry is refreshed from the URL (deterministic path reused).
+    std::fs::remove_file(&saved).unwrap();
+    let refreshed = parse(&tool.invoke(&json!({"prompt": "retry video"})).await);
+    assert_eq!(refreshed["success"], true, "{refreshed}");
+    assert_eq!(refreshed["video"], first["video"]);
+    assert_eq!(std::fs::read(&saved).unwrap(), b"retry-video-bytes");
+    assert_eq!(*file_calls.lock().unwrap(), 4);
+
+    // Exhausted retries keep the provider URL in the envelope.
+    std::fs::remove_file(&saved).unwrap();
+    *fail_always.lock().unwrap() = true;
+    let failed = parse(&tool.invoke(&json!({"prompt": "retry video"})).await);
+    assert_eq!(failed["success"], true, "{failed}");
+    assert_eq!(failed["video"], format!("{base}/files/output.mp4"));
+    assert_eq!(*file_calls.lock().unwrap(), 7);
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.0, 4.0, 2.0, 4.0]);
+}
+
+struct FakeVisionConverter {
+    calls: Arc<Mutex<Vec<(String, usize)>>>,
+}
+
+#[async_trait]
+impl VisionImageConverter for FakeVisionConverter {
+    async fn to_png(
+        &self,
+        _profile: &std::path::Path,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((mime.to_owned(), bytes.len()));
+        Ok((noise_png(128, 128), "image/png".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn vision_image_converter_seam_enables_jpeg_crop_and_embed_downscale() {
+    let (base, _calls) = serve(|call| {
+        assert_eq!(call.path, "/vision/chat/completions");
+        let body = body_json(call);
+        let url = body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|part| part["image_url"]["url"].as_str())
+            .unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+        (
+            200,
+            json!({"choices": [{"message": {"content": "converted ok"}}]}).to_string(),
+            "application/json",
+        )
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "vision:\n  embed_target_bytes: 65536\nauxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}/vision\n    api_key: vision-key\n"
+    ));
+    let jpeg = fixture.write_file("photo.jpg", b"\xFF\xD8\xFF\xE0fake-jpeg-bytes");
+    let jpeg_len = std::fs::metadata(&jpeg).unwrap().len() as usize;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let converter = Arc::new(FakeVisionConverter {
+        calls: Arc::clone(&calls),
+    });
+    // Region crop on a JPEG source: the converter rasterizes it to PNG before the built-in codec.
+    let vision = VisionAnalyze::new(&fixture.profile).with_image_converter(converter.clone());
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": jpeg.display().to_string(),
+                "question": "what is this?",
+                "region": [0, 0, 64, 64]
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert!(value["analysis"].as_str().unwrap().contains("converted ok"));
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("image/jpeg".to_owned(), jpeg_len)]
+    );
+
+    // Native multimodal attach path also converts before budget downscaling.
+    let native = VisionAnalyze::new(&fixture.profile)
+        .with_image_converter(converter)
+        .with_native_attach(true);
+    let value = parse(
+        &native
+            .invoke_vision(&json!({
+                "image_url": jpeg.display().to_string(),
+                "question": "describe"
+            }))
+            .await,
+    );
+    assert_eq!(value["_multimodal"], true, "{value}");
+    let text = value["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("downscaled from 128x128"), "{text}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
 }

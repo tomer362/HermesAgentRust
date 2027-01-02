@@ -34,6 +34,9 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   treated as command providers. Adds `image_gen.{openrouter,xai,deepinfra,meta-ai}` endpoint/model
   sections and `image_gen.xai.storage` / `video_gen.xai.storage`
   (`enabled`/`public_url`/`expires_after` with the upstream coercion and 30-day cap).
+  Adds `video_gen.deepinfra.{model,base_url}`, `stt.streaming`, `stt.openai.streaming_model`,
+  and `stt.{cloud_trim_silence,cloud_trim_threshold_db,cloud_trim_keep_ms}` with upstream
+  defaults (`false`, `gpt-live-transcribe`, `true`, `-40`, `300`).
 - **Shared media policy** (`crates/tools/src/media.rs`): unchanged credential/SSRF/output-path
   guards plus a public `download_url` chokepoint used by local video output downloads.
 - **Pure-Rust image codec** (`crates/tools/src/image_codec.rs`): PNG (non-interlaced 8-bit gray/
@@ -102,7 +105,45 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   container-rejection/5xx single transcode retry on OpenAI-compatible uploads, and the upstream
   per-provider upload caps with re-encode-then-segment fallback (`segments` envelope field) for
   files over 25 MB/500 MB/5 GB caps or OpenAI/Mistral duration caps; joined segment transcripts
-  preserve order and empty segments are skipped.
+  preserve order and empty segments are skipped. Cloud pre-upload silence trimming
+  (`stt.cloud_trim_silence` default on, `stt.cloud_trim_threshold_db` -40, `stt.cloud_trim_keep_ms`
+  300) runs through `SttAudioProcessor::trim_silence_for_cloud` with the upstream 12s minimum
+  input gate, 10% saving threshold and scaled all-silence guard, only for built-in cloud
+  providers (command/plugin paths keep original bytes). `FfmpegSttAudioProcessor::split_audio`
+  runs ffmpeg `silencedetect` and places cuts at silence midpoints inside the upstream
+  `min(60s, target/4)` lookback (`parse_silence_midpoints` / `cut_points`), falling back to the
+  duration-target `-segment_time` path when no silence is detected.
+- **DeepInfra live catalog + streaming transcription seam** (`deepinfra_catalog.rs`,
+  `speech_streaming.rs`, `speech.rs`, `crates/config/src/media.rs`): one cached (300s TTL,
+  60s negative cache, API-key fingerprint) `GET {base}/models?filter=true&sort_by=hermes`
+  catalog helper with surface-tag filtering (`image-gen`/`video-gen`/`tts`/`stt`/`chat` legacy
+  fallback) is shared by image, video, TTS and STT; DeepInfra STT/TTS resolve an unpinned model
+  from the live `stt`/`tts` catalog and keep the honest no-model error when unreachable.
+  `speech_streaming.rs` ports the stateful 16k s16le `Resampler` (box-average downsampling,
+  linear interpolation upsampling, carried tail), provider URL builders, OpenAI Realtime
+  (`session.update`, resampled 24k `input_audio_buffer.append`, partial/completed deltas,
+  buffer-too-small empty success), xAI live STT (`transcript.created` backlog flush,
+  `transcript.partial` speech_final/is_final stitching, `audio.done`) and ElevenLabs realtime
+  (`input_audio_chunk` commit on end, partial/committed/ending events) wires behind injectable
+  `StreamingConnector` / `StreamingConnection` seams, gated by `stt.streaming` (default off) and
+  `stt.openai.streaming_model` (default `gpt-live-transcribe`); explicit managed `nous` STT
+  never opens a Realtime socket.
+- **Video output retry/cache seam + DeepInfra video provider** (`video_output.rs`,
+  `video_generate.rs`, `deepinfra_catalog.rs`, `crates/config/src/media.rs`):
+  `VideoOutputDownloader` / `RetryingVideoOutputDownloader` downloads provider output URLs
+  through the shared SSRF/size policy with the upstream video retry ladder (`DownloadPolicy::
+  VIDEO`, 3 attempts, 2s/4s exponential backoff through an injectable `MediaSleeper`), caches
+  under a deterministic URL-fingerprint filename in `<profile>/cache/generated/videos`, reuses
+  non-empty cached files, refreshes empty/removed entries, and returns `None` on exhausted
+  retries so envelopes keep the provider URL (`VideoGenerate::with_video_output_downloader`).
+  New built-in `video_gen.provider: deepinfra` (`video_gen.deepinfra.model`/`base_url`,
+  `DEEPINFRA_API_KEY`/`DEEPINFRA_BASE_URL`/`DEEPINFRA_VIDEO_MODEL`) selects the first live
+  `video-gen`-tagged model when unpinned, posts the OpenAI-compatible `/videos` body
+  (`model`/`prompt`/`seconds` string/`size`/`negative_prompt`/`aspect_ratio`/`image_url`/`seed`),
+  polls `/videos/{id}` to completed/succeeded/failed/error/cancelled/canceled, materializes
+  `data[].url` locally best-effort or falls back to `GET /videos/{id}/content` saved in the
+  video cache, reports `job_id`/modality/duration/provider, and exposes the upstream DeepInfra
+  capabilities (text/image, 3 ratios, 480p/720p/1080p, 1-10s, negative prompt + seed).
 - **Local speech runtime + tag rewrite/fallback seams** (`speech_local.rs`, `speech_tags.rs`):
   NeuTTS/KittenTTS/Piper now run through explicit staged-output runtime commands
   (`tts.<provider>.command` with `{text_path}`/`{output_path}`/`{voice}`/`{model}`/`{speed}`/
@@ -143,6 +184,12 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `video_gen.xai.storage` `storage_options` payload (filename/prefix, `public_url`,
   `expires_after`) and the unified response reports `public_url`/`temporary_url`,
   `storage_enabled`, file-output retention fields and token usage.
+- **Vision image converter seam** (`vision_analyze.rs`): injectable `VisionImageConverter`
+  (`VisionAnalyze::with_image_converter`, default `NoVisionImageConverter`) runs before
+  region crop, downscale and embed-budget resizing on both analysis and native-attach paths
+  when the built-in PNG/BMP codec cannot decode the source, rasterizing JPEG/WebP/HEIC/AVIF/
+  TIFF/SVG into PNG when a converter supplies one (converted output must decode); with the
+  default converter existing pass-through/guidance behavior is unchanged.
 - **`image_generate`**: FAL.ai catalog subset (FLUX 2 Klein/Pro, Z-Image Turbo, Nano Banana
   Pro/2, GPT Image 1.5/2/2.5/2.6 tiers) with size-style families, supports/edit whitelists,
   queue submit + status/response polling, per-call opt-in Clarity upscale; local/data sources are
@@ -218,9 +265,10 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `source_image_role: "style"` in the dynamic schema, and provider error types such as
   `no_model_available`/`missing_dependency` are preserved.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
-  `crates/tools/tests/media_tools.rs` (36 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
+  `crates/tools/tests/media_tools.rs` (40 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
   image wires and local result caching, Krea URL caching, transcription command normalize/.silk/
-  container-retry/oversize segmentation seams, managed audio gateway 429 retry with an injected
+  container-retry/oversize segmentation seams, cloud silence-trim routing/opt-out, DeepInfra
+  live STT/TTS catalog selection, managed audio gateway 429 retry with an injected
   sleeper, TTS container repair/Opus conversion/chunk combining/delivery packing with injected
   processors and a fake runner for the default ffmpeg command, xAI video storage options and
   response extras, native vision attach embed-budget downscale/repeat refusal/duplicate-turn
@@ -229,11 +277,14 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   and strict selection, managed Krea submit/poll/FAL fallback, local TTS/STT runtime commands
   and xAI tag rewrite fallback, xAI video edit/extend shapes/validation, dynamic provider
   schema/budget, command/Edge/local speech, Mistral and DeepInfra wires, managed OpenAI audio,
-  inline budget downscale, FAL/xAI output download, injected-sleeper vision download retry and
-  cross-kind rejection, vision temperature on all wire shapes and OpenRouter live-catalog
-  clamping/cache/cost), plus module tests in `image_codec.rs`, `media.rs`, `vision_analyze.rs`,
-  `vision_history.rs`, `video_generate.rs`,
-  `media_providers.rs`, `speech_command.rs`, `speech_delivery.rs`, `speech_local.rs`,
+  inline budget downscale, FAL/xAI output download, DeepInfra video catalog/submit/poll/URL +
+  content downloads/job failure, video output retry/cache hit/refresh/URL fallback with injected
+  sleeper, injected-sleeper vision download retry and cross-kind rejection, vision temperature on
+  all wire shapes, vision image converter crop/native-attach downscale and OpenRouter
+  live-catalog clamping/cache/cost), plus module tests in `image_codec.rs`, `media.rs`,
+  `vision_analyze.rs`, `vision_history.rs`, `video_generate.rs`,
+  `media_providers.rs`, `speech_audio.rs`, `speech_streaming.rs`, `deepinfra_catalog.rs`,
+  `video_output.rs`, `speech_command.rs`, `speech_delivery.rs`, `speech_local.rs`,
   `speech_tags.rs`, `video_xai.rs`,
   `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
   and `post_setup.rs`.
@@ -264,15 +315,16 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   but the auxiliary client's `fallback_chain`, transient retry/backoff ladder and OAuth refresh
   rungs are not wired into this tool's native wire implementation. History embed budgets,
   repeat-image caps and active-turn duplicate refusal are ported for the native multimodal
-  attach path; embed-budget downscaling still depends on the built-in PNG/BMP codec (other
-  formats pass through unchanged when the codec cannot decode them), and computer-use screenshot
-  shrinking is not wired. Region crop/downscale works for PNG/BMP only. Anthropic is sent the
+  attach path; embed-budget downscaling still depends on the built-in PNG/BMP codec or an
+  injected `VisionImageConverter` (no bundled JPEG/WebP/HEIC/AVIF decoder/rasterizer ships in
+  this build), and computer-use screenshot shrinking is not wired. Region crop/downscale works
+  for PNG/BMP plus converted formats when a converter is injected. Anthropic is sent the
   Messages wire shape with image/video blocks (the real Anthropic API does not accept video
-  frames; providers supporting Anthropic-compatible video may); Gemini native base normalization
-  is limited to a version-segment check (no Vertex Express `/publishers/google` completion).
-  Video frame extraction requires an `ffmpeg` binary or an injected runner, uses approximate
-  evenly-spaced timestamps from parsed container duration, and is not wired to provider-specific
-  frame modes.
+  frames; providers supporting Anthropic-compatible video may); Gemini native base
+  normalization is limited to a version-segment check (no Vertex Express `/publishers/google`
+  completion). Video frame extraction requires an `ffmpeg` binary or an injected runner, uses
+  approximate evenly-spaced timestamps from parsed container duration, and is not wired to
+  provider-specific frame modes.
 - **TTS**: Edge uses the command seam (`tts.edge.command` / `edge-tts` CLI) rather than a
   pure-Rust Edge WebSocket client; local NeuTTS/KittenTTS/Piper Python runtimes are not bundled
   (they run through the configured runtime command seam, with no automatic package installs or
@@ -281,17 +333,21 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   opt-in conversions skip conversion on non-Opus platforms to preserve the legacy single-file
   delivery contract.
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
-  provides the local runtime seam), cloud silence trimming, streaming transcription, gateway
-  voice-note integration, silence-aware segment cut placement (segments split at duration targets
-  rather than silence midpoints), `pilk`-bundled `.silk` decoding (only the env-command seam is
-  wired) and CAF-to-WAV conversion remain unported; DeepInfra STT model catalogs are not
-  queried live (model must be pinned or supplied).
+  provides the local runtime seam), gateway voice-note integration, `pilk`-bundled `.silk`
+  decoding (only the env-command seam is wired) and CAF-to-WAV conversion remain unported.
+  Streaming transcription provider wire state machines/resampler and injectable
+  `StreamingConnector`/`StreamingConnection` seams are ported, but no concrete WebSocket client
+  is bundled (hosts must inject a connector; plugin streaming sessions are not adapted).
+  Cloud silence trimming and silence-aware segment cuts are ported; DeepInfra STT/TTS model
+  catalogs query the live `stt`/`tts` tags (list surfaces still resolve synchronously at call
+  time rather than pre-listing picker rows).
 - **Video generation**: FAL families and OpenRouter live catalog/capability clamping remain a
   curated subset; xAI reference-image model validation remains simplified (storage options and
   public/temporary URL response extras are wired through the shared `video_gen.xai.storage`
   config); edit/extend use `grok-imagine-video` and do not wire xAI OAuth credential pooling;
-  DeepInfra video provider is absent; local output download is best-effort and keeps the URL on
-  failure (no download retry/cache refresh); OpenRouter video downloads do not reuse pooled
-  credential rotation.
+  DeepInfra video is now a built-in provider backed by the live `video-gen` catalog (no static
+  picker snapshot); local output download retries through the injectable downloader seam and
+  caches/refreshes by URL fingerprint, while OpenRouter video content downloads still do not
+  reuse pooled credential rotation.
 - **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
   unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.
