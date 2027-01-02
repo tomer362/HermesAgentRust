@@ -761,3 +761,76 @@ def register(ctx):
     );
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn ctx_mark_and_clear_profile_run_elsewhere_round_trip() {
+    let config = host_config(&["marker"], json!({}));
+    let temp = write_profile(&config);
+    let init = r#"
+import json
+
+def register(ctx):
+    def mark(args):
+        return json.dumps(ctx.mark_profile_run_elsewhere("ops"))
+    def clear(args):
+        return json.dumps({"removed": ctx.clear_profile_run_elsewhere("ops")})
+    def invalid(args):
+        try:
+            ctx.mark_profile_run_elsewhere("../bad")
+            return json.dumps({"rejected": False})
+        except ValueError as exc:
+            return json.dumps({"rejected": "profile" in str(exc)})
+    for name, handler in (("mark", mark), ("clear", clear), ("invalid", invalid)):
+        ctx.register_tool(
+            name=name,
+            toolset="marker",
+            schema={"name": name, "description": name, "parameters": {"type": "object", "properties": {}}},
+            handler=handler,
+            effect="workspace_write",
+        )
+"#;
+    write_plugin(
+        temp.path(),
+        "marker",
+        "name: marker\nversion: 1.0\ndescription: marker\n",
+        init,
+    );
+    let options = default_options(temp.path(), &config);
+    let host = load_host(temp.path(), &config, options).await;
+    assert_eq!(host.loaded_plugins().await, ["marker"]);
+
+    let marked: Value =
+        serde_json::from_str(&host.call_tool("marker", "mark", &json!({})).await.unwrap()).unwrap();
+    assert_eq!(marked["profile"], "ops");
+    assert_eq!(marked["plugin"], "marker");
+    let path = temp.path().join("profiles_run_elsewhere/ops.json");
+    assert!(path.is_file());
+    let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["plugin"], "marker");
+    assert!(
+        hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(
+            &temp.path().join("profiles/ops")
+        )
+        .is_some()
+    );
+
+    let invalid: Value = serde_json::from_str(
+        &host
+            .call_tool("marker", "invalid", &json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(invalid["rejected"], true);
+
+    let cleared: Value =
+        serde_json::from_str(&host.call_tool("marker", "clear", &json!({})).await.unwrap())
+            .unwrap();
+    assert_eq!(cleared["removed"], true);
+    assert!(!path.exists());
+    let again: Value =
+        serde_json::from_str(&host.call_tool("marker", "clear", &json!({})).await.unwrap())
+            .unwrap();
+    assert_eq!(again["removed"], false);
+    host.shutdown().await;
+}

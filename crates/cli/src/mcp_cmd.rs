@@ -34,6 +34,14 @@ use hermes_tools::mcp::{
 };
 use serde_json::{Value, json};
 
+fn refuse_run_elsewhere(root: &Path) -> Result<()> {
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(root) {
+        eprintln!("{}", entry.message());
+        return Err(anyhow::anyhow!(entry.message()));
+    }
+    Ok(())
+}
+
 fn info(text: &str) {
     println!("  {text}");
 }
@@ -434,6 +442,7 @@ pub async fn add(
     transport: Option<&str>,
     preset: Option<&str>,
 ) -> Result<()> {
+    refuse_run_elsewhere(root)?;
     let preset_entry = match preset {
         Some(preset_name) => match find_preset(preset_name) {
             Some(preset) => Some(preset),
@@ -611,6 +620,7 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
 
 /// `hermes mcp test <name>` — exit code 0 connected, 1 failed, 3 unknown server.
 pub fn test(root: &Path, name: &str) -> Result<i32> {
+    refuse_run_elsewhere(root)?;
     let configured = servers(root)?;
     let Some(entry) = configured.get(name) else {
         error(&format!("Server '{name}' not found in config."));
@@ -680,6 +690,7 @@ pub fn test(root: &Path, name: &str) -> Result<i32> {
 
 /// Simple non-curses `hermes mcp configure <name>`: re-probe and edit tools.include.
 pub fn configure(root: &Path, name: &str) -> Result<()> {
+    refuse_run_elsewhere(root)?;
     let configured = servers(root)?;
     let Some(entry) = configured.get(name).cloned() else {
         error(&format!("Server '{name}' not found in config."));
@@ -1135,6 +1146,7 @@ fn catalog_install_checklist(
 
 /// Install one manifest-backed catalog entry into `mcp_servers` without probing or spawning.
 pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
+    refuse_run_elsewhere(root)?;
     let provided = match parse_env_assignments(env) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -1503,6 +1515,7 @@ async fn login_one(
 
 /// `hermes mcp login <name> [--flow browser|device]`.
 pub async fn login(root: &Path, name: &str, flow: Option<&str>) -> Result<i32> {
+    refuse_run_elsewhere(root)?;
     let configured = servers(root)?;
     let Some(entry) = configured.get(name) else {
         error(&format!("Server '{name}' not found in config."));
@@ -1523,6 +1536,7 @@ pub async fn login(root: &Path, name: &str, flow: Option<&str>) -> Result<i32> {
 
 /// `hermes mcp reauth <name> | --all`.
 pub async fn reauth(root: &Path, name: Option<&str>, all: bool, flow: Option<&str>) -> Result<i32> {
+    refuse_run_elsewhere(root)?;
     let configured = servers(root)?;
     if all {
         let oauth_servers: Vec<(String, Value)> = configured

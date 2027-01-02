@@ -1352,6 +1352,27 @@ class RemotePluginContext:
             {"plugin": self._state.plugin_key, "key": key, "default": _json_safe(default)},
         )
 
+    def mark_profile_run_elsewhere(self, profile: str) -> Dict[str, Any]:
+        """Claim ``profile`` for this plugin's backend elsewhere (host marker API)."""
+        if not isinstance(profile, str) or not profile.strip():
+            raise ValueError("profile must be a non-empty profile name")
+        result = self._host_call(
+            "mark_profile_run_elsewhere",
+            {"plugin": self._state.plugin_key, "profile": profile.strip()},
+        )
+        return result if isinstance(result, dict) else {}
+
+    def clear_profile_run_elsewhere(self, profile: str) -> bool:
+        """Release this plugin's run-elsewhere marker for ``profile``."""
+        if not isinstance(profile, str) or not profile.strip():
+            raise ValueError("profile must be a non-empty profile name")
+        return bool(
+            self._host_call(
+                "clear_profile_run_elsewhere",
+                {"plugin": self._state.plugin_key, "profile": profile.strip()},
+            )
+        )
+
     def set_config(self, key: str, value: Any) -> None:
         _plugin_config_segments(key)
         self._host_call(

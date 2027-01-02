@@ -50,14 +50,17 @@ impl ProfileSecretScope {
     }
 
     fn load_values(profile_dir: &Path) -> Self {
+        let elsewhere = crate::profiles_run_elsewhere::home_runs_elsewhere(profile_dir);
         let profile_env = ProfileEnv::load_profile_only(profile_dir);
         let mut values: BTreeMap<String, String> = profile_env
             .resolved_assignments(|_| None)
             .into_iter()
             .collect();
-        for name in secret_sources::applied_secret_names(profile_dir) {
-            if let Some(value) = secret_sources::lookup_applied_secret(profile_dir, &name) {
-                values.insert(name, value);
+        if !elsewhere {
+            for name in secret_sources::applied_secret_names(profile_dir) {
+                if let Some(value) = secret_sources::lookup_applied_secret(profile_dir, &name) {
+                    values.insert(name, value);
+                }
             }
         }
         // Administrator-managed `.env` wins last, like upstream's scope builder.
@@ -209,5 +212,37 @@ mod tests {
         assert_eq!(scope.get("PROBE_BASE").as_deref(), Some("base"));
         assert_eq!(scope.get("PROBE_EXTERNAL").as_deref(), Some("hydrated"));
         secret_sources::clear_applied_values(profile);
+    }
+
+    #[test]
+    fn marked_home_scope_holds_nothing_from_the_home() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let home = root.join("profiles/ops");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.yaml"), "{}\n").unwrap();
+        fs::write(
+            home.join(".env"),
+            "PROBE_MARKED=from-home\nPROBE_OTHER=second\n",
+        )
+        .unwrap();
+        let values = BTreeMap::from([("PROBE_EXTERNAL".to_owned(), "hydrated".to_owned())]);
+        secret_sources::publish_applied_values(&home, values);
+
+        let scope = ProfileSecretScope::from_profile(&home);
+        assert_eq!(scope.get("PROBE_MARKED").as_deref(), Some("from-home"));
+        assert_eq!(scope.get("PROBE_EXTERNAL").as_deref(), Some("hydrated"));
+
+        crate::profiles_run_elsewhere::mark_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        let scope = ProfileSecretScope::hydrate(&home);
+        assert_eq!(scope.get("PROBE_MARKED"), None);
+        assert_eq!(scope.get("PROBE_OTHER"), None);
+        assert_eq!(scope.get("PROBE_EXTERNAL"), None);
+        assert!(scope.is_empty());
+        crate::profiles_run_elsewhere::clear_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        let scope = ProfileSecretScope::from_profile(&home);
+        assert_eq!(scope.get("PROBE_MARKED").as_deref(), Some("from-home"));
     }
 }

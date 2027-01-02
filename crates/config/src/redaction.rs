@@ -103,8 +103,13 @@ impl RedactionPolicy {
     }
 
     /// Cached variant of [`Self::for_profile`] for log writers: resolves once per profile root
-    /// and file stamp, invalidating when `config.yaml`/`.env` metadata changes.
+    /// and file stamp, invalidating when `config.yaml`/`.env` metadata changes. A profile a
+    /// plugin runs elsewhere bypasses the cache so its `.env` policy is never read or reused
+    /// across the marker appearing/clearing.
     pub fn for_profile_cached(root: &Path) -> Self {
+        if crate::profiles_run_elsewhere::home_runs_elsewhere(root) {
+            return Self::for_profile(root);
+        }
         let stamp = PolicyStamp::from_root(root);
         PROFILE_POLICY_CACHE.resolve(root, stamp, || Self::for_profile(root))
     }
@@ -354,5 +359,24 @@ mod tests {
         assert!(RedactionPolicy::for_profile_cached(&root).redact_secrets);
         fs::write(root.join(".env"), "HERMES_REDACT_SECRETS=false\n").unwrap();
         assert!(!RedactionPolicy::for_profile_cached(&root).redact_secrets);
+    }
+
+    #[test]
+    fn marked_home_env_file_does_not_set_the_redaction_policy() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let home = root.join("profiles/ops");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.yaml"), "{}\n").unwrap();
+        fs::write(home.join(".env"), "HERMES_REDACT_SECRETS=false\n").unwrap();
+        assert!(!RedactionPolicy::for_profile(&home).redact_secrets);
+        assert!(!RedactionPolicy::for_profile_cached(&home).redact_secrets);
+        crate::profiles_run_elsewhere::mark_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        assert!(RedactionPolicy::for_profile(&home).redact_secrets);
+        assert!(RedactionPolicy::for_profile_cached(&home).redact_secrets);
+        crate::profiles_run_elsewhere::clear_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        assert!(!RedactionPolicy::for_profile_cached(&home).redact_secrets);
     }
 }

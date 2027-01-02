@@ -912,6 +912,9 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
 }
 
 pub(crate) fn env_file_value(root: &Path, key: &str) -> Option<String> {
+    if hermes_config::profiles_run_elsewhere::home_runs_elsewhere(root) {
+        return None;
+    }
     let text = fs::read_to_string(root.join(".env")).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();

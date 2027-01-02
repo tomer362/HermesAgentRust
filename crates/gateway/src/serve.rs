@@ -503,6 +503,7 @@ fn spawn_kanban_watchers(
             enforce_max_runtime: true,
             extend_live_worker_claims: true,
             respawn_guard: true,
+            profile_root: Some(profile_root.clone()),
             ..DispatchSettings::default()
         };
         let interval = Duration::from_secs(settings.dispatch_interval_seconds.max(1));

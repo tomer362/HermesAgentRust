@@ -531,3 +531,36 @@ async fn config_indicator_and_battery_preferences_round_trip() {
         .await;
     assert_eq!(invalid["code"], 4002);
 }
+
+#[tokio::test]
+async fn marked_profile_quick_command_refuses_exec_but_keeps_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(
+        root.join("config.yaml"),
+        "quick_commands:\n  hi:\n    type: alias\n    target: status\n  qk:\n    type: exec\n    command: echo quick-ran\n",
+    )
+    .unwrap();
+    hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+        &root,
+        "default",
+        "sandbox-plugin",
+    )
+    .unwrap();
+    let fixture = write_fixture(&dir);
+    let server = RpcServer::with_fixture(root, fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let alias = wire
+        .result("command.dispatch", json!({"name": "hi", "arg": ""}))
+        .await;
+    assert_eq!(alias["type"], "alias");
+    assert_eq!(alias["target"], "status");
+
+    let refused = wire
+        .error("command.dispatch", json!({"name": "qk", "arg": ""}))
+        .await;
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("runs elsewhere"), "{message}");
+    assert!(message.contains("sandbox-plugin"), "{message}");
+}

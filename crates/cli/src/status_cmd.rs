@@ -396,6 +396,10 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         println!("{reply}");
         println!();
     }
+    if let Some(note) = hermes_config::profiles_run_elsewhere::keys_note_for_home(root) {
+        println!("  {note}");
+        println!();
+    }
     kv("Model:", &model_label(&config));
     kv("Provider:", &provider_label(&config));
     let providers = API_KEYS

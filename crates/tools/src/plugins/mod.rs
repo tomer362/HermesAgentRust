@@ -100,7 +100,7 @@ pub use process::process_exists;
 pub use runtime::ProfileHookRuntime;
 pub use shell_hooks::{
     ALLOWLIST_FILENAME, ShellHookHooks, ShellHookRun, ShellHookSpec, find_approval, is_tool_event,
-    load_allowlist, parse_shell_hooks,
+    load_allowlist, parse_shell_hooks, run_once_in,
 };
 pub use worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,

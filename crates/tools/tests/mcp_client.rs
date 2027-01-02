@@ -450,3 +450,24 @@ fn parse_servers_handles_bad_yaml_and_non_mapping_entries() {
     assert_eq!(servers["s"].env["A"], "1");
     let _: BTreeMap<String, ServerConfig> = servers;
 }
+
+#[tokio::test]
+async fn marked_profile_mcp_connect_refuses_before_any_transport() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+        root,
+        "default",
+        "sandbox-plugin",
+    )
+    .unwrap();
+    let mut config = ServerConfig::for_command("definitely-not-a-real-mcp-server-command");
+    config.hermes_home = Some(root.to_path_buf());
+    let error = match McpClient::connect("marked", &config).await {
+        Ok(_) => panic!("marked profile MCP server connected"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("runs elsewhere"), "{message}");
+    assert!(message.contains("sandbox-plugin"), "{message}");
+}

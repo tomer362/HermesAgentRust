@@ -655,6 +655,9 @@ fn collect_skill_config_vars(
 
 /// Reads one key from the profile `.env` file directly (upstream `config_show.py:53-60`).
 pub(crate) fn env_file_value(root: &Path, key: &str) -> Option<String> {
+    if hermes_config::profiles_run_elsewhere::home_runs_elsewhere(root) {
+        return None;
+    }
     let text = fs::read_to_string(root.join(ENV)).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -696,6 +699,10 @@ fn show(root: &Path) -> Result<()> {
     println!("┌{}┐", "─".repeat(57));
     println!("│              ☤ Hermes Configuration                    │");
     println!("└{}┘", "─".repeat(57));
+    if let Some(note) = hermes_config::profiles_run_elsewhere::keys_note_for_home(root) {
+        println!();
+        println!("  {note}");
+    }
 
     let managed_keys = managed::managed_config_keys();
     let managed_env = managed::load_managed_env();

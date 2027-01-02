@@ -1216,6 +1216,18 @@ pub fn run(root: &Path, action: SecretsAction) -> Result<()> {
 }
 
 fn run_with_seams(root: &Path, action: SecretsAction, seams: &SecretCliSeams) -> Result<()> {
+    // Source verbs and top-level sync start the profile's configured secret-source helpers and
+    // read config.yaml again; a profile a plugin runs elsewhere is that backend's to resolve.
+    if matches!(
+        &action,
+        SecretsAction::Bitwarden { .. }
+            | SecretsAction::OnePassword { .. }
+            | SecretsAction::Sync { .. }
+    ) && let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(root)
+    {
+        eprintln!("{}", entry.message());
+        std::process::exit(1);
+    }
     let store = VaultStore::new(root);
     match action {
         SecretsAction::Bitwarden { action } => {

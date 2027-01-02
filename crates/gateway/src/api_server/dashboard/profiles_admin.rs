@@ -226,6 +226,7 @@ fn profile_row(profiles: &Profiles, name: &str, active: &str) -> Option<Value> {
     let (model, provider) = read_model(&dir);
     let has_env = std::fs::symlink_metadata(dir.join(".env"))
         .is_ok_and(|metadata| metadata.file_type().is_file());
+    let elsewhere = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&dir);
     Some(json!({
         "name": name,
         "path": dir.display().to_string(),
@@ -239,6 +240,9 @@ fn profile_row(profiles: &Profiles, name: &str, active: &str) -> Option<Value> {
         "description_auto": meta.description_auto,
         "display_name": meta.display_name,
         "active": name == active,
+        "runs_elsewhere": elsewhere.is_some(),
+        "runs_elsewhere_plugin": elsewhere.as_ref().and_then(|entry| entry.plugin.clone()),
+        "runs_elsewhere_note": elsewhere.as_ref().map(|entry| entry.message()),
     }))
 }
 

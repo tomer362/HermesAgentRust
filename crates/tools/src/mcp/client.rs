@@ -1219,6 +1219,11 @@ impl McpClient {
                 "MCP server '{server_name}' is disabled"
             )));
         }
+        if let Some(home) = config.hermes_home.as_deref()
+            && let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(home)
+        {
+            return Err(McpError::Config(entry.message()));
+        }
         if let Some(_url) = config.url.as_deref() {
             let transport = config.http_transport().map_err(|message| {
                 McpError::Config(format!("MCP server '{server_name}': {message}"))

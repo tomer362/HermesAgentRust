@@ -192,6 +192,10 @@ pub fn parse_entry_config_with_env(
     connect_timeout: Option<f64>,
     extra_env: &BTreeMap<String, String>,
 ) -> Result<ServerConfig, String> {
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(profile_root)
+    {
+        return Err(entry.message());
+    }
     let mut rendered_entry = entry.clone();
     if let Some(timeout) = connect_timeout {
         rendered_entry["connect_timeout"] = json!(timeout);
@@ -749,6 +753,14 @@ pub async fn probe_configured_server_with_options(
     connect_timeout: Option<f64>,
     options: ProbeOptions,
 ) -> Result<ProbeReport, ProbeFailure> {
+    if let Some(elsewhere) =
+        hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(profile_root)
+    {
+        return Err(ProbeFailure {
+            message: elsewhere.message(),
+            initialized: false,
+        });
+    }
     let issues = crate::mcp::security::validate_mcp_server_entry(name, entry);
     if !issues.is_empty() {
         return Err(ProbeFailure {
