@@ -25,7 +25,7 @@ use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_providers::oauth::nous;
 use hermes_providers::pool::{AUTH_TYPE_OAUTH, Pool, Strategy};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Endpoint override for the OpenRouter model-list connectivity probe.
 pub(crate) const OPENROUTER_URL_ENV: &str = "HERMES_STATUS_OPENROUTER_URL";
@@ -403,6 +403,7 @@ fn auth_rejected(status: u16) -> bool {
 pub(crate) struct NousState {
     pub identity: ProbeRow,
     pub managed_tools: String,
+    pub entitlement_message: Option<String>,
     token: Option<String>,
     portal_base_url: String,
 }
@@ -529,12 +530,71 @@ pub(crate) fn nous_local_state(root: &Path, config: &Value, env: &ProfileEnv) ->
         .unwrap_or_else(|| DEFAULT_NOUS_PORTAL_URL.to_owned())
         .trim_end_matches('/')
         .to_owned();
+    let account_info = local_nous_account_info(
+        root,
+        &state,
+        guest,
+        account_token.as_deref(),
+        &portal_base_url,
+    );
+    let entitlement_message = local_nous_entitlement(account_info.as_ref());
     NousState {
         identity,
         managed_tools,
+        entitlement_message,
         token,
         portal_base_url,
     }
+}
+
+/// Resolve a local, no-network normalized Portal account snapshot: the process cache when
+/// present, else a verified unexpired JWT's local claims snapshot.
+fn local_nous_account_info(
+    root: &Path,
+    state: &Value,
+    guest: bool,
+    token: Option<&str>,
+    portal_base_url: &str,
+) -> Option<hermes_providers::nous_account::NousPortalAccountInfo> {
+    if let Some(info) = hermes_providers::nous_account::cached_nous_portal_account_info(root, true)
+    {
+        return Some(info);
+    }
+    if guest {
+        return None;
+    }
+    let token = token?;
+    let state = if state.is_object() {
+        state.clone()
+    } else {
+        json!({})
+    };
+    hermes_providers::nous_account::info_from_valid_jwt(
+        token,
+        &state,
+        Some(portal_base_url),
+        hermes_providers::nous_account::ACCESS_TOKEN_REFRESH_SKEW_SECONDS as i64,
+        hermes_providers::nous_account::now_epoch(),
+    )
+}
+
+fn local_nous_entitlement(
+    account: Option<&hermes_providers::nous_account::NousPortalAccountInfo>,
+) -> Option<String> {
+    let info = account?;
+    if info.tool_gateway_entitled() {
+        return None;
+    }
+    if !info.logged_in && !info.inference_credential_present {
+        return None;
+    }
+    hermes_providers::nous_account::format_nous_portal_entitlement_message(
+        Some(info),
+        &hermes_providers::nous_account::EntitlementMessageOptions {
+            capability: "managed web, image, TTS, STT, browser, and Modal tools",
+            ..hermes_providers::nous_account::EntitlementMessageOptions::default()
+        },
+    )
 }
 
 /// Probe the Nous Portal account endpoint to verify the stored token and Tool Gateway
@@ -1345,6 +1405,7 @@ pub(crate) struct ProbeReport {
     pub openrouter: Option<String>,
     pub nous_identity: ProbeRow,
     pub nous_managed_tools: String,
+    pub nous_entitlement: Option<String>,
     pub nous_gateway: ProbeRow,
     pub platforms: Vec<ProbeRow>,
     pub apikeys: Vec<ProbeRow>,
@@ -1357,6 +1418,7 @@ pub(crate) fn local_report(root: &Path, config: &Value, env: &ProfileEnv) -> Pro
         openrouter: None,
         nous_identity: nous.identity.clone(),
         nous_managed_tools: nous.managed_tools.clone(),
+        nous_entitlement: nous.entitlement_message.clone(),
         nous_gateway: nous.gateway_skipped("not probed (run `hermes status --deep`)"),
         platforms: Vec::new(),
         apikeys: Vec::new(),
@@ -1392,6 +1454,7 @@ pub(crate) async fn deep_report_with_runner(
         openrouter: Some(openrouter),
         nous_identity: nous.identity.clone(),
         nous_managed_tools: nous.managed_tools.clone(),
+        nous_entitlement: nous.entitlement_message.clone(),
         nous_gateway,
         platforms: platform_rows,
         apikeys,

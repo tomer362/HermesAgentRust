@@ -373,10 +373,13 @@ fn peer_rotated_xai_pool_token(
             return Some(token.to_owned());
         }
     }
-    // Upstream's singleton-seeded `device_code` row may also adopt a peer rotation written to
-    // `providers.xai-oauth.tokens` before the peer's pool row update lands.
-    if previous.source == "device_code"
-        && let Ok(document) = hermes_providers::oauth::store::read_document(profile)
+    // Upstream's singleton-seeded `device_code` rows (Rust seeds xAI as `manual:device_code`)
+    // may also adopt a peer rotation written to `providers.xai-oauth.tokens` before the peer's
+    // pool row update lands.
+    if matches!(
+        previous.source.as_str(),
+        "device_code" | "manual:device_code"
+    ) && let Ok(document) = hermes_providers::oauth::store::read_document(profile)
         && let Some(state) = document
             .get("providers")
             .and_then(|providers| providers.get("xai-oauth"))
