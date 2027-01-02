@@ -2116,6 +2116,109 @@ async fn dashboard_model_options_and_recommended_default_apply_nous_policy_allow
 }
 
 #[tokio::test]
+async fn dashboard_cold_process_reads_nous_policy_and_pricing_from_disk_mirror() {
+    use base64::Engine as _;
+    use hermes_providers::pricing::{PricingEntry, UsageBasis};
+
+    let (_dir, root) = test_root();
+    let base_url = "https://nous-dashboard-mirror.example/v1";
+    let env_key = "dashboard-mirror-key";
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: z-ai/glm-5.3\n  provider: nous\n",
+    )
+    .unwrap();
+    let token = {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({"policy_present": true}).to_string());
+        format!("h.{payload}.s")
+    };
+    std::fs::write(
+        root.join(".env"),
+        format!("NOUS_API_KEY={env_key}\nNOUS_INFERENCE_BASE_URL={base_url}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {"nous": {"access_token": token}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rows = std::collections::BTreeMap::from([(
+        "openai/gpt-6.2-sol".to_owned(),
+        PricingEntry {
+            prompt: "0.000003".to_owned(),
+            completion: "0.000015".to_owned(),
+            usage_multiplier: Some(3.0),
+            ..PricingEntry::default()
+        },
+    )]);
+    let basis = UsageBasis {
+        model_id: "openai/gpt-6.2-sol".to_owned(),
+        name: "GPT 6.2 Sol".to_owned(),
+    };
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    // Dashboard pricing reads the profile `.env` credential while the cached-only policy
+    // allowlist resolves the stored OAuth token: mirror both credential-scoped catalogs.
+    for credential in [env_key, token.as_str()] {
+        let scope =
+            hermes_providers::live_pricing::pricing_cache_scope("nous", base_url, credential)
+                .unwrap();
+        assert!(hermes_providers::pricing_mirror::store_catalog(
+            &root,
+            &scope,
+            credential,
+            &rows,
+            Some(&basis),
+            now,
+            Some(300.0),
+        ));
+    }
+
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    // recommended-default reads the cached-only policy allowlist without any prior options read;
+    // the disk mirror fills the cold process cache and the blocked default is never suggested.
+    let recommended: Value = client
+        .get(format!(
+            "{base}/api/model/recommended-default?provider=nous"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recommended["provider"], "nous");
+    assert_eq!(recommended["model"], "openai/gpt-6.2-sol");
+
+    let options: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nous = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "nous")
+        .unwrap();
+    assert_eq!(nous["models"], json!(["openai/gpt-6.2-sol"]), "{nous}");
+    assert_eq!(nous["default_model"], "openai/gpt-6.2-sol", "{nous}");
+    assert_eq!(nous["pricing"]["openai/gpt-6.2-sol"]["input"], "$3.00");
+    assert_eq!(nous["pricing"]["openai/gpt-6.2-sol"]["output"], "$15.00");
+    assert!(nous["pricing"].get("z-ai/glm-5.3").is_none(), "{nous}");
+}
+
+#[tokio::test]
 async fn dashboard_nous_row_attaches_plan_usage_chrome_and_subscription_ids() {
     let (_dir, root) = test_root();
     std::fs::write(

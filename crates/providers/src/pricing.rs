@@ -753,6 +753,15 @@ pub fn pricing_entry(payload: &Value, prompt_key: &str, completion_key: &str) ->
     }
 }
 
+/// Shared cache identity for an endpoint scope + credential fingerprint (never the raw key).
+pub(crate) fn pricing_cache_key(base_url: &str, api_key: &str) -> String {
+    format!(
+        "{}{}",
+        strip_v1(base_url),
+        pricing_auth_fingerprint(api_key)
+    )
+}
+
 /// In-memory pricing catalog cache keyed by endpoint + credential fingerprint.
 #[derive(Default)]
 pub struct PricingCache {
@@ -770,12 +779,8 @@ impl PricingCache {
         Self::default()
     }
 
-    fn key(base_url: &str, api_key: &str) -> String {
-        format!(
-            "{}{}",
-            strip_v1(base_url),
-            pricing_auth_fingerprint(api_key)
-        )
+    pub(crate) fn key(base_url: &str, api_key: &str) -> String {
+        pricing_cache_key(base_url, api_key)
     }
 
     pub fn get(

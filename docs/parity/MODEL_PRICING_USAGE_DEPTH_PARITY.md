@@ -384,3 +384,78 @@ cache mirroring remain unported.
 - Cross-process pricing cache disk mirroring (advisory locks/stale TTL for live pricing catalogs),
   Claude plan limits on DirectSDK, and Codex/Anthropic 401 credential repair retries on the
   interactive path remain unported.
+
+## Cross-process live pricing disk mirror and cached policy consistency (slice 6)
+
+### Cross-process live pricing mirror (`crates/providers/src/pricing_mirror.rs`)
+
+- Successful non-empty live pricing catalogs are persisted to
+  `<profile>/cache/live_pricing_cache.json` with versioned entries keyed by the same
+  endpoint-scope + credential-fingerprint identity as the process cache (never the raw API
+  key). Writes are bounded (2 MiB file, 64 entries, 5,000 rows/entry), owner-only on Unix and
+  serialized across processes with the sibling advisory lock
+  (`pricing_mirror_lock_path` via `AuthStoreLock`); read-modify-write preserves sibling
+  provider entries and prunes expired ones.
+- Entries carry `stored_at`, an optional explicit TTL deadline (the 300 s Nous Portal catalog)
+  and the Nous `usage_basis`. Reads enforce the explicit deadline or the 24 h stale TTL
+  (`PRICING_DISK_STALE_TTL_SECONDS`); malformed/oversized/unknown-version files, credential
+  mismatches, empty catalogs and dead/missing profile homes return `None` fail-open. Failed
+  refreshes never overwrite a mirrored success row; `clear_catalog` removes the mirror under
+  the same lock.
+- `live_pricing` adds profile-aware fetch/peek seams:
+  `persist_catalog_mirror`, `fetch_provider_pricing_for_profile_with`,
+  `provider_pricing_for_profile`, `peek_provider_pricing_for_profile(_with)`,
+  `peek_provider_usage_basis_for_profile(_with)`, `nous_usage_basis_cached_with_profile` and
+  `clear_pricing_disk_mirror`. A process-cache miss reads the mirror and hydrates the process
+  cache with the entry's remaining lifetime; cached failed (empty) fetches still respect their
+  120 s failure TTL over stale disk rows.
+- `PricingPrewarmer::prewarm_async_for_profile` / `maybe_daily_prewarm_for_profile` mirror
+  refreshed catalogs for `prewarm_profile_pricing_async`, `maybe_daily_prewarm_profile_pricing`
+  and dashboard background warming. CLI `hermes model --refresh` and dashboard `?refresh=1`
+  clear the profile mirror before fetching; non-refresh CLI picker/JSON collection now reads
+  the process cache + disk mirror for authenticated providers instead of skipping live pricing.
+
+### Cached policy allowlist and picker consistency
+
+- `nous_policy_allowed_ids_cached_with` hydrates the cold-process process cache from the disk
+  mirror (same profile policy-token gate, credential fingerprint and expiry rules) before
+  failing open; `nous_policy_allowed_ids_with` answers from the process cache or disk mirror
+  without dialing unless `force_refresh` is set, and mirrors fetched catalogs. This keeps the
+  dashboard cached-only policy source, `recommended-default`, CLI `hermes model --json` rows
+  and the interactive `provider_models` list consistent across processes on warm disk mirrors
+  while still failing open on a genuinely cold or expired cache.
+- Dashboard `/api/model/options` plan-chrome `usage_basis` reads resolve through the profile
+  mirror (`peek_provider_usage_basis_for_profile`) in addition to the process cache.
+
+### Tests (slice 6)
+
+- `crates/providers/src/pricing_mirror.rs` unit tests: round-trip rows/basis/TTL without
+  secrets, concurrent cross-process-lock writers preserving sibling entries and pruning
+  expired ones, corrupt/oversized/unknown-version/dead-home/empty-catalog fail-open behavior.
+- `crates/providers/tests/pricing_mirror_depth.rs`: profile fetch mirror write + cold-process
+  peek/hydration and credential isolation, failed-refresh preservation, Nous basis/TTL mirror,
+  cached and async policy allowlist cold-process/expired/no-policy/forced-refresh edges,
+  profile prewarm mirroring with fake clock and manual worker.
+- `crates/cli/tests/model_cli.rs`: non-refresh `hermes model --json` reads the disk mirror for
+  both policy filtering and pricing without network.
+- `crates/cli/src/model_setup.rs`: interactive provider model list reads the cached policy
+  allowlist from a disk mirror.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: cold-process
+  `recommended-default` and `/api/model/options` use the disk mirror for Nous policy gating and
+  pricing.
+
+### Remaining pricing/usage gaps (slice 6)
+
+- Provider actual cost capture remains response-usage based (`usage.cost` /
+  `usage.total_cost`); OpenRouter generation reconciliation, provider cost APIs and
+  plugin/profile `get_usage_cost` hooks are still unported.
+- Dashboard `/api/model/options` still does not materialize Python plugin provider rows (see
+  `crates/gateway/DASHBOARD_PARITY.md`); the warmer hook fallback is wired and tested through
+  configured provider rows/registered plugin profiles.
+- Claude plan limits on DirectSDK and Codex/Anthropic 401 credential repair retries on the
+  interactive path remain unported, as do session account-usage provider/Nous lines and
+  billing write/topup/upgrade flows bounded beyond the existing Portal RPC envelopes.
+- Live pricing background prewarm dedupe remains process-local; a second process can still
+  issue a duplicate advisory-locked mirror read/write, though writes no longer interleave.
+  Dashboard `usage_basis`/plan chrome still requires a cached Nous catalog basis; an expired
+  mirror fails open to null chrome.

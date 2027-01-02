@@ -413,3 +413,17 @@ live `/v1/models` listing only); models.dev's unset default remote URL stays
 cache-only on hot paths; Bedrock control-plane model discovery and
 Vertex/Azure live `/models` discovery remain unported; cross-process
 models.dev fetch dedupe remains process-local.
+
+## Live pricing cache disk mirror (slice 6)
+
+- `crates/providers/src/pricing_mirror.rs` + `crates/providers/src/live_pricing.rs` add a
+  profile-scoped `<profile>/cache/live_pricing_cache.json` mirror for successful live pricing
+  catalogs and Nous `usage_basis` (advisory sibling lock, 24 h stale TTL, explicit 300 s Nous
+  TTL, bounded file/entries/rows, credential-fingerprint keys, fail-open malformed reads).
+  CLI/dashboard/background prewarm writes and cached-only policy/usage-basis reads fall back
+  across processes; see
+  [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md) slice 6.
+- Remaining catalog gaps: Router HTTP background warmer on a stale mirror, Bedrock
+  control-plane model discovery and Vertex/Azure live `/models` discovery remain unported;
+  models.dev's unset default remote URL stays cache-only on hot paths and cross-process
+  models.dev fetch dedupe remains process-local.

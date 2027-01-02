@@ -206,3 +206,79 @@ async fn refresh_json_merges_live_catalog_pricing_over_models_dev() {
     assert_eq!(row["pricing"]["kilo-auto/free"]["output"], "free");
     assert!(row["pricing"].get("varies").is_none());
 }
+
+#[test]
+fn non_refresh_model_json_reads_disk_pricing_mirror_and_policy_allowlist() {
+    use hermes_providers::pricing::{PricingEntry, UsageBasis};
+
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "model:\n  default: curated-only\n  provider: deepseek\n",
+    );
+    let base = "https://nous-cli-mirror.example/v1";
+    // Unpadded base64url of `{"policy_present":true}`.
+    let token = "h.eyJwb2xpY3lfcHJlc2VudCI6dHJ1ZX0.s";
+    let key = token;
+    std::fs::write(
+        profile.join(".env"),
+        format!("NOUS_API_KEY={key}\nNOUS_INFERENCE_BASE_URL={base}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("auth.json"),
+        serde_json::json!({
+            "version": 1,
+            "providers": {"nous": {"access_token": token}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let scope = hermes_providers::live_pricing::pricing_cache_scope("nous", base, key).unwrap();
+    let mut rows = std::collections::BTreeMap::new();
+    rows.insert(
+        "openai/gpt-6.2-sol".to_owned(),
+        PricingEntry {
+            prompt: "0.000003".to_owned(),
+            completion: "0.000015".to_owned(),
+            ..PricingEntry::default()
+        },
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(hermes_providers::pricing_mirror::store_catalog(
+        &profile,
+        &scope,
+        key,
+        &rows,
+        Some(&UsageBasis {
+            model_id: "openai/gpt-6.2-sol".to_owned(),
+            name: "GPT 6.2 Sol".to_owned(),
+        }),
+        now,
+        Some(300.0),
+    ));
+    let output = cli(&state, &["model", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let row = payload["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "nous")
+        .unwrap();
+    assert_eq!(
+        row["models"],
+        serde_json::json!(["openai/gpt-6.2-sol"]),
+        "cold CLI policy read uses the disk mirror allowlist: {row}"
+    );
+    assert_eq!(row["pricing"]["openai/gpt-6.2-sol"]["input"], "$3.00");
+    assert_eq!(row["pricing"]["openai/gpt-6.2-sol"]["output"], "$15.00");
+}

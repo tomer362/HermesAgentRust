@@ -2751,4 +2751,58 @@ mod tests {
         assert!(provider_excluded("deepseek", &excluded));
         assert!(!provider_excluded("anthropic", &excluded));
     }
+
+    #[test]
+    fn interactive_provider_models_reads_cached_policy_allowlist_from_disk_mirror() {
+        use hermes_providers::pricing::PricingEntry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let base = "https://nous-interactive-mirror.example/v1";
+        // Unpadded base64url of `{"policy_present":true}`.
+        let token = "h.eyJwb2xpY3lfcHJlc2VudCI6dHJ1ZX0.s";
+        let key = token;
+        std::fs::write(
+            root.join(".env"),
+            format!("NOUS_API_KEY={key}\nNOUS_INFERENCE_BASE_URL={base}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("auth.json"),
+            json!({
+                "version": 1,
+                "providers": {"nous": {"access_token": token}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scope = hermes_providers::live_pricing::pricing_cache_scope("nous", base, key).unwrap();
+        let rows = std::collections::BTreeMap::from([(
+            "openai/gpt-6.2-sol".to_owned(),
+            PricingEntry {
+                prompt: "0.000003".to_owned(),
+                completion: "0.000015".to_owned(),
+                ..PricingEntry::default()
+            },
+        )]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(hermes_providers::pricing_mirror::store_catalog(
+            root,
+            &scope,
+            key,
+            &rows,
+            None,
+            now,
+            Some(300.0),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let models = runtime.block_on(provider_models(root, "nous", &[]));
+        assert_eq!(models, vec!["openai/gpt-6.2-sol".to_owned()]);
+    }
 }

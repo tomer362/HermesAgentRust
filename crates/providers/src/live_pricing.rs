@@ -515,9 +515,185 @@ pub fn restrict_to_nous_policy(
     kept
 }
 
+/// Mirror a successful provider catalog into `<profile>/cache/live_pricing_cache.json` (keyed by
+/// endpoint scope + credential fingerprint). Empty/failed catalogs and dead profile homes are
+/// skipped; Nous catalogs retain their top-level `usage_basis` and 300 s TTL.
+pub fn persist_catalog_mirror(
+    cache: &PricingCache,
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    rows: &BTreeMap<String, PricingEntry>,
+    now: f64,
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let canonical = crate::catalog::normalize_provider(provider);
+    let Some(scope) = pricing_cache_scope(&canonical, base_url, api_key) else {
+        return false;
+    };
+    let basis = (canonical == "nous")
+        .then(|| cache.get_usage_basis(&scope, api_key, now))
+        .flatten();
+    let ttl = (canonical == "nous").then_some(NOUS_CATALOG_TTL_SECONDS);
+    crate::pricing_mirror::store_catalog(
+        profile_root,
+        &scope,
+        api_key,
+        rows,
+        basis.as_ref(),
+        now,
+        ttl,
+    )
+}
+
+/// Fetch-or-cache one provider's live pricing catalog and mirror a successful non-empty result
+/// into the profile's cross-process disk cache.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_provider_pricing_for_profile_with(
+    source: &dyn PricingJsonSource,
+    cache: &PricingCache,
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    timeout_seconds: f64,
+    force_refresh: bool,
+    now: f64,
+) -> BTreeMap<String, PricingEntry> {
+    let rows = fetch_provider_pricing_with(
+        source,
+        cache,
+        provider,
+        base_url,
+        api_key,
+        timeout_seconds,
+        force_refresh,
+        now,
+    )
+    .await;
+    if !rows.is_empty() {
+        persist_catalog_mirror(cache, profile_root, provider, base_url, api_key, &rows, now);
+    }
+    rows
+}
+
+fn hydrate_from_mirror(
+    cache: &PricingCache,
+    profile_root: &Path,
+    scope: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<crate::pricing_mirror::MirroredCatalog> {
+    let mirrored = crate::pricing_mirror::load_catalog(profile_root, scope, api_key, now)?;
+    cache.store_with_usage_basis(
+        scope,
+        api_key,
+        mirrored.rows.clone(),
+        mirrored.usage_basis.clone(),
+        now,
+        Some(mirrored.ttl_remaining),
+    );
+    Some(mirrored)
+}
+
+/// Cached-only live pricing for a provider without any network I/O, falling back to the
+/// profile's cross-process disk mirror on a process-cache miss and hydrating the process cache
+/// with the mirrored entry's remaining lifetime.
+pub fn peek_provider_pricing_for_profile_with(
+    cache: &PricingCache,
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> BTreeMap<String, PricingEntry> {
+    let canonical = crate::catalog::normalize_provider(provider);
+    if !supports_live_pricing(&canonical) {
+        return BTreeMap::new();
+    }
+    let Some(scope) = pricing_cache_scope(&canonical, base_url, api_key) else {
+        return BTreeMap::new();
+    };
+    if let Some(rows) = cache.get(&scope, api_key, now) {
+        // Includes cached failed (empty) fetches: respect their failure TTL over stale disk rows.
+        return rows;
+    }
+    if let Some(mirrored) = hydrate_from_mirror(cache, profile_root, &scope, api_key, now) {
+        return mirrored.rows;
+    }
+    BTreeMap::new()
+}
+
+/// Cached-only live pricing for a provider using the shared process cache plus the profile's
+/// disk mirror.
+pub fn peek_provider_pricing_for_profile(
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> BTreeMap<String, PricingEntry> {
+    peek_provider_pricing_for_profile_with(
+        global_cache(),
+        profile_root,
+        provider,
+        base_url,
+        api_key,
+        now,
+    )
+}
+
+/// Cached-only top-level `usage_basis` for a provider with process-cache + disk-mirror fallback.
+/// Only the Nous catalog retains one.
+pub fn peek_provider_usage_basis_for_profile_with(
+    cache: &PricingCache,
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<UsageBasis> {
+    if crate::catalog::normalize_provider(provider) != "nous" {
+        return None;
+    }
+    let scope = pricing_cache_scope("nous", base_url, api_key)?;
+    if cache.get(&scope, api_key, now).is_some() {
+        return cache.get_usage_basis(&scope, api_key, now);
+    }
+    hydrate_from_mirror(cache, profile_root, &scope, api_key, now)
+        .and_then(|entry| entry.usage_basis)
+}
+
+/// Profile-aware cached-only Nous catalog `usage_basis` using the shared process cache.
+pub fn peek_provider_usage_basis_for_profile(
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<UsageBasis> {
+    peek_provider_usage_basis_for_profile_with(
+        global_cache(),
+        profile_root,
+        provider,
+        base_url,
+        api_key,
+        now,
+    )
+}
+
+/// Remove the profile's live pricing disk mirror (explicit `--refresh` cache bust).
+pub fn clear_pricing_disk_mirror(profile_root: &Path) -> bool {
+    crate::pricing_mirror::clear_catalog(profile_root)
+}
+
 /// Fetch the Nous Portal catalog with a credential and return the allowed model ids when the
 /// org policy is present (`nous_policy_allowed_ids`). The catalog is cached under the same
-/// endpoint+credential scope and 300s TTL as live pricing.
+/// endpoint+credential scope and 300s TTL as live pricing; on a process-cache miss the profile's
+/// disk mirror answers without dialing unless `force_refresh` is set.
 #[allow(clippy::too_many_arguments)]
 pub async fn nous_policy_allowed_ids_with(
     source: &dyn PricingJsonSource,
@@ -532,17 +708,45 @@ pub async fn nous_policy_allowed_ids_with(
     if nous_policy_present(profile_root) != Some(true) {
         return None;
     }
-    let rows = fetch_provider_pricing_with(
-        source,
-        cache,
-        "nous",
-        base_url,
-        api_key,
-        timeout_seconds,
-        force_refresh,
-        now,
-    )
-    .await;
+    let rows = if force_refresh {
+        fetch_provider_pricing_for_profile_with(
+            source,
+            cache,
+            profile_root,
+            "nous",
+            base_url,
+            api_key,
+            timeout_seconds,
+            true,
+            now,
+        )
+        .await
+    } else {
+        let cached = peek_provider_pricing_for_profile_with(
+            cache,
+            profile_root,
+            "nous",
+            base_url,
+            api_key,
+            now,
+        );
+        if cached.is_empty() {
+            fetch_provider_pricing_for_profile_with(
+                source,
+                cache,
+                profile_root,
+                "nous",
+                base_url,
+                api_key,
+                timeout_seconds,
+                false,
+                now,
+            )
+            .await
+        } else {
+            cached
+        }
+    };
     let ids: BTreeSet<String> = rows.into_keys().collect();
     (!ids.is_empty()).then_some(ids)
 }
@@ -571,8 +775,9 @@ pub async fn nous_policy_allowed_ids(profile_root: &Path) -> Option<BTreeSet<Str
 }
 
 /// Cached-only org allowlist read: like [`nous_policy_allowed_ids_with`] but never dials the
-/// network. Returns `None` when no policy is present or the process pricing cache has no fresh
-/// authenticated Nous catalog (hot dashboard reads fail open rather than block).
+/// network. Returns `None` when no policy is present or neither the process pricing cache nor
+/// the profile's disk mirror holds a fresh authenticated Nous catalog (hot dashboard reads fail
+/// open rather than block).
 pub fn nous_policy_allowed_ids_cached_with(
     cache: &PricingCache,
     profile_root: &Path,
@@ -584,7 +789,10 @@ pub fn nous_policy_allowed_ids_cached_with(
         return None;
     }
     let scope = pricing_cache_scope("nous", base_url, api_key)?;
-    let rows = cache.get(&scope, api_key, now)?;
+    let rows = match cache.get(&scope, api_key, now) {
+        Some(rows) => rows,
+        None => hydrate_from_mirror(cache, profile_root, &scope, api_key, now)?.rows,
+    };
     let ids: BTreeSet<String> = rows.into_keys().collect();
     (!ids.is_empty()).then_some(ids)
 }
@@ -701,13 +909,24 @@ pub fn nous_usage_basis_cached_with(
     cache.get_usage_basis(&scope, api_key, now)
 }
 
+/// Cached-only Nous catalog `usage_basis` against an explicit cache + profile disk mirror.
+pub fn nous_usage_basis_cached_with_profile(
+    cache: &PricingCache,
+    profile_root: &Path,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<UsageBasis> {
+    peek_provider_usage_basis_for_profile_with(cache, profile_root, "nous", base_url, api_key, now)
+}
+
 /// `nous_usage_basis`: the `{"model_id", "name"}` the profile's cached Nous catalog was priced
-/// against, or `None`. Cache-only: reads what the last `/v1/models` fetch for the stored
-/// credential returned without dialing.
+/// against, or `None`. Cache-only: reads the last `/v1/models` fetch for the stored credential
+/// from the process cache or its cross-process disk mirror without dialing.
 pub fn nous_usage_basis_cached(profile_root: &Path) -> Option<UsageBasis> {
     let (base_url, api_key, _) = crate::live_catalog::catalog_credentials(profile_root, "nous");
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-    nous_usage_basis_cached_with(global_cache(), &base_url, &api_key, now)
+    nous_usage_basis_cached_with_profile(global_cache(), profile_root, &base_url, &api_key, now)
 }
 
 /// Fetch-or-cache one provider's live pricing catalog with the default HTTP source.
@@ -721,6 +940,30 @@ pub async fn provider_pricing(
     fetch_provider_pricing_with(
         &HttpPricingJsonSource,
         global_cache(),
+        provider,
+        base_url,
+        api_key,
+        DEFAULT_TIMEOUT_SECONDS,
+        force_refresh,
+        now,
+    )
+    .await
+}
+
+/// Fetch-or-cache one provider's live pricing catalog with the default HTTP source and mirror
+/// successful results into the profile's cross-process disk cache.
+pub async fn provider_pricing_for_profile(
+    profile_root: &Path,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    force_refresh: bool,
+    now: f64,
+) -> BTreeMap<String, PricingEntry> {
+    fetch_provider_pricing_for_profile_with(
+        &HttpPricingJsonSource,
+        global_cache(),
+        profile_root,
         provider,
         base_url,
         api_key,
@@ -868,6 +1111,28 @@ impl PricingPrewarmer {
         targets: &[PricingPrewarmTarget],
         force_refresh: bool,
     ) -> bool {
+        self.prewarm_async_inner(None, profile_key, targets, force_refresh)
+    }
+
+    /// Profile-aware prewarm: successful fetches also mirror into the profile's cross-process
+    /// disk pricing cache.
+    pub fn prewarm_async_for_profile(
+        self: &Arc<Self>,
+        profile_root: &Path,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+        force_refresh: bool,
+    ) -> bool {
+        self.prewarm_async_inner(Some(profile_root), profile_key, targets, force_refresh)
+    }
+
+    fn prewarm_async_inner(
+        self: &Arc<Self>,
+        profile_root: Option<&Path>,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+        force_refresh: bool,
+    ) -> bool {
         if targets.is_empty() {
             return false;
         }
@@ -888,6 +1153,7 @@ impl PricingPrewarmer {
         let state = Arc::clone(self);
         let task_key = key.clone();
         let targets = targets.to_vec();
+        let profile_root = profile_root.map(Path::to_path_buf);
         let spawned = self.worker.spawn(
             "hermes-picker-pricing-prewarm",
             Box::new(move || {
@@ -905,17 +1171,32 @@ impl PricingPrewarmer {
                     runtime.block_on(async move {
                         for target in &targets {
                             let now = state.clock.now();
-                            let _ = fetch_provider_pricing_with(
-                                state.source.as_ref(),
-                                state.cache.as_ref(),
-                                &target.provider,
-                                &target.base_url,
-                                &target.api_key,
-                                DEFAULT_TIMEOUT_SECONDS,
-                                force_refresh,
-                                now,
-                            )
-                            .await;
+                            if let Some(profile_root) = &profile_root {
+                                let _ = fetch_provider_pricing_for_profile_with(
+                                    state.source.as_ref(),
+                                    state.cache.as_ref(),
+                                    profile_root,
+                                    &target.provider,
+                                    &target.base_url,
+                                    &target.api_key,
+                                    DEFAULT_TIMEOUT_SECONDS,
+                                    force_refresh,
+                                    now,
+                                )
+                                .await;
+                            } else {
+                                let _ = fetch_provider_pricing_with(
+                                    state.source.as_ref(),
+                                    state.cache.as_ref(),
+                                    &target.provider,
+                                    &target.base_url,
+                                    &target.api_key,
+                                    DEFAULT_TIMEOUT_SECONDS,
+                                    force_refresh,
+                                    now,
+                                )
+                                .await;
+                            }
                         }
                     });
                 };
@@ -951,6 +1232,25 @@ impl PricingPrewarmer {
         profile_key: &str,
         targets: &[PricingPrewarmTarget],
     ) -> bool {
+        self.maybe_daily_prewarm_inner(None, profile_key, targets)
+    }
+
+    /// Profile-aware daily forced prewarm (mirrors refreshed catalogs to disk).
+    pub fn maybe_daily_prewarm_for_profile(
+        self: &Arc<Self>,
+        profile_root: &Path,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+    ) -> bool {
+        self.maybe_daily_prewarm_inner(Some(profile_root), profile_key, targets)
+    }
+
+    fn maybe_daily_prewarm_inner(
+        self: &Arc<Self>,
+        profile_root: Option<&Path>,
+        profile_key: &str,
+        targets: &[PricingPrewarmTarget],
+    ) -> bool {
         if targets.is_empty() {
             return false;
         }
@@ -967,7 +1267,11 @@ impl PricingPrewarmer {
         }
         last.insert(profile_key.to_owned(), now);
         drop(last);
-        self.prewarm_async(profile_key, targets, true)
+        if let Some(profile_root) = profile_root {
+            self.prewarm_async_for_profile(profile_root, profile_key, targets, true)
+        } else {
+            self.prewarm_async(profile_key, targets, true)
+        }
     }
 }
 
@@ -1009,7 +1313,12 @@ pub fn prewarm_profile_pricing_async(profile_root: &Path, force_refresh: bool) -
         return false;
     }
     let profile_key = profile_root.display().to_string();
-    prewarm_pricing_async(&profile_key, &targets, force_refresh)
+    global_prewarmer().prewarm_async_for_profile(
+        profile_root,
+        &profile_key,
+        &targets,
+        force_refresh,
+    )
 }
 
 /// Build prewarm targets from a profile and run the once-per-day forced refresh when due.
@@ -1019,7 +1328,7 @@ pub fn maybe_daily_prewarm_profile_pricing(profile_root: &Path) -> bool {
         return false;
     }
     let profile_key = profile_root.display().to_string();
-    maybe_daily_prewarm_pricing(&profile_key, &targets)
+    global_prewarmer().maybe_daily_prewarm_for_profile(profile_root, &profile_key, &targets)
 }
 
 #[cfg(test)]
