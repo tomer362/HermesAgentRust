@@ -19,6 +19,7 @@ pub mod heartbeat;
 pub mod loops;
 pub mod manual_compress;
 pub mod monitoring;
+pub mod native_hooks;
 pub mod pricing;
 pub mod reasoning_timeout;
 pub mod reliability;
@@ -273,7 +274,7 @@ pub enum ToolEffect {
     External,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approved,
     Denied,
@@ -332,6 +333,42 @@ pub trait ToolDispatcher: Sync + Send {
     /// `attempts` counts nudges already issued in this turn; default hosts opt out.
     fn verification_stop_nudge(&self, _session_id: &str, _attempts: usize) -> Option<String> {
         None
+    }
+
+    /// Paths successfully edited in the current turn (`_turn_file_mutation_paths`), exposed to
+    /// the `pre_verify` stop gate. Hosts that do not track edits return an empty list.
+    fn turn_changed_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Maximum consecutive `pre_verify` continue directives per turn
+    /// (`agent.max_verify_nudges`, upstream default 3).
+    fn max_verify_nudges(&self) -> usize {
+        crate::native_hooks::DEFAULT_MAX_VERIFY_NUDGES
+    }
+
+    /// Whether the session has a coding posture, reported to `pre_verify`.
+    fn verify_coding_context(&self) -> bool {
+        false
+    }
+
+    /// Platform label used by native lifecycle hook payloads (`cli`, `gateway`, ...).
+    fn hook_platform(&self) -> String {
+        "native".to_owned()
+    }
+
+    /// Description of the approval request this call would raise, for
+    /// `pre_approval_request` / `post_approval_response` observer hooks.
+    fn approval_hook_details(
+        &self,
+        _call: &ToolCall,
+    ) -> Option<crate::native_hooks::ApprovalHookDetails> {
+        None
+    }
+
+    /// Surface label reported to the approval observer hooks (`cli`, `gateway`, ...).
+    fn approval_hook_surface(&self) -> String {
+        "gateway".to_owned()
     }
 
     /// Optional lifecycle hooks wired into the native turn loop (pre/post tool calls, pre/post
@@ -954,6 +991,8 @@ async fn run_turn_core(
     guard.lift_structural_if_grown(transcript.len());
     let mut total_input_tokens: u64 = 0;
     let mut verification_stop_nudges = 0usize;
+    let mut pre_verify_nudges = 0usize;
+    let mut api_calls = 0u32;
     for iteration in 0..limits.max_model_calls {
         if input_budget_exhausted(&limits, total_input_tokens) {
             return Err(TurnError::InputBudget);
@@ -1180,6 +1219,21 @@ async fn run_turn_core(
                                 .save_compaction(&record)
                                 .await
                                 .map_err(adapter("save compaction"))?;
+                            let after_tokens = compaction::estimate_messages_tokens(&replacement);
+                            let messages_removed =
+                                transcript.len().saturating_sub(replacement.len());
+                            if let Some(hooks) = hooks {
+                                let payload = crate::native_hooks::build_post_compaction_payload(
+                                    session.id().as_str(),
+                                    "",
+                                    "summarize",
+                                    "threshold",
+                                    Some(original_tokens),
+                                    Some(after_tokens),
+                                    Some(messages_removed),
+                                );
+                                let _ = hooks.invoke_hook("post_compaction", payload).await;
+                            }
                             transcript = replacement;
                             stored_base = covered;
                             view_base = transcript.len();
@@ -1221,6 +1275,26 @@ async fn run_turn_core(
             let request = empty::apply_request_hint(&request, pending_hint);
             pending_hint = None;
             model.set_max_output_tokens(output_cap.or(base_output_cap));
+            let route = model.billing_route();
+            api_calls = api_calls.saturating_add(1);
+            let api_started_at = crate::native_hooks::now_epoch_seconds();
+            let api_context = crate::native_hooks::ApiAttemptContext::new(
+                session.id().as_str(),
+                &tools.hook_platform(),
+                route.as_ref(),
+                api_calls,
+                0,
+                api_started_at,
+                request.len(),
+            );
+            if let Some(hooks) = hooks {
+                let payload = crate::native_hooks::build_pre_api_request_payload(
+                    &api_context,
+                    &request,
+                    output_cap.or(base_output_cap),
+                );
+                let _ = hooks.invoke_hook("pre_api_request", payload).await;
+            }
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
@@ -1228,11 +1302,39 @@ async fn run_turn_core(
                 usage: None,
                 reasoning_emitted: false,
             };
-            let reply = tokio::select! {
+            let reply_result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(TurnError::Cancelled),
                 () = &mut deadline => return Err(TurnError::Deadline),
-                result = model.reply(&request, &mut output) => result.map_err(adapter("model"))?,
+                result = model.reply(&request, &mut output) => result,
+            };
+            let reply = match reply_result {
+                Ok(reply) => {
+                    if let Some(hooks) = hooks {
+                        let ended_at = crate::native_hooks::now_epoch_seconds();
+                        let payload = crate::native_hooks::build_post_api_request_payload(
+                            &api_context,
+                            &reply,
+                            &output.response,
+                            output.usage,
+                            ended_at,
+                        );
+                        let _ = hooks.invoke_hook("post_api_request", payload).await;
+                    }
+                    reply
+                }
+                Err(error) => {
+                    if let Some(hooks) = hooks {
+                        let ended_at = crate::native_hooks::now_epoch_seconds();
+                        let payload = crate::native_hooks::build_api_request_error_payload(
+                            &api_context,
+                            &error.to_string(),
+                            ended_at,
+                        );
+                        let _ = hooks.invoke_hook("api_request_error", payload).await;
+                    }
+                    return Err(adapter("model")(error));
+                }
             };
             if let Some(usage) = output.usage {
                 total_input_tokens = total_input_tokens.saturating_add(input_tokens_of(usage));
@@ -1486,18 +1588,53 @@ async fn run_turn_core(
                 // passing verification evidence, append the candidate answer plus a synthetic
                 // user nudge to the next request and continue the turn. Bounded by the host's
                 // nudge attempts and by remaining model-call budget; on the last allowed call we
-                // commit the candidate instead of consuming a budget error.
-                if iteration + 1 < limits.max_model_calls
-                    && let Some(nudge) = tools
-                        .verification_stop_nudge(session.id().as_str(), verification_stop_nudges)
-                {
-                    verification_stop_nudges += 1;
-                    request_tail.push(Message::Assistant {
-                        content: response,
-                        reasoning,
-                    });
-                    request_tail.push(Message::User { content: nudge });
-                    continue;
+                // commit the candidate instead of consuming a budget error. After verify-on-stop
+                // declines, a `pre_verify` hook may keep the turn going (bounded by
+                // `agent.max_verify_nudges`).
+                if iteration + 1 < limits.max_model_calls {
+                    let nudge = tools
+                        .verification_stop_nudge(session.id().as_str(), verification_stop_nudges);
+                    if let Some(nudge) = nudge {
+                        verification_stop_nudges += 1;
+                        request_tail.push(Message::Assistant {
+                            content: response,
+                            reasoning,
+                        });
+                        request_tail.push(Message::User { content: nudge });
+                        continue;
+                    }
+                    let changed_paths = tools.turn_changed_paths();
+                    let max_verify_nudges = tools.max_verify_nudges();
+                    if pre_verify_nudges < max_verify_nudges
+                        && !changed_paths.is_empty()
+                        && let Some(hooks) = hooks
+                    {
+                        let model_name = model
+                            .billing_route()
+                            .map(|route| route.model)
+                            .unwrap_or_default();
+                        let payload = serde_json::json!({
+                            "session_id": session.id().as_str(),
+                            "platform": tools.hook_platform(),
+                            "model": model_name,
+                            "coding": tools.verify_coding_context(),
+                            "attempt": pre_verify_nudges,
+                            "final_response": response,
+                            "changed_paths": changed_paths,
+                        });
+                        let results = hooks.invoke_hook("pre_verify", payload).await;
+                        if let Some(nudge) =
+                            crate::native_hooks::pre_verify_continue_message(&results)
+                        {
+                            pre_verify_nudges += 1;
+                            request_tail.push(Message::Assistant {
+                                content: response,
+                                reasoning,
+                            });
+                            request_tail.push(Message::User { content: nudge });
+                            continue;
+                        }
+                    }
                 }
                 let message = Message::Assistant {
                     content: response.clone(),
@@ -1554,6 +1691,20 @@ async fn run_turn_core(
                         // Best effort, like the fork's finalizer: keep the durable view unchanged
                         // when the store rejects the replacement.
                         if session.save_compaction(&record).await.is_ok() {
+                            if let Some(hooks) = hooks {
+                                let after_tokens = compaction::estimate_messages_tokens(rewritten);
+                                let messages_removed = view.len().saturating_sub(rewritten.len());
+                                let payload = crate::native_hooks::build_post_compaction_payload(
+                                    session.id().as_str(),
+                                    "",
+                                    "micro_summarize",
+                                    "between_turns",
+                                    Some(original_tokens),
+                                    Some(after_tokens),
+                                    Some(messages_removed),
+                                );
+                                let _ = hooks.invoke_hook("post_compaction", payload).await;
+                            }
                             micro.store_into_guard(&mut guard);
                             persist_guard(session, &guard, &mut saved_guard).await?;
                         }
@@ -1857,6 +2008,48 @@ async fn record_blocked_tool_result(
     Ok(())
 }
 
+/// Run one approval decision through the observer-only `pre_approval_request` /
+/// `post_approval_response` hooks while preserving cancellation/deadline handling and the
+/// decision itself untouched.
+async fn approve_external_with_hooks(
+    tools: &(impl ToolDispatcher + ?Sized),
+    session: &SessionId,
+    call: &ToolCall,
+    hooks: Option<&dyn TurnHooks>,
+    cancel: &CancellationToken,
+    mut deadline: Pin<&mut Sleep>,
+) -> Result<ApprovalDecision, TurnError> {
+    let base_payload = hooks.map(|_| {
+        let details = tools.approval_hook_details(call);
+        crate::native_hooks::build_approval_request_payload(
+            session.as_str(),
+            call,
+            details.as_ref(),
+            &tools.approval_hook_surface(),
+        )
+    });
+    if let (Some(hooks), Some(payload)) = (hooks, base_payload.as_ref()) {
+        let _ = hooks
+            .invoke_hook("pre_approval_request", payload.clone())
+            .await;
+    }
+    let decision = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(TurnError::Cancelled),
+        () = &mut deadline => return Err(TurnError::Deadline),
+        decision = tools.approve_external(session, call) => decision,
+    };
+    if let (Some(hooks), Some(payload)) = (hooks, base_payload.as_ref()) {
+        let payload = crate::native_hooks::build_approval_response_payload(
+            payload,
+            crate::native_hooks::approval_decision_choice(&decision),
+            "native",
+        );
+        let _ = hooks.invoke_hook("post_approval_response", payload).await;
+    }
+    Ok(decision)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_tools(
     calls: Vec<(ToolCall, ToolPreparation)>,
@@ -1924,12 +2117,15 @@ async fn execute_tools(
                 continue;
             }
             if let Some(approve_message) = directive.approve {
-                let decision = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
-                    () = &mut deadline => return Err(TurnError::Deadline),
-                    decision = tools.approve_external(session.id(), &call) => decision,
-                };
+                let decision = approve_external_with_hooks(
+                    tools,
+                    session.id(),
+                    &call,
+                    Some(hooks),
+                    cancel,
+                    deadline.as_mut(),
+                )
+                .await?;
                 if let Some(reason) = approval_refusal(decision) {
                     let reason = if approve_message.trim().is_empty() {
                         reason.to_owned()
@@ -1959,12 +2155,15 @@ async fn execute_tools(
         }
         let authorized = match preparation {
             ToolPreparation::Ready(ToolEffect::External) => {
-                let decision = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
-                    () = &mut deadline => return Err(TurnError::Deadline),
-                    decision = tools.approve_external(session.id(), &call) => decision,
-                };
+                let decision = approve_external_with_hooks(
+                    tools,
+                    session.id(),
+                    &call,
+                    hooks,
+                    cancel,
+                    deadline.as_mut(),
+                )
+                .await?;
                 match approval_refusal(decision) {
                     Some(reason) => Err(reason.to_owned()),
                     None => Ok(ToolEffect::External),

@@ -1172,6 +1172,7 @@ pub(crate) fn install(
     enable: Option<bool>,
     no_deps: bool,
     yes_deps: bool,
+    yes_node: bool,
 ) -> Result<()> {
     let options = crate::plugin_install::InstallOptions {
         force,
@@ -1180,6 +1181,7 @@ pub(crate) fn install(
         enable,
         no_deps,
         yes_deps,
+        yes_node,
         quiet: false,
         catalog_hint: None,
     };

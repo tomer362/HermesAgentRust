@@ -364,7 +364,7 @@ struct BuzzInner {
     restricted_channels: Mutex<HashSet<String>>,
     user_names: Mutex<HashMap<String, String>>,
     thread_roots: Mutex<VecDeque<(String, Option<String>)>>,
-    client: reqwest::Client,
+    download_policy: media::FetchPolicy,
     media_policy: Option<MediaPolicy>,
     profile_root: Option<PathBuf>,
     ready: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
@@ -645,10 +645,6 @@ async fn read_ws_json(source: &mut RelaySource) -> Option<Value> {
 
 impl BuzzPlatform {
     pub fn new(config: BuzzConfig, profile_root: Option<PathBuf>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()?;
         let effective_root = profile_root.or_else(|| config.profile_root.clone());
         let media_policy = effective_root
             .as_ref()
@@ -667,12 +663,24 @@ impl BuzzPlatform {
                 restricted_channels: Mutex::default(),
                 user_names: Mutex::default(),
                 thread_roots: Mutex::default(),
-                client,
+                download_policy: media::FetchPolicy {
+                    max_bytes: MAX_INBOUND_ATTACHMENT_BYTES,
+                    ..media::FetchPolicy::default()
+                },
                 media_policy,
                 profile_root: effective_root,
                 ready: Mutex::default(),
             }),
         })
+    }
+
+    /// Override the pinned attachment download policy (DNS lookup / private-address seam for
+    /// tests and explicit deployment wiring).
+    pub fn with_download_policy(mut self, policy: media::FetchPolicy) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.download_policy = policy;
+        }
+        self
     }
 
     pub fn config(&self) -> &BuzzConfig {
@@ -1044,7 +1052,10 @@ impl BuzzPlatform {
         if !self.allowed_origins().await.contains(&origin) {
             return None;
         }
-        let response = self.inner.client.get(url).send().await.ok()?;
+        // Shared gateway::media connect-time DNS-pinned client: the allowed origin cannot
+        // resolve to a private/metadata address at dial time (DNS rebinding protection).
+        let client = media::pinned_download_client(&self.inner.download_policy).ok()?;
+        let response = client.get(url).send().await.ok()?;
         if response.status().as_u16() != 200 {
             return None;
         }

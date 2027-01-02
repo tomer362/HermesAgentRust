@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 use super::git::GhRunner;
-use super::managed_files_admin::{MediaFetchResponse, MediaProxyFetcher};
+use super::managed_files_admin::{MediaFetchResponse, MediaProxyFetcher, ReqwestMediaProxyFetcher};
 use super::plugins_admin::AgentPluginDriver;
 use super::tests::{
     ScriptedRunner, TOKEN, dashboard, no_redirect_client, spawn_gateway, test_root, test_state,
@@ -995,6 +995,114 @@ async fn dashboard_media_proxy_routes_with_fake_fetcher() {
             .unwrap()
             .status(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+}
+
+#[tokio::test]
+async fn dashboard_media_proxy_pins_dns_at_connect_time_and_blocks_rebinding() {
+    use crate::media::FetchPolicy;
+    use hermes_tools::web::safety::DnsLookup;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_image_server() -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<Vec<u8>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buffer = vec![0u8; 2048];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = buffer[..read].to_vec();
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 16\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\npngbytes",
+                )
+                .await;
+            request
+        });
+        (address, accepted, handle)
+    }
+
+    let (_dir, root) = test_root();
+    let png = b"\x89PNG\r\n\x1a\npngbytes";
+
+    // First answer is private: rejected at connect time before any socket opens.
+    let (address, accepted, handle) = spawn_image_server().await;
+    let lookup: DnsLookup =
+        Arc::new(move |_host: &str| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+    let dash = dashboard(None);
+    dash.set_media_fetcher(Arc::new(ReqwestMediaProxyFetcher::new(FetchPolicy {
+        allow_private: false,
+        dns_lookup: Some(lookup),
+        ..FetchPolicy::default()
+    })));
+    let state = test_state(&root, dash, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let failed = client
+        .get(format!("{base}/api/media/proxy"))
+        .query(&[(
+            "url",
+            format!("http://rebind.fal.media:{}/img.png", address.port()),
+        )])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    let detail: Value = failed.json().await.unwrap();
+    assert!(
+        detail["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Image fetch failed"),
+        "{detail}"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    handle.abort();
+
+    // Explicit allow_private dials the vetted loopback answer and keeps the host name.
+    let (address, accepted, handle) = spawn_image_server().await;
+    let lookup: DnsLookup =
+        Arc::new(move |_host: &str| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+    let dash = dashboard(None);
+    dash.set_media_fetcher(Arc::new(ReqwestMediaProxyFetcher::new(FetchPolicy {
+        allow_private: true,
+        dns_lookup: Some(lookup),
+        ..FetchPolicy::default()
+    })));
+    let state = test_state(&root, dash, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+    let proxied: Value = client
+        .get(format!("{base}/api/media/proxy"))
+        .query(&[(
+            "url",
+            format!("http://pinned.fal.media:{}/img.png", address.port()),
+        )])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        proxied,
+        json!({"data_url": format!("data:image/png;base64,{}", BASE64.encode(png))})
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    let request = handle.await.unwrap();
+    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    assert!(
+        request.contains(&format!("host: pinned.fal.media:{}", address.port())),
+        "{request}"
     );
 }
 

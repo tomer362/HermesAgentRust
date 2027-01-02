@@ -21,6 +21,10 @@ pub(super) struct PageExtraction {
     pub images: usize,
     pub tables: usize,
     pub truncated: bool,
+    pub form_depth_limit_hits: usize,
+    pub form_invocation_limit_hits: usize,
+    pub form_cycle_skips: usize,
+    pub form_decode_failures: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +341,10 @@ impl PageCollector {
 struct FormContext {
     invocations: usize,
     active: BTreeSet<u32>,
+    depth_limit_hits: usize,
+    invocation_limit_hits: usize,
+    cycle_skips: usize,
+    decode_failures: usize,
 }
 
 fn find_keyword_token(data: &[u8], token: &[u8], from: usize) -> Option<usize> {
@@ -648,49 +656,59 @@ fn interpret_stream(
                                             );
                                         }
                                         Some("Form") => {
-                                            let allowed = depth < MAX_FORM_DEPTH
-                                                && form_ctx.invocations < MAX_FORM_INVOCATIONS
-                                                && object_number.is_none_or(|number| {
-                                                    !form_ctx.active.contains(&number)
+                                            let cycle = object_number.is_some_and(|number| {
+                                                form_ctx.active.contains(&number)
+                                            });
+                                            if cycle {
+                                                form_ctx.cycle_skips += 1;
+                                            } else if depth >= MAX_FORM_DEPTH {
+                                                form_ctx.depth_limit_hits += 1;
+                                            } else if form_ctx.invocations >= MAX_FORM_INVOCATIONS {
+                                                form_ctx.invocation_limit_hits += 1;
+                                            } else {
+                                                let form_object = object_number
+                                                    .and_then(|number| objects.get(&number));
+                                                let form_content = form_object.and_then(|object| {
+                                                    super::decode_stream(objects, object)
                                                 });
-                                            if allowed
-                                                && let Some(form_object) = object_number
-                                                    .and_then(|number| objects.get(&number))
-                                                && let Some(form_content) =
-                                                    super::decode_stream(objects, form_object)
-                                            {
-                                                if let Some(number) = object_number {
-                                                    form_ctx.active.insert(number);
-                                                }
-                                                form_ctx.invocations += 1;
-                                                let form_resources = xobject_dict.get("Resources");
-                                                let effective_resources =
-                                                    form_resources.or(resources);
-                                                let mut form_fonts = fonts.clone();
-                                                if let Some(resources) = form_resources {
-                                                    for (name, decoder) in
-                                                        parse_page_fonts(objects, Some(resources))
-                                                    {
-                                                        form_fonts.insert(name, decoder);
+                                                if let Some(form_content) = form_content {
+                                                    if let Some(number) = object_number {
+                                                        form_ctx.active.insert(number);
                                                     }
-                                                }
-                                                let matrix = parse_form_matrix(
-                                                    xobject_dict.get("Matrix"),
-                                                    objects,
-                                                );
-                                                let form_transform = ctm.compose(&matrix);
-                                                interpret_stream(
-                                                    &form_content,
-                                                    &form_fonts,
-                                                    effective_resources,
-                                                    objects,
-                                                    form_transform,
-                                                    depth + 1,
-                                                    collector,
-                                                    form_ctx,
-                                                );
-                                                if let Some(number) = object_number {
-                                                    form_ctx.active.remove(&number);
+                                                    form_ctx.invocations += 1;
+                                                    let form_resources =
+                                                        xobject_dict.get("Resources");
+                                                    let effective_resources =
+                                                        form_resources.or(resources);
+                                                    let mut form_fonts = fonts.clone();
+                                                    if let Some(resources) = form_resources {
+                                                        for (name, decoder) in parse_page_fonts(
+                                                            objects,
+                                                            Some(resources),
+                                                        ) {
+                                                            form_fonts.insert(name, decoder);
+                                                        }
+                                                    }
+                                                    let matrix = parse_form_matrix(
+                                                        xobject_dict.get("Matrix"),
+                                                        objects,
+                                                    );
+                                                    let form_transform = ctm.compose(&matrix);
+                                                    interpret_stream(
+                                                        &form_content,
+                                                        &form_fonts,
+                                                        effective_resources,
+                                                        objects,
+                                                        form_transform,
+                                                        depth + 1,
+                                                        collector,
+                                                        form_ctx,
+                                                    );
+                                                    if let Some(number) = object_number {
+                                                        form_ctx.active.remove(&number);
+                                                    }
+                                                } else {
+                                                    form_ctx.decode_failures += 1;
                                                 }
                                             }
                                         }
@@ -743,6 +761,10 @@ pub(super) fn extract_page_text(
     let mut form_ctx = FormContext {
         invocations: 0,
         active: BTreeSet::new(),
+        depth_limit_hits: 0,
+        invocation_limit_hits: 0,
+        cycle_skips: 0,
+        decode_failures: 0,
     };
     interpret_stream(
         content,
@@ -762,5 +784,9 @@ pub(super) fn extract_page_text(
         images,
         tables: layout.tables,
         truncated: layout.truncated || collector.truncated,
+        form_depth_limit_hits: form_ctx.depth_limit_hits,
+        form_invocation_limit_hits: form_ctx.invocation_limit_hits,
+        form_cycle_skips: form_ctx.cycle_skips,
+        form_decode_failures: form_ctx.decode_failures,
     }
 }

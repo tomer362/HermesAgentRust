@@ -4,7 +4,9 @@
 //! Basic auth, markdown stripping and 1600-character chunking (a failure after a delivered chunk
 //! never resends the whole message). Inbound is the authenticated `/webhooks/twilio` form POST:
 //! `X-Twilio-Signature` HMAC-SHA1 validation (including the default-port URL variant), body cap,
-//! echo prevention and MessageSid replay deduplication, answered with empty TwiML.
+//! echo prevention and MessageSid replay deduplication, answered with empty TwiML. Signed message
+//! status callbacks are recorded without dispatching a turn; optional proxy, shared-listener
+//! router and a standalone outbound sender round out the adapter.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -31,7 +33,7 @@ use crate::platform::{
     ChatType, InboundSender, LengthUnit, MessageEvent, Platform, PlatformCapabilities,
     PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
 };
-use crate::registry::{PlatformEntry, PlatformSource};
+use crate::registry::{PlatformEntry, PlatformSource, StandaloneSendRequest, StandaloneSender};
 
 pub const MAX_SMS_LENGTH: usize = 1600;
 pub const DEFAULT_WEBHOOK_PORT: u16 = 8080;
@@ -63,6 +65,13 @@ pub struct TwilioConfig {
     pub webhook_url: String,
     pub insecure_no_signature: bool,
     pub api_base: String,
+    /// Optional proxy URL (`platforms.sms.proxy_url` / `SMS_PROXY`).
+    pub proxy_url: Option<String>,
+    /// Optional Twilio status-callback URL sent as `StatusCallback` on outbound messages.
+    pub status_callback_url: String,
+    /// Shared-listener mode (multiplexed secondary): `connect` does not bind a port; the
+    /// adapter's router is merged into the shared ingress (`webhook_router`).
+    pub shared_listener: bool,
 }
 
 impl Default for TwilioConfig {
@@ -76,6 +85,9 @@ impl Default for TwilioConfig {
             webhook_url: String::new(),
             insecure_no_signature: false,
             api_base: TWILIO_API_BASE.to_owned(),
+            proxy_url: None,
+            status_callback_url: String::new(),
+            shared_listener: false,
         }
     }
 }
@@ -141,7 +153,43 @@ impl TwilioConfig {
             api_base: extra_text(extra, "api_base", "TWILIO_API_BASE", env)
                 .or_else(|| extra_text(extra, "base_url", "TWILIO_API_BASE", env))
                 .unwrap_or_else(|| defaults.api_base.clone()),
+            proxy_url: extra_text(extra, "proxy_url", "SMS_PROXY", env),
+            status_callback_url: extra_text(
+                extra,
+                "status_callback_url",
+                "SMS_STATUS_CALLBACK_URL",
+                env,
+            )
+            .unwrap_or_default(),
+            shared_listener: extra
+                .get("shared_listener")
+                .map(|value| match value {
+                    Value::Bool(flag) => *flag,
+                    Value::String(text) => truthy(Some(text.clone())),
+                    _ => false,
+                })
+                .unwrap_or(false)
+                || truthy(env("SMS_SHARED_LISTENER")),
         }
+    }
+
+    /// Resolve the adapter config with the target profile's own dotenv scope when the platform
+    /// block carries `profile_root`, so a secondary profile never borrows the launch profile's
+    /// Twilio credentials (upstream `get_scoped_secret`).
+    pub fn from_platform_config(config: &PlatformConfig) -> Self {
+        let profile = config
+            .extra
+            .get("profile_root")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from);
+        let profile_env = profile
+            .as_deref()
+            .map(hermes_config::credentials::ProfileEnv::load);
+        let env = |name: &str| match &profile_env {
+            Some(scope) => scope.resolve(name, |key| std::env::var(key).ok()),
+            None => hermes_config::credentials::get(name),
+        };
+        Self::from_extra(&config.extra, &env)
     }
 
     pub fn new(
@@ -171,6 +219,32 @@ impl TwilioConfig {
             base64_encode(format!("{}:{}", self.account_sid, self.auth_token).as_bytes())
         )
     }
+
+    /// Outbound `Messages.json` form body (From/To/Body plus optional StatusCallback).
+    pub fn message_form(&self, to: &str, body: &str) -> String {
+        let mut form = format!(
+            "From={}&To={}&Body={}",
+            percent_encode_form(&self.from_number),
+            percent_encode_form(to),
+            percent_encode_form(body)
+        );
+        if !self.status_callback_url.trim().is_empty() {
+            form.push_str("&StatusCallback=");
+            form.push_str(&percent_encode_form(self.status_callback_url.trim()));
+        }
+        form
+    }
+}
+
+/// Latest Twilio message-status callback recorded for an outbound/inbound `MessageSid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsStatusCallback {
+    pub message_sid: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub to: Option<String>,
+    pub from: Option<String>,
+    pub account_sid: Option<String>,
 }
 
 /// Strip markdown — SMS renders it as literal characters.
@@ -301,6 +375,7 @@ struct Inner {
     config: TwilioConfig,
     client: reqwest::Client,
     seen_sids: Mutex<SeenSids>,
+    status_callbacks: Mutex<VecDeque<SmsStatusCallback>>,
     connected: Mutex<bool>,
     fatal_error: Mutex<Option<(String, String, bool)>>,
 }
@@ -386,8 +461,58 @@ async fn handle_webhook(
             .map(|value| value.trim().to_owned())
             .unwrap_or_default()
     };
-    let from_number = get("From");
     let text = get("Body");
+    let status = form
+        .get("MessageStatus")
+        .or_else(|| form.get("SmsStatus"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    // Twilio message-status callbacks carry no Body; record them against the MessageSid
+    // without dispatching an inbound turn (signature validation already ran above).
+    if text.is_empty()
+        && let Some(status) = status
+    {
+        let account_sid = get("AccountSid");
+        if !inner.config.account_sid.is_empty()
+            && !account_sid.is_empty()
+            && account_sid != inner.config.account_sid
+        {
+            eprintln!("[sms] ignoring status callback for another AccountSid");
+            return twiml_response(StatusCode::OK);
+        }
+        let message_sid = {
+            let primary = get("MessageSid");
+            if primary.is_empty() {
+                get("SmsSid")
+            } else {
+                primary
+            }
+        };
+        if !message_sid.is_empty() {
+            let error_raw = get("ErrorCode");
+            let to = get("To");
+            let from = get("From");
+            let callback = SmsStatusCallback {
+                message_sid: message_sid.clone(),
+                status,
+                error_code: (!error_raw.is_empty()).then_some(error_raw),
+                to: (!to.is_empty()).then_some(to),
+                from: (!from.is_empty()).then_some(from),
+                account_sid: (!account_sid.is_empty()).then_some(account_sid),
+            };
+            let mut callbacks = inner
+                .status_callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            callbacks.retain(|entry| entry.message_sid != message_sid);
+            callbacks.push_back(callback);
+            while callbacks.len() > 512 {
+                callbacks.pop_front();
+            }
+        }
+        return twiml_response(StatusCode::OK);
+    }
+    let from_number = get("From");
     let message_sid = get("MessageSid");
     if from_number.is_empty() || text.is_empty() {
         return twiml_response(StatusCode::OK);
@@ -419,16 +544,13 @@ async fn handle_webhook(
 
 impl SmsPlatform {
     pub fn new(config: TwilioConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("build the SMS HTTP client")?;
+        let client = build_sms_client(&config)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 client,
                 seen_sids: Mutex::new(SeenSids::new()),
+                status_callbacks: Mutex::default(),
                 connected: Mutex::new(false),
                 fatal_error: Mutex::default(),
             }),
@@ -436,6 +558,44 @@ impl SmsPlatform {
             bound_addr: Mutex::default(),
             stop: Mutex::default(),
         })
+    }
+
+    /// Pre-bind the webhook listener (shared-listener embedders and deterministic tests).
+    #[must_use]
+    pub fn with_listener(self, listener: TcpListener) -> Self {
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+        self
+    }
+
+    /// Router serving the Twilio webhook endpoints for a shared ingress listener
+    /// (`/webhooks/twilio` and `/p/{profile}/webhooks/twilio`). Shared-listener mode
+    /// (`shared_listener = true`) merges this router into the host listener instead of binding.
+    pub fn webhook_router(&self, inbound: InboundSender) -> Router {
+        let state = SmsAppState {
+            inner: Arc::clone(&self.inner),
+            inbound,
+        };
+        Router::new()
+            .route("/webhooks/twilio", post(webhook_handler))
+            .route("/p/{profile}/webhooks/twilio", post(webhook_handler))
+            .route("/health", get(health_handler))
+            .with_state(state)
+            .layer(DefaultBodyLimit::max(WEBHOOK_MAX_BODY_BYTES + 1))
+    }
+
+    /// Latest recorded Twilio message-status callback for `message_sid`.
+    pub fn status_callback(&self, message_sid: &str) -> Option<SmsStatusCallback> {
+        self.inner
+            .status_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|entry| entry.message_sid == message_sid)
+            .cloned()
     }
 
     pub fn config(&self) -> &TwilioConfig {
@@ -467,61 +627,141 @@ impl SmsPlatform {
             Some((code.to_owned(), detail.to_owned(), retryable));
         false
     }
+}
 
-    async fn post_chunk(&self, to: &str, chunk: &str) -> SendResult {
-        let url = self.inner.config.messages_url();
-        let form = format!(
-            "From={}&To={}&Body={}",
-            percent_encode_form(&self.inner.config.from_number),
-            percent_encode_form(to),
-            percent_encode_form(chunk)
-        );
-        let response = self
-            .inner
-            .client
-            .post(&url)
-            .header(header::AUTHORIZATION, self.inner.config.basic_auth())
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .timeout(Duration::from_secs(30))
-            .body(form)
-            .send()
-            .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                return SendResult::failed(
-                    format!("Twilio send error: {error}"),
-                    SendErrorKind::Transient,
-                );
-            }
+fn build_sms_client(config: &TwilioConfig) -> Result<reqwest::Client> {
+    crate::proxy::client_builder("SMS_PROXY", config.proxy_url.as_deref())
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build the SMS HTTP client")
+}
+
+async fn post_chunk_with(
+    client: &reqwest::Client,
+    config: &TwilioConfig,
+    to: &str,
+    chunk: &str,
+) -> SendResult {
+    let url = config.messages_url();
+    let form = config.message_form(to, chunk);
+    let response = client
+        .post(&url)
+        .header(header::AUTHORIZATION, config.basic_auth())
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .timeout(Duration::from_secs(30))
+        .body(form)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            return SendResult::failed(
+                format!("Twilio send error: {error}"),
+                SendErrorKind::Transient,
+            );
+        }
+    };
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok());
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    if status >= 400 {
+        let message = body
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| body.to_string());
+        let lower = message.to_ascii_lowercase();
+        let kind = match status {
+            429 => SendErrorKind::RateLimited,
+            401 | 403 => SendErrorKind::Forbidden,
+            404 => SendErrorKind::NotFound,
+            400 if lower.contains("too long") => SendErrorKind::TooLong,
+            status if status >= 500 => SendErrorKind::Transient,
+            _ => SendErrorKind::Unknown,
         };
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<f64>().ok());
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
-        if status >= 400 {
-            let message = body
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| body.to_string());
-            let lower = message.to_ascii_lowercase();
-            let kind = match status {
-                429 => SendErrorKind::RateLimited,
-                401 | 403 => SendErrorKind::Forbidden,
-                404 => SendErrorKind::NotFound,
-                400 if lower.contains("too long") => SendErrorKind::TooLong,
-                status if status >= 500 => SendErrorKind::Transient,
-                _ => SendErrorKind::Unknown,
-            };
-            let mut failed = SendResult::failed(format!("Twilio {status}: {message}"), kind);
-            failed.retry_after_secs = retry_after;
+        let mut failed = SendResult::failed(format!("Twilio {status}: {message}"), kind);
+        failed.retry_after_secs = retry_after;
+        return failed;
+    }
+    SendResult::ok(body.get("sid").and_then(Value::as_str).map(str::to_owned))
+}
+
+async fn send_sms_with_client(
+    client: &reqwest::Client,
+    config: &TwilioConfig,
+    to: &str,
+    content: &str,
+) -> SendResult {
+    if content.trim().is_empty() {
+        return SendResult::ok(None);
+    }
+    let formatted = strip_markdown(content);
+    let chunks =
+        chunk_markdown_message_with(&formatted, MAX_SMS_LENGTH, |part| part.chars().count());
+    if chunks.is_empty() {
+        return SendResult::ok(None);
+    }
+    let mut message_id = None;
+    let mut continuation = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let result = post_chunk_with(client, config, to, chunk).await;
+        if !result.success {
+            let mut failed = result;
+            failed.continuation_message_ids = continuation;
+            failed.mark_partial_delivery(index, chunks.len());
             return failed;
         }
-        SendResult::ok(body.get("sid").and_then(Value::as_str).map(str::to_owned))
+        if let Some(id) = result.message_id {
+            if index + 1 < chunks.len() {
+                continuation.push(id.clone());
+            }
+            message_id = Some(id);
+        }
+    }
+    SendResult {
+        success: true,
+        message_id,
+        continuation_message_ids: continuation,
+        ..SendResult::default()
+    }
+}
+
+/// Out-of-process standalone SMS sender (upstream `standalone_sender_fn`): one-shot Twilio
+/// REST delivery using the target profile's scoped credentials and optional proxy.
+pub struct SmsStandaloneSender;
+
+#[async_trait]
+impl StandaloneSender for SmsStandaloneSender {
+    async fn send(&self, request: &StandaloneSendRequest) -> SendResult {
+        let mut config = request.config.clone();
+        if let Some(root) = request.profile_root.as_ref() {
+            config
+                .extra
+                .entry("profile_root".to_owned())
+                .or_insert_with(|| Value::String(root.to_string_lossy().into_owned()));
+        }
+        let twilio = TwilioConfig::from_platform_config(&config);
+        if twilio.account_sid.trim().is_empty()
+            || twilio.auth_token.trim().is_empty()
+            || twilio.from_number.trim().is_empty()
+        {
+            return SendResult::failed(
+                "SMS not configured (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER required)",
+                SendErrorKind::Forbidden,
+            );
+        }
+        let client = match build_sms_client(&twilio) {
+            Ok(client) => client,
+            Err(error) => {
+                return SendResult::failed(error.to_string(), SendErrorKind::Unknown);
+            }
+        };
+        send_sms_with_client(&client, &twilio, &request.chat_id, &request.message).await
     }
 }
 
@@ -562,28 +802,30 @@ impl Platform for SmsPlatform {
                 self.inner.config.webhook_port
             );
         }
-        let host = self.inner.config.webhook_host.trim();
-        let bind_host = if host.is_empty() {
-            DEFAULT_WEBHOOK_HOST
-        } else {
-            host
-        };
-        let listener = TcpListener::bind((bind_host, self.inner.config.webhook_port))
-            .await
-            .with_context(|| {
-                format!(
-                    "bind the Twilio webhook on {bind_host}:{}",
-                    self.inner.config.webhook_port
-                )
-            })?;
-        *self
-            .bound_addr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = listener.local_addr().ok();
-        *self
-            .listener
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+        if !self.inner.config.shared_listener {
+            let host = self.inner.config.webhook_host.trim();
+            let bind_host = if host.is_empty() {
+                DEFAULT_WEBHOOK_HOST
+            } else {
+                host
+            };
+            let listener = TcpListener::bind((bind_host, self.inner.config.webhook_port))
+                .await
+                .with_context(|| {
+                    format!(
+                        "bind the Twilio webhook on {bind_host}:{}",
+                        self.inner.config.webhook_port
+                    )
+                })?;
+            *self
+                .bound_addr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = listener.local_addr().ok();
+            *self
+                .listener
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+        }
         *self
             .inner
             .connected
@@ -624,6 +866,11 @@ impl Platform for SmsPlatform {
         };
         let listener = match listener {
             Some(listener) => listener,
+            None if self.inner.config.shared_listener => {
+                anyhow::bail!(
+                    "SMS shared-listener mode requires a pre-bound listener; merge `webhook_router` into the shared ingress"
+                );
+            }
             None => {
                 let host = self.inner.config.webhook_host.trim();
                 let bind_host = if host.is_empty() {
@@ -641,16 +888,7 @@ impl Platform for SmsPlatform {
             .stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
-        let state = SmsAppState {
-            inner: Arc::clone(&self.inner),
-            inbound,
-        };
-        let app = Router::new()
-            .route("/webhooks/twilio", post(webhook_handler))
-            .route("/p/{profile}/webhooks/twilio", post(webhook_handler))
-            .route("/health", get(health_handler))
-            .with_state(state)
-            .layer(DefaultBodyLimit::max(WEBHOOK_MAX_BODY_BYTES + 1));
+        let app = self.webhook_router(inbound);
         let combined = CancellationToken::new();
         {
             let combined = combined.clone();
@@ -677,38 +915,7 @@ impl Platform for SmsPlatform {
         _reply_to: Option<&str>,
         _metadata: Option<&Value>,
     ) -> SendResult {
-        if content.trim().is_empty() {
-            return SendResult::ok(None);
-        }
-        let formatted = strip_markdown(content);
-        let chunks =
-            chunk_markdown_message_with(&formatted, MAX_SMS_LENGTH, |part| part.chars().count());
-        if chunks.is_empty() {
-            return SendResult::ok(None);
-        }
-        let mut message_id = None;
-        let mut continuation = Vec::new();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let result = self.post_chunk(chat_id, chunk).await;
-            if !result.success {
-                let mut failed = result;
-                failed.continuation_message_ids = continuation;
-                failed.mark_partial_delivery(index, chunks.len());
-                return failed;
-            }
-            if let Some(id) = result.message_id {
-                if index + 1 < chunks.len() {
-                    continuation.push(id.clone());
-                }
-                message_id = Some(id);
-            }
-        }
-        SendResult {
-            success: true,
-            message_id,
-            continuation_message_ids: continuation,
-            ..SendResult::default()
-        }
+        send_sms_with_client(&self.inner.client, &self.inner.config, chat_id, content).await
     }
 
     async fn send_media(
@@ -740,8 +947,7 @@ pub fn entry() -> PlatformEntry {
             "TWILIO_PHONE_NUMBER",
         ],
         |config: &PlatformConfig| {
-            let env = |name: &str| hermes_config::credentials::get(name);
-            let parsed = TwilioConfig::from_extra(&config.extra, &env);
+            let parsed = TwilioConfig::from_platform_config(config);
             if parsed.account_sid.is_empty() || parsed.auth_token.is_empty() {
                 eprintln!("[sms] TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN are required");
                 return None;
@@ -756,6 +962,7 @@ pub fn entry() -> PlatformEntry {
         },
     )
     .with_authz(authz_names())
+    .with_standalone_sender(Arc::new(SmsStandaloneSender))
 }
 
 #[cfg(test)]

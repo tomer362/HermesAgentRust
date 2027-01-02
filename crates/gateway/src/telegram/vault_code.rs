@@ -267,10 +267,11 @@ impl TelegramPlatform {
         let Some(event) = super::message_event(message) else {
             return false;
         };
+        let pairing = self.pairing_store();
         is_authorized_with_config(
             &event.source,
             &super::authz_names(),
-            None,
+            pairing.as_ref(),
             &|name| self.env_for_authz(name),
             self.config.as_ref(),
         )

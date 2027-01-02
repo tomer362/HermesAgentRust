@@ -65,6 +65,12 @@ pub trait HostedConnectors: Send + Sync {
         false
     }
 
+    /// Create a guest Nous identity on the first hosted action when the platform allows one.
+    /// Returns failure copy for the model (`None` when an identity exists or none is needed).
+    fn ensure_identity(&self) -> Option<String> {
+        None
+    }
+
     fn list_connectors(&self) -> Result<Vec<Value>, String> {
         Err("the hosted connector gateway is not available in this port".to_owned())
     }
@@ -492,6 +498,11 @@ impl ConnectionsTool {
             return tool_error(format!(
                 "'{action}' requires 'connectors': the connector slugs to authorize (e.g. [\"gmail\"]). Use action 'status' to list them."
             ));
+        }
+        if matches!(action.as_str(), "connect" | "reconnect" | "rename")
+            && let Some(error) = self.hosted.ensure_identity()
+        {
+            return tool_error(error);
         }
         if !self.hosted.available() {
             return tool_error("Connectors are not available in this session.");

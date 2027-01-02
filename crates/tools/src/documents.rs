@@ -128,6 +128,32 @@ pub trait DocumentConverter: Send + Sync {
     fn convert(&self, data: &[u8], path: &str, format: &str) -> Result<String, ExtractionError>;
 }
 
+/// Request passed to an injected OCR provider for scanned PDF pages.
+#[derive(Clone, Copy, Debug)]
+pub struct OcrRequest<'a> {
+    pub format: &'a str,
+    pub path: &'a str,
+    /// 1-based page numbers whose text layer is missing/blank.
+    pub pages: &'a [usize],
+}
+
+/// Injectable OCR seam for scanned PDF pages (upstream hosted-OCR route). The built-in path never
+/// renders pages or calls a network service; callers may inject a local or hosted provider.
+pub trait OcrProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn offline(&self) -> bool {
+        true
+    }
+    fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, ExtractionError>;
+}
+
+/// Optional seams for one extraction request.
+#[derive(Clone, Copy, Default)]
+pub struct ExtractionOptions<'a> {
+    pub converter: Option<&'a dyn DocumentConverter>,
+    pub ocr: Option<&'a dyn OcrProvider>,
+}
+
 pub fn is_extractable_document(path: &str) -> bool {
     let ext = extension(path);
     BUILTIN_DOCUMENT_EXTENSIONS.contains(&ext.as_str())
@@ -168,6 +194,23 @@ pub fn extract_document(
     path: &str,
     converter: Option<&dyn DocumentConverter>,
 ) -> Result<ExtractedDocument, ExtractionError> {
+    extract_document_with_options(
+        data,
+        path,
+        ExtractionOptions {
+            converter,
+            ocr: None,
+        },
+    )
+}
+
+pub fn extract_document_with_options(
+    data: &[u8],
+    path: &str,
+    options: ExtractionOptions<'_>,
+) -> Result<ExtractedDocument, ExtractionError> {
+    let converter = options.converter;
+    let ocr = options.ocr;
     if data.len() > MAX_DOCUMENT_BYTES {
         return Err(extraction_error(format!(
             "Document too large to convert ({} bytes, limit is {})",
@@ -218,10 +261,18 @@ pub fn extract_document(
             extract_xlsx(data)?,
             ConversionMetadata::builtin(&format, "builtin-ooxml"),
         ),
-        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" => (
-            pptx::extract(data)?,
-            ConversionMetadata::builtin(&format, "builtin-ooxml"),
-        ),
+        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" => {
+            let extracted = pptx::extract(data)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-ooxml");
+            metadata.truncated = extracted.truncated.then_some(true);
+            if extracted.truncated {
+                metadata.notices.push(format!(
+                    "PPTX extraction was truncated after {} slide(s) by the bounded slide limit.",
+                    extracted.slides
+                ));
+            }
+            (extracted.text, metadata)
+        }
         ".odt" | ".ods" | ".odp" => {
             let extracted = odf::extract(data, &ext)?;
             let mut metadata = ConversionMetadata::builtin(&format, "builtin-odf");
@@ -258,7 +309,7 @@ pub fn extract_document(
             (extracted.text, metadata)
         }
         ".pdf" => {
-            let extracted = pdf::extract(data, path)?;
+            let mut extracted = pdf::extract(data, path)?;
             let mut metadata = ConversionMetadata::builtin(&format, "builtin-pdf");
             metadata.pages = Some(extracted.pages);
             metadata.empty_pages = Some(extracted.empty_pages);
@@ -277,6 +328,36 @@ pub fn extract_document(
                     extracted.tables
                 ));
             }
+            if extracted.table_continuations > 0 {
+                metadata.notices.push(format!(
+                    "{} table continuation(s) across PDF page breaks were merged.",
+                    extracted.table_continuations
+                ));
+            }
+            if extracted.form_cycle_skips > 0 {
+                metadata.notices.push(format!(
+                    "{} recursive PDF form XObject cycle(s) were skipped.",
+                    extracted.form_cycle_skips
+                ));
+            }
+            if extracted.form_depth_limit_hits > 0 {
+                metadata.notices.push(format!(
+                    "{} PDF form XObject invocation(s) exceeded the nesting depth cap.",
+                    extracted.form_depth_limit_hits
+                ));
+            }
+            if extracted.form_invocation_limit_hits > 0 {
+                metadata.notices.push(format!(
+                    "{} PDF form XObject invocation(s) were skipped at the invocation cap.",
+                    extracted.form_invocation_limit_hits
+                ));
+            }
+            if extracted.form_decode_failures > 0 {
+                metadata.notices.push(format!(
+                    "{} PDF form XObject stream(s) could not be decoded.",
+                    extracted.form_decode_failures
+                ));
+            }
             if extracted.truncated {
                 metadata.notices.push(
                     "PDF extraction was truncated by the bounded page/character limits.".to_owned(),
@@ -287,6 +368,60 @@ pub fn extract_document(
                     "{} of {} PDF page(s) yielded fewer than 20 text characters and may be scanned images or blank.",
                     extracted.empty_pages, extracted.pages
                 ));
+            }
+            if let Some(ocr) = ocr
+                && !extracted.empty_page_numbers.is_empty()
+            {
+                let pages = extracted.empty_page_numbers.clone();
+                let request = OcrRequest {
+                    format: "pdf",
+                    path,
+                    pages: &pages,
+                };
+                match ocr.recognize(&request) {
+                    Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+                        let all_blank = extracted.text.contains("NEEDS OCR")
+                            && extracted.empty_pages >= extracted.pages;
+                        if all_blank {
+                            extracted.text = format!("{}\n", ocr_text.trim_end());
+                        } else {
+                            let labels = pages
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            extracted.text.push_str(&format!(
+                                "\n\n# ── OCR: page(s) {labels} ──\n{}\n",
+                                ocr_text.trim_end()
+                            ));
+                        }
+                        metadata.notices.push(format!(
+                            "OCR provider '{}' transcribed {} scanned PDF page(s).",
+                            ocr.name(),
+                            pages.len()
+                        ));
+                    }
+                    Ok(_) => {
+                        metadata.notices.push(format!(
+                            "OCR provider '{}' returned no text for {} scanned PDF page(s).",
+                            ocr.name(),
+                            pages.len()
+                        ));
+                    }
+                    Err(error) => {
+                        metadata.notices.push(format!(
+                            "OCR provider '{}' failed for {} scanned PDF page(s): {error}",
+                            ocr.name(),
+                            pages.len()
+                        ));
+                    }
+                }
+                if !ocr.offline() {
+                    metadata.notices.push(format!(
+                        "Injected OCR provider '{}' reports online capability; this extraction seam itself performs no network access, and provider behavior is caller-supplied.",
+                        ocr.name()
+                    ));
+                }
             }
             (extracted.text, metadata)
         }
@@ -1794,6 +1929,150 @@ mod tests {
             .0;
         assert!(error.contains("nesting too deep"), "{error}");
         assert!(parse_xml(b"<a><b></a></b>", "x.xml").is_err());
+    }
+
+    struct FakeOcr {
+        name: &'static str,
+        offline: bool,
+        result: Result<String, ExtractionError>,
+        seen: std::sync::Mutex<Vec<(String, Vec<usize>)>>,
+    }
+
+    impl OcrProvider for FakeOcr {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn offline(&self) -> bool {
+            self.offline
+        }
+        fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, ExtractionError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.path.to_owned(), request.pages.to_vec()));
+            self.result.clone()
+        }
+    }
+
+    fn blank_pdf() -> Vec<u8> {
+        b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+          2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+          3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n\
+          4 0 obj << /Length 0 >> stream\n\nendstream endobj\n%%EOF\n"
+            .to_vec()
+    }
+
+    #[test]
+    fn ocr_seam_transcribes_blank_pdf_pages_and_reports_provider_metadata() {
+        let provider = FakeOcr {
+            name: "fake-ocr",
+            offline: true,
+            result: Ok("Recovered scanned text".to_owned()),
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let document = extract_document_with_options(
+            &blank_pdf(),
+            "scan.pdf",
+            ExtractionOptions {
+                converter: None,
+                ocr: Some(&provider),
+            },
+        )
+        .unwrap();
+        assert!(
+            document.text.contains("Recovered scanned text"),
+            "{}",
+            document.text
+        );
+        assert!(!document.text.contains("NEEDS OCR"), "{}", document.text);
+        assert_eq!(document.metadata.converter, "builtin-pdf");
+        assert!(document.metadata.notices.iter().any(|notice| {
+            notice.contains("OCR provider 'fake-ocr' transcribed 1 scanned PDF page")
+        }));
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            vec![("scan.pdf".to_owned(), vec![1])]
+        );
+
+        let failing = FakeOcr {
+            name: "broken-ocr",
+            offline: false,
+            result: Err(extraction_error("hosted route unavailable")),
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let document = extract_document_with_options(
+            &blank_pdf(),
+            "scan.pdf",
+            ExtractionOptions {
+                converter: None,
+                ocr: Some(&failing),
+            },
+        )
+        .unwrap();
+        assert!(document.text.contains("NEEDS OCR"), "{}", document.text);
+        assert!(
+            document
+                .metadata
+                .notices
+                .iter()
+                .any(|notice| notice.contains("OCR provider 'broken-ocr' failed")),
+            "{:?}",
+            document.metadata.notices
+        );
+        assert!(
+            document
+                .metadata
+                .notices
+                .iter()
+                .any(|notice| notice.contains("online capability")),
+            "{:?}",
+            document.metadata.notices
+        );
+    }
+
+    #[test]
+    fn pdf_form_diagnostics_surface_as_conversion_notices() {
+        let pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >> endobj\n\
+            4 0 obj << /Length 11 >> stream\nq /Fm1 Do Q\nendstream endobj\n\
+            5 0 obj << /Type /XObject /Subtype /Form /Resources << /XObject << /Fm1 5 0 R >> >> /Length 33 >> stream\nBT (Loop) Tj ET q /Fm1 Do Q\nendstream endobj\n%%EOF\n";
+        let document = extract_document(pdf, "cycle.pdf", None).unwrap();
+        assert!(document.text.contains("Loop"), "{}", document.text);
+        assert!(
+            document
+                .metadata
+                .notices
+                .iter()
+                .any(|notice| notice.contains("form XObject cycle")),
+            "{:?}",
+            document.metadata.notices
+        );
+    }
+
+    #[test]
+    fn pptx_slide_cap_surfaces_truncation_notice() {
+        let slide_xml = b"<?xml version=\"1.0\"?><p:sld xmlns:p=\"u\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+        let names: Vec<String> = (1..=1001)
+            .map(|index| format!("ppt/slides/slide{index}.xml"))
+            .collect();
+        let contents: Vec<Vec<u8>> = (0..names.len()).map(|_| slide_xml.to_vec()).collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .zip(contents.iter())
+            .map(|(name, contents)| (name.as_str(), contents.as_slice()))
+            .collect();
+        let package = zip_stored(&files);
+        let document = extract_document(&package, "deck.pptx", None).unwrap();
+        assert_eq!(document.metadata.truncated, Some(true));
+        assert!(document.text.contains("Slide body"));
+        assert!(
+            document
+                .metadata
+                .notices
+                .iter()
+                .any(|notice| notice.contains("truncated after 1000 slide"))
+        );
     }
 
     #[test]

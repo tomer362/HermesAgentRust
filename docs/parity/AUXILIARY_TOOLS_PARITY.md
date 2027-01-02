@@ -179,6 +179,83 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   integration, localized question + guidance body, install-flag/sessionless retirement, credential
   defaults, session folding).
 
+## Depth slice 3 additions
+
+- **Guest identity minting and portal entitlement** (`crates/tools/src/guest_identity.rs`,
+  `crates/tools/src/hosted_connectors.rs`): injectable `ensure_guest_identity_with` /
+  `ensure_guest_identity` mirror upstream `anon_auth.ensure_portal_identity`'s bounded connector
+  flow — `POST /api/anonymous/create` (`preview_full_connectors` env body, anonymous secret header,
+  `anon_` token check), optional `HERMES_ANON_API_SECRET`, `POST /api/anonymous/token` with the
+  client block and `purpose=connectors`, connectors-only scope detection storing
+  `connectors_token` vs an inference `access_token`, welcome/inference URL validation, atomic
+  `auth.json` state persistence, upstream failure-code table/copy, retry ladder and per-profile
+  mint memo with cooldowns (terminal codes stop retries; `nous.guest: false` never mints), and
+  resuming the token exchange from a stored `anon_token`. `portal_connectors` exposes
+  `managed_tools_claimed` (valid unexpired JWT, literal `true` only) and
+  `managed_tools_rolled_out_with` (account API `GET /api/oauth/account` probe for opaque/expired
+  tokens). `connections_available_with` enables connectors for explicit
+  `TOOL_GATEWAY_USER_TOKEN`, stored guest identities, explicit `nous.guest: true` profiles
+  awaiting their first mint, and account tokens whose `managed_tools` claim/probe says yes.
+  `PortalHostedConnectors::ensure_identity` mints on the first hosted `connect`/`reconnect`/
+  `rename` action (desktop `ConnectionsTool` and RPC registry).
+- **Portal connector client** (`crates/tools/src/portal_connectors.rs`): concrete
+  `PortalConnectorClient` over `PortalTransport` with injectable origin/token provider:
+  authenticated member + unauthenticated public catalog, account list/rename/delete validation,
+  tool listings (`If-None-Match`/304, ETag header, unknown facet -> `unclassified`, lowercased
+  categories, `no_auth` alias), policy get/set validation and member policy composition
+  (`compose_connector_write`/`compose_tools_write` for unrestricted/deny-all/allow/deny layers),
+  and the member-scoped tool cache (`read_tools`, 24 h TTL, `<home>/cache/connectors/<origin>/<member>/<slug>.json`,
+  ETag revalidation, stale fallback on errors, cache unlink on `connector_not_found`, opaque
+  tokens bypassing the cache). Errors carry kind (`Auth`/`NotFound`/`Conflict`/`RateLimited`/
+  `Unavailable`/`InvalidResponse`/`InvalidSlug`), code, status and request id.
+- **Concrete RPC connector registry** (`crates/rpc/src/connectors_portal.rs`,
+  `crates/rpc/src/server.rs`): `PortalConnectorRegistry` is the default RPC `ConnectorRegistry`
+  and remains fail-closed on a bare profile. It wires `connectors.list` (contract rows),
+  `connectors.connect` (gateway mints, `connection_id`/alias repair lookup, operation snapshot),
+  `connectors.catalog` (member vs public), `connectors.accounts`/`.rename`/`.remove` (guest mint
+  on creating actions, upstream refusal codes for alias conflicts/not found/invalid/org
+  required/auth), `connectors.tools` (cached listing), `connectors.policy.get`/`.set` (contract
+  transform and member composition with `expectedRevision`), plus a bounded in-memory operation
+  store: `operation.status` (deadline auto-settle), `operation.wake` (account status poll and
+  settle), `connection.respond` (skip answers and `continue`/`deadline`/`interrupt` settlement).
+  `with_transport` / `with_clock` seams keep tests deterministic; `UnavailableConnectorRegistry`
+  stays available as an explicitly injected fail-closed registry.
+- **Onboarding persistence** (`crates/tools/src/profile_store.rs`,
+  `crates/sqlite/src/session_resources.rs`, `crates/tools/src/setup_beat.rs`,
+  `crates/rpc/src/onboarding.rs`): tool-facing session metadata helpers
+  (`session_metadata_exists`, `read_session_model_config_value`,
+  `write_session_model_config_value`, `session_ids_with_model_config_key`, and SQLite
+  `session_ids_with_model_config_key`) store the run record as
+  `session_metadata.model_config.onboarding_run` whenever the session row exists, preserving
+  sibling keys; the legacy `<profile>/onboarding/session-*.json` file remains the fallback for
+  standalone sessions. `records()`/`active_record()` merge both stores newest-first, and
+  retirement updates both stores. RPC `onboarding.state`/skip/start reuse the shared record
+  helpers; `onboarding.start` now returns `opening_prompt` for a newly created chat.
+- **Onboarding guidance, copy and skills** (`crates/tools/src/onboarding_guidance.rs`,
+  `crates/tools/src/setup_beat.rs`, `crates/tools/src/dispatcher.rs`): `SkillIndex` resolves
+  profile-local enabled skills (name/path/declared-name aliases) and plugin-attached skills
+  (`namespace:skill` / exact qualified name), dropping missing skills from `build_guidance` (the
+  profile-los-empty identity fallback keeps the port's no-bundled-skills behavior); `Tools`
+  propagates plugin skills into `SetupBeatTool`. Added localized greetings for all upstream
+  desktop languages, `facts_block`, the full hidden `opening_prompt`, typed-answer hints in
+  `wrote` reminders and `turn_note`, and `onboarding_prelude` (greeting/name-card scripted step
+  without repeating a greeting already in history).
+- **One-shot footprint and recently-shipped seam** (`crates/tools/src/toolset_scope.rs`,
+  `crates/tools/src/delegate_task.rs`, `crates/tools/src/dispatcher.rs`,
+  `crates/cli/src/main.rs`): `session_disabled_toolsets(..., oneshot=true)` adds
+  `ONESHOT_DISABLED_TOOLSETS` (`clarify`), `is_single_query_session` reads the env marker,
+  `Tools::with_oneshot_footprint` (wired for CLI one-shot/query runs) drops `clarify` and serves
+  `oneshot_tool_schemas` (`delegate_task` loses live-control/background params and `group`,
+  joined description). `known_builtin_toolsets` parsing and
+  `enable_recently_shipped_toolsets` implement the decline-list/composite-subset rule with the
+  pinned upstream empty `RECENTLY_SHIPPED_TOOLSETS` set.
+- **Tests**: `crates/tools/tests/auxiliary_tools_depth3.rs` (model_config persistence/merge/retire,
+  skill filtering/plugin mapping/end-to-end reminder, greeting/opening prompt/prelude/turn note,
+  typed theme hint, entitlement guest/claim/probe + concrete guest mint, one-shot drops/schema);
+  `crates/rpc/tests/connectors_portal_registry.rs` (end-to-end RPC registry list/connect/status/
+  wake/respond/catalog/accounts/rename/remove/tools cache/policy get+set, guest mint, fail-closed
+  default); unit tests in `guest_identity.rs`, `portal_connectors.rs` and `toolset_scope.rs`.
+
 ## Parity notes and documented gaps
 
 - **Browser / computer-use slices**: the browser CDP/use/vault and computer-use tools were
@@ -221,12 +298,18 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   "already installed".
 - **manage_connections**: `PortalHostedConnectors` is the concrete injectable gateway/portal
   client; the default `NoHostedConnectors` still fails closed with "Connectors are not available in
-  this session." Guest identity minting, portal entitlement probing (`managed_tools`, `nous.guest`
-  rollout), portal policy/catalog/tool listing routes, streaming/async card RPC retries and the
-  server-side operation registry (`connection.respond`/`connectors.operation.*` still default
-  fail-closed in the RPC connector registry) are not ported. The desktop connector card uses a
-  single blocking `connection_card` round-trip followed by the bounded injectable watcher (no
-  concurrent watcher during the card wait). MCP `install`/`enable`/`authorize` now route through
+  this session." Guest identity minting, portal `managed_tools` entitlement probing, portal
+  policy/catalog/tools/accounts routes and the concrete RPC connector registry are ported (slice
+  3). Remaining connector gaps: guest-pending availability is counted only for profiles with an
+  explicit `nous.guest: true` config (a bare unconfigured profile stays fail-closed so default
+  toolset resolution is unchanged), guest creation does not adopt/shared-reconcile the
+  cross-profile auth store, does not run browser challenge polling or execute a proof of work
+  (challenge answers return the upstream refusal), and does not retire dead guests; there is no
+  background operation watch thread or `connection.update` streaming broadcast (operations refresh
+  on `operation.wake`/deadline/CLI tool watcher), and the RPC operation store is in-memory and
+  covers hosted connector targets only; the desktop connector card uses a single blocking
+  `connection_card` round-trip followed by the bounded injectable watcher (no concurrent watcher
+  during the card wait). MCP `install`/`enable`/`authorize` now route through
   `McpConnectorRuntime`/`RealMcpConnector` (`crates/tools/src/mcp/connector.rs`): local catalog
   installs (`HERMES_OPTIONAL_MCPS`/checkout manifests or an injected catalog root) enforce declared
   env specs and the `.env`-only secret boundary, forward card `targets[].env`, preserve prior
@@ -241,19 +324,29 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   async live-operation / `connection.respond` retry loop and streaming card watcher (the card
   stays one bounded round-trip), and the desktop card for MCP actions is a single bounded
   approval round-trip.
-  than `session_metadata.model_config` (no tool-facing `model_config` writer exists in the
-  Rust session store yet); session id defaults to `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID`
-  or `default` unless set through `Tools::scope_process_registry`. The `observe_tool_result` hook
-  is wired through the dispatcher for sessions that carry the `onboarding` toolset (no
-  `valid_tool_names` agent object is consulted); the first-task guidance resolves skills by
-  identity (installed/plugin skill names are not filtered or mapped), the opening system note,
-  greeting and turn-note prelude remain unported, and the localized question copy is the upstream
-  name-only localization (other beats are English, as upstream).
+- **setup_beat / onboarding**: run records persist in
+  `session_metadata.model_config.onboarding_run` when the session row exists (legacy
+  `<profile>/onboarding/session-*.json` fallback otherwise); writes are not routed through a
+  compression-tip resolver, session deletion does not end records, and the session id defaults to
+  `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID` or `default` unless set through
+  `Tools::scope_process_registry`. The `observe_tool_result` hook is wired through the dispatcher
+  for sessions that carry the `onboarding` toolset (no `valid_tool_names` agent object is
+  consulted). First-task guidance filters/resolves profile and plugin-attached skills, but this
+  port does not ship upstream's bundled skill tree, so a profile with no skills at all keeps the
+  identity fallback; plugin skills map by namespace/qualified name rather than catalog plugin id
+  to manifest-name indirection. The hidden `opening_prompt` is rendered and returned by
+  `onboarding.start` rather than submitted as a hidden user turn by the RPC server; `greeting`,
+  `onboarding_prelude` and `turn_note` are available as pure functions but the server turn loop
+  does not yet inject the prelude/turn note automatically. Localized question copy matches the
+  upstream name-only localization (other beats English).
 - **Defaults and platform folding**: automatic `x_search` injection and `connections` inclusion
-  are gated on resolvable credentials/bearer and implicit bundles; guest identity pending counts
-  as connectors-available upstream, while this port requires a Nous bearer (no guest minting).
-  The CLI checklist/`hermes tools` saved-list inference still treats `x_search`/`connections` as
-  explicit config entries; no `known_builtin_toolsets`/recently-shipped inference is ported. Session
-  folding is applied in the RPC backend, `tools.show`/inventory and gateway resolver; the classic
-  CLI one-shot path and plugin-projected toolset views do not consult session surface source beyond
-  what those adapters pass, and one-shot footprint drops/tool-search surface gating are not ported.
+  are gated on resolvable credentials/bearer and implicit bundles; explicit
+  `nous.guest: true` guest-pending counts as connectors-available, while a bare unconfigured
+  profile remains fail-closed. `known_builtin_toolsets` parsing and the recently-shipped
+  decline/composite-subset seam are implemented with the pinned upstream empty recently-shipped
+  set; explicit saved composite expansion beyond the existing bundle handling is not refactored.
+  Session folding is applied in the RPC backend, `tools.show`/inventory and gateway resolver; the
+  classic CLI one-shot path applies the oneshot footprint (clarify drop + joined delegate schema)
+  but gateway one-shot sessions do not yet swap the delegate schema, and plugin-projected toolset
+  views do not consult session surface source beyond what those adapters pass; tool-search
+  surface gating is not ported.

@@ -151,10 +151,11 @@ impl TelegramPlatform {
         source.chat_type = ChatType::Dm;
         source.user_id = Some(user_id.to_owned());
         source.user_name = user_name.map(str::to_owned);
+        let pairing = self.pairing_store();
         is_authorized_with_config(
             &source,
             &super::authz_names(),
-            None,
+            pairing.as_ref(),
             &|name| self.env_for_authz(name),
             self.config.as_ref(),
         )

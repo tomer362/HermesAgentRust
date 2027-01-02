@@ -335,6 +335,71 @@ fn tiff_predictor(
             }
             start += row_bytes;
         }
+    } else if matches!(bits, 1 | 2 | 4) {
+        let colors = colors.max(1);
+        let mask = (1u8 << bits) - 1;
+        let samples_per_byte = 8 / bits;
+        let mut start = 0usize;
+        while start < data.len() {
+            let end = (start + row_bytes).min(data.len());
+            let row = &mut data[start..end];
+            let samples = row.len() * samples_per_byte;
+            let mut index = colors;
+            while index < samples {
+                let byte = index / samples_per_byte;
+                let slot = index % samples_per_byte;
+                let shift = 8 - bits - slot * bits;
+                let current = (row[byte] >> shift) & mask;
+                let left_index = index - colors;
+                let left_byte = left_index / samples_per_byte;
+                let left_slot = left_index % samples_per_byte;
+                let left_shift = 8 - bits - left_slot * bits;
+                let left = (row[left_byte] >> left_shift) & mask;
+                let value = current.wrapping_add(left) & mask;
+                row[byte] = (row[byte] & !(mask << shift)) | (value << shift);
+                index += 1;
+            }
+            start += row_bytes;
+        }
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiff_predictor_handles_packed_four_bit_samples() {
+        // Two columns, 4-bit samples, two rows: each row stores [first, delta=1].
+        let data = vec![0x12, 0x11];
+        let config = PredictorConfig {
+            predictor: 2,
+            colors: 1,
+            bits: 4,
+            columns: 2,
+            early_change: true,
+        };
+        let decoded = apply_predictor(data, config, 1024).unwrap();
+        assert_eq!(decoded, vec![0x13, 0x12]);
+    }
+
+    #[test]
+    fn ascii85_handles_z_groups_and_partial_final_group() {
+        assert_eq!(ascii85_decode(b"z~>"), vec![0, 0, 0, 0]);
+        assert_eq!(
+            ascii85_decode(b"87cURD]j7BEbo80~>"),
+            b"Hello world!".to_vec()
+        );
+        assert_eq!(ascii85_decode(b"z\n  ~>"), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn run_length_decode_handles_repeat_and_limit() {
+        assert_eq!(
+            run_length_decode(&[2, b'a', b'b', b'c', 254, b'x', 128], 10),
+            b"abcxxx".to_vec()
+        );
+        assert_eq!(run_length_decode(&[2, b'a', b'b', b'c'], 2), b"ab".to_vec());
+    }
 }

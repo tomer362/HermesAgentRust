@@ -353,6 +353,21 @@ impl RpcServer {
         )
     }
 
+    /// Test helper: construct a server without the background idle automation poller so
+    /// post-turn notice admission tests are deterministic.
+    #[doc(hidden)]
+    pub fn new_without_idle_poller(profile_root: PathBuf, runner: Arc<dyn TurnRunner>) -> Self {
+        let paused = Arc::new(AtomicBool::new(false));
+        Self::new_with_parts_inner(
+            profile_root,
+            runner,
+            Arc::new(Mutex::new(None)),
+            hermes_tools::mcp::HostInteractiveRegistry::new(),
+            paused,
+            false,
+        )
+    }
+
     fn new_with_parts(
         profile_root: PathBuf,
         runner: Arc<dyn TurnRunner>,
@@ -400,7 +415,7 @@ impl RpcServer {
             display_state: Mutex::new(crate::display::DisplayRuntimeState::default()),
             display_backend: Mutex::new(None),
             connector_registry: Mutex::new(Arc::new(
-                crate::connectors::UnavailableConnectorRegistry,
+                crate::connectors_portal::PortalConnectorRegistry::new(),
             )),
             billing_backend: Mutex::new(Arc::new(crate::billing::UnavailableBillingBackend)),
             browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
@@ -1571,12 +1586,18 @@ impl RpcServer {
             &stored,
             locale.as_deref(),
         )?;
-        Ok(json!({
+        let mut result = json!({
             "session_id": stored,
             "stored_session_id": stored,
             "resumed": false,
             "run_id": run_id,
-        }))
+        });
+        if let Some(opening) =
+            crate::onboarding::opening_prompt_for(&self.inner.profile_root, &stored)
+        {
+            result["opening_prompt"] = json!(opening);
+        }
+        Ok(result)
     }
 
     async fn onboarding_skip(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {

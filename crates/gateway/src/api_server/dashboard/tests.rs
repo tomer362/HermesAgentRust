@@ -2985,6 +2985,70 @@ async fn webhook_enable_uses_injected_restart_launcher_seam() {
     assert_eq!(body["restart_busy"], true);
 }
 
+#[tokio::test]
+async fn webhook_enable_refuses_live_session_restart_before_spawning() {
+    struct RecordingRestart {
+        called: Arc<Mutex<usize>>,
+    }
+    impl super::webhooks::GatewayRestartLauncher for RecordingRestart {
+        fn restart(&self, _profile: Option<&str>) -> super::webhooks::GatewayRestartOutcome {
+            *self.called.lock().unwrap() += 1;
+            super::webhooks::GatewayRestartOutcome {
+                started: true,
+                pid: Some(1),
+                action: "gateway-restart".to_owned(),
+                error: None,
+                busy: false,
+            }
+        }
+    }
+
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "platforms:\n  webhook:\n    enabled: false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(crate::continuity::RUNTIME_STATUS_FILE),
+        json!({
+            "owner_pid": std::process::id(),
+            "gateway_state": "running",
+            "active_turns": 1,
+            "sessions": [{"session_key": "s-live", "active": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let called = Arc::new(Mutex::new(0usize));
+    let dashboard = dashboard(None);
+    dashboard.set_gateway_restart_launcher(Arc::new(RecordingRestart {
+        called: Arc::clone(&called),
+    }));
+    let state = test_state(&root, dashboard, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let response = no_redirect_client()
+        .post(format!("{base}/api/webhooks/enable"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["needs_restart"], true);
+    assert_eq!(body["restart_started"], false);
+    assert_eq!(body["restart_busy"], true);
+    assert!(
+        body["restart_error"]
+            .as_str()
+            .unwrap()
+            .contains("1 live session"),
+        "{body}"
+    );
+    assert_eq!(*called.lock().unwrap(), 0, "launcher must not spawn");
+    assert!(crate::webhook::subscriptions::is_enabled(&root));
+}
+
 #[test]
 fn login_rate_limiter_uses_injectable_clock_window_and_shared_unknown_bucket() {
     use std::time::Instant;

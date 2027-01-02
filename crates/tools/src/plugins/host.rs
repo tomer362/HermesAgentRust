@@ -4027,31 +4027,8 @@ impl PluginHost {
     /// Upstream `get_pre_verify_continue_message`: first non-empty `{"action": "continue" |
     /// "block", "message" | "reason": ...}` directive keeps the turn going; anything else ends it.
     pub async fn pre_verify_continue_message(&self, payload: Value) -> Option<String> {
-        for result in self.invoke_hook("pre_verify", payload).await {
-            let Some(object) = result.as_object() else {
-                continue;
-            };
-            let action = object
-                .get("action")
-                .or_else(|| object.get("decision"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(action.as_str(), "continue" | "block") {
-                continue;
-            }
-            let message = object
-                .get("message")
-                .or_else(|| object.get("reason"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|message| !message.is_empty());
-            if let Some(message) = message {
-                return Some(message.to_owned());
-            }
-        }
-        None
+        let results = self.invoke_hook("pre_verify", payload).await;
+        hermes_runtime::native_hooks::pre_verify_continue_message(&results)
     }
 
     /// Shut down the worker process, if any. Safe to call more than once.

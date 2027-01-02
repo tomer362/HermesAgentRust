@@ -160,7 +160,17 @@ impl PluginInstaller for BuiltInPluginInstaller {
     }
 
     fn install(&mut self, root: &Path, name: &str) -> Result<()> {
-        crate::plugins_cmd::install(root, name, false, None, false, Some(true), false, false)?;
+        crate::plugins_cmd::install(
+            root,
+            name,
+            false,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+        )?;
         Ok(())
     }
 

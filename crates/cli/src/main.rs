@@ -2543,6 +2543,9 @@ enum PluginsAction {
         /// Answer Python dependency consent yourself (prepares declared Python deps through the bounded PM).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
+        /// Answer Node sidecar consent yourself (runs npm ci/install in the plugin's own node_modules).
+        #[arg(long, conflicts_with = "no_deps")]
+        yes_node: bool,
         /// Enable the plugin after install.
         #[arg(long, conflicts_with = "no_enable")]
         enable: bool,
@@ -3145,6 +3148,9 @@ async fn run() -> Result<()> {
                 &root,
             )
             .with_project_cwd(project_cwd);
+            if !interactive_chat {
+                tools = tools.with_oneshot_footprint();
+            }
             if interactive_chat && crate::skills_secret_prompt::is_interactive_stdin() {
                 tools = tools.with_skill_secret_capture(
                     crate::skills_secret_prompt::terminal_secret_capture(&root),
@@ -3546,7 +3552,8 @@ async fn run() -> Result<()> {
                     })?
                     .with_native_options(&config.native)
                     .with_default_headers(&config.default_headers)?
-                    .with_session_scope(Some(id.as_str()));
+                    .with_session_scope(Some(id.as_str()))
+                    .with_profile_rejected_thinking(&root);
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
@@ -4279,6 +4286,11 @@ async fn run() -> Result<()> {
                     let cadence = tokio::task::spawn_blocking(move || {
                         let _ = crate::plugin_cadence::maybe_run_gateway_check(&cadence_root);
                     });
+                    // Project the CLI command registry into the Telegram menu / inline catalog
+                    // before adapters connect (upstream `commands_platforms`).
+                    hermes_gateway::telegram::set_process_command_catalog(
+                        slash_registry::telegram_command_catalog(),
+                    );
                     let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
                     ticker_shutdown.cancel();
                     ticker.abort();
@@ -5364,6 +5376,7 @@ async fn run() -> Result<()> {
                     allow_removed,
                     no_deps,
                     yes_deps,
+                    yes_node,
                     enable,
                     no_enable,
                 } => plugins_cmd::install(
@@ -5381,6 +5394,7 @@ async fn run() -> Result<()> {
                     },
                     no_deps,
                     yes_deps,
+                    yes_node,
                 )?,
                 PluginsAction::Update {
                     name,

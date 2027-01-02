@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use hermes_config::document as doc;
 
 use super::manifest::manifest_file;
+use super::pm_receipt::PmReceipt;
 use super::process::terminate_child_tree;
 
 /// Default bounded PM command timeout (also configurable with `HERMES_PM_TIMEOUT_SECONDS`).
@@ -899,6 +900,7 @@ pub enum PmAction {
     Remove,
     Admit,
     Verify,
+    Node,
 }
 
 #[derive(Clone, Debug)]
@@ -1233,19 +1235,45 @@ fn build_plan(
     options: &PmOptions,
     warnings: Vec<String>,
 ) -> Result<PmPlan, PmError> {
+    build_plan_with_package(
+        profile,
+        action,
+        plugin,
+        requirements,
+        options,
+        warnings,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan_with_package(
+    profile: &Path,
+    action: PmAction,
+    plugin: Option<&str>,
+    requirements: &[String],
+    options: &PmOptions,
+    warnings: Vec<String>,
+    plugin_package: Option<&Path>,
+) -> Result<PmPlan, PmError> {
     let environment = pm_environment_dir(profile);
     let mut steps = Vec::new();
     let override_interpreter = interpreter_override(options).is_some();
     let mut needs_confirmation = false;
     let mut needs_network = false;
 
-    if matches!(
+    let installs_requirements = matches!(
         action,
         PmAction::Install | PmAction::Plan | PmAction::Update
-    ) && !requirements.is_empty()
-    {
+    ) && !requirements.is_empty();
+    let installs_package = matches!(
+        action,
+        PmAction::Install | PmAction::Plan | PmAction::Update
+    ) && plugin_package.is_some();
+
+    if installs_requirements || installs_package {
         needs_confirmation = true;
-        needs_network = true;
+        needs_network = installs_requirements;
         if !override_interpreter && !pm_venv_python(profile).is_file() {
             steps.push(step(
                 profile,
@@ -1262,43 +1290,75 @@ fn build_plan(
                 true,
             ));
         }
-        let python = active_python(profile, options);
-        let mut args = vec![
-            "-m".to_owned(),
-            "pip".to_owned(),
-            "install".to_owned(),
-            "--no-input".to_owned(),
-            "--disable-pip-version-check".to_owned(),
-        ];
-        if options.offline {
-            args.push("--no-index".to_owned());
+        if installs_requirements {
+            let python = active_python(profile, options);
+            let mut args = vec![
+                "-m".to_owned(),
+                "pip".to_owned(),
+                "install".to_owned(),
+                "--no-input".to_owned(),
+                "--disable-pip-version-check".to_owned(),
+            ];
+            if options.offline {
+                args.push("--no-index".to_owned());
+            }
+            if options.upgrade {
+                args.push("--upgrade".to_owned());
+            }
+            args.extend(requirements.iter().cloned());
+            steps.push(step(
+                profile,
+                options,
+                "install_requirements",
+                "install admitted Python requirements into the profile PM environment",
+                &python,
+                args,
+                true,
+                true,
+            ));
         }
-        if options.upgrade {
-            args.push("--upgrade".to_owned());
+        if let Some(plugin_dir) = plugin_package {
+            let python = active_python(profile, options);
+            let mut args = vec![
+                "-m".to_owned(),
+                "pip".to_owned(),
+                "install".to_owned(),
+                "--no-input".to_owned(),
+                "--disable-pip-version-check".to_owned(),
+            ];
+            if options.offline {
+                args.push("--no-index".to_owned());
+            }
+            if options.upgrade {
+                args.push("--upgrade".to_owned());
+            }
+            args.push("--no-deps".to_owned());
+            args.push(plugin_dir.to_string_lossy().into_owned());
+            steps.push(step(
+                profile,
+                options,
+                "install_plugin_package",
+                "install the plugin package declared by pyproject.toml into the profile PM environment",
+                &python,
+                args,
+                false,
+                true,
+            ));
         }
-        args.extend(requirements.iter().cloned());
-        steps.push(step(
-            profile,
-            options,
-            "install_requirements",
-            "install admitted Python requirements into the profile PM environment",
-            &python,
-            args,
-            true,
-            true,
-        ));
-        let python = active_python(profile, options);
-        let verify = verify_args(requirements)?;
-        steps.push(step(
-            profile,
-            options,
-            "verify_requirements",
-            "verify every declared requirement is satisfied by the PM environment",
-            &python,
-            verify,
-            false,
-            false,
-        ));
+        if installs_requirements {
+            let python = active_python(profile, options);
+            let verify = verify_args(requirements)?;
+            steps.push(step(
+                profile,
+                options,
+                "verify_requirements",
+                "verify every declared requirement is satisfied by the PM environment",
+                &python,
+                verify,
+                false,
+                false,
+            ));
+        }
     } else if action == PmAction::Verify {
         if requirements.is_empty() {
             return Ok(PmPlan {
@@ -1390,13 +1450,15 @@ pub fn plan_plugin_install(
 ) -> Result<(PmPlan, PmAdmission), PmError> {
     let declaration = read_python_declaration(plugin_dir)?;
     let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
-    let plan = build_plan(
+    let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
+    let plan = build_plan_with_package(
         profile,
         PmAction::Install,
         Some(plugin),
         &requirements,
         options,
         admission.warnings.clone(),
+        plugin_package,
     )?;
     Ok((plan, admission))
 }
@@ -1704,30 +1766,80 @@ fn check_gates(plan: &PmPlan, options: &PmOptions) -> Result<(), PmError> {
     Ok(())
 }
 
-/// Execute a plan with the supplied runner.
+fn action_label(action: &PmAction) -> &'static str {
+    match action {
+        PmAction::Plan => "plan",
+        PmAction::Install => "install",
+        PmAction::Update => "update",
+        PmAction::Remove => "remove",
+        PmAction::Admit => "admit",
+        PmAction::Verify => "verify",
+        PmAction::Node => "node",
+    }
+}
+
+/// Execute a plan with the supplied runner and persist a PM sync receipt.
 pub fn execute_plan(
     profile: &Path,
     options: &PmOptions,
     plan: &PmPlan,
     runner: &dyn PmRunner,
 ) -> Result<PmOutcome, PmError> {
-    check_gates(plan, options)?;
+    let mut receipt = PmReceipt::begin(
+        action_label(&plan.action),
+        plan.plugin.as_deref(),
+        &plan.requirements,
+    );
+    if let Err(error) = check_gates(plan, options) {
+        let (code, detail) = match &error {
+            PmError::ConfirmationRequired(message) => ("confirmation_required", message.clone()),
+            PmError::NetworkDisabled(message) => ("network_disabled", message.clone()),
+            _ => ("gate_refused", error.to_string()),
+        };
+        receipt.record_refusal(code, &detail);
+        receipt.finalize(profile, "refused", 1, &plan.warnings);
+        return Err(error);
+    }
     let mut executed_steps = Vec::new();
     let mut missing = Vec::new();
     for step in &plan.steps {
-        let output = run_step(profile, options, runner, step)?;
-        executed_steps.push(step.id.clone());
-        if step.id == "verify_requirements" {
-            let (step_missing, _present) = parse_verify_output(&output)?;
-            missing = step_missing;
+        match run_step(profile, options, runner, step) {
+            Ok(output) => {
+                executed_steps.push(step.id.clone());
+                if step.id == "verify_requirements" {
+                    match parse_verify_output(&output) {
+                        Ok((step_missing, _present)) => {
+                            missing = step_missing;
+                            receipt.record_step(&step.id, true, "verified");
+                        }
+                        Err(error) => {
+                            receipt.record_step(&step.id, false, &error.to_string());
+                            receipt.finalize(profile, "failed", 1, &plan.warnings);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    receipt.record_step(&step.id, true, "");
+                }
+            }
+            Err(error) => {
+                receipt.record_step(&step.id, false, &error.to_string());
+                receipt.finalize(profile, "failed", 1, &plan.warnings);
+                return Err(error);
+            }
         }
     }
     if !missing.is_empty() {
-        return Err(PmError::Runner(format!(
+        let error = PmError::Runner(format!(
             "Python requirements still missing after PM operation: {}",
             missing.join(", ")
-        )));
+        ));
+        receipt.record_refusal("missing_requirements", &missing.join(", "));
+        receipt.record_step("verify_requirements", false, &missing.join(", "));
+        receipt.finalize(profile, "failed", 1, &plan.warnings);
+        return Err(error);
     }
+    receipt.finalize(profile, "ok", 0, &plan.warnings);
     Ok(PmOutcome {
         action: plan.action.clone(),
         plugin: plan.plugin.clone(),
@@ -1750,13 +1862,15 @@ pub fn install_plugin_dependencies(
     let options = options.clone().with_env_timeout();
     let declaration = read_python_declaration(plugin_dir)?;
     let (_admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
-    let plan = build_plan(
+    let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
+    let plan = build_plan_with_package(
         profile,
         PmAction::Install,
         Some(plugin),
         &requirements,
         &options,
         _admission.warnings.clone(),
+        plugin_package,
     )?;
     let outcome = execute_plan(profile, &options, &plan, runner)?;
     if !plan.no_op || declaration.installs_packages() {
@@ -1847,13 +1961,15 @@ pub fn update_plugin_dependencies(
     let options = options.clone().with_upgrade(true).with_env_timeout();
     let declaration = read_python_declaration(plugin_dir)?;
     let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
-    let plan = build_plan(
+    let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
+    let plan = build_plan_with_package(
         profile,
         PmAction::Update,
         Some(plugin),
         &requirements,
         &options,
         admission.warnings.clone(),
+        plugin_package,
     )?;
     let outcome = execute_plan(profile, &options, &plan, runner)?;
     if !plan.no_op || declaration.installs_packages() {
@@ -1967,6 +2083,430 @@ pub fn verify_requirements_only(
     let options = options.clone().with_env_timeout();
     let plan = plan_requirements(profile, PmAction::Verify, None, requirements, &options)?;
     execute_plan(profile, &options, &plan, runner)
+}
+
+/// A plugin's `package.json` (a regular file, never a symlink) opts into the Node sidecar.
+pub fn node_sidecar_present(plugin_dir: &Path) -> bool {
+    let path = plugin_dir.join("package.json");
+    fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn node_program() -> String {
+    if let Ok(value) = std::env::var("HERMES_PM_NPM")
+        && !value.trim().is_empty()
+    {
+        return value.trim().to_owned();
+    }
+    if cfg!(windows) {
+        "npm.cmd".to_owned()
+    } else {
+        "npm".to_owned()
+    }
+}
+
+/// Scrub environment for plugin-local Node sidecar installs (`npm ci` / `npm install`).
+fn build_node_env(
+    profile: &Path,
+    options: &PmOptions,
+    ambient: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = build_pm_env(profile, options, ambient);
+    env.insert("NPM_CONFIG_AUDIT".to_owned(), "false".to_owned());
+    env.insert("NPM_CONFIG_FUND".to_owned(), "false".to_owned());
+    env.insert("NPM_CONFIG_UPDATE_NOTIFIER".to_owned(), "false".to_owned());
+    env.insert(
+        "NPM_CONFIG_CACHE".to_owned(),
+        pm_cache_dir(profile)
+            .join("npm")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env
+}
+
+/// Build the plugin-local Node sidecar step when `package.json` exists.
+///
+/// A `package-lock.json` (regular file) selects `npm ci`; otherwise `npm install`. The command
+/// runs in the plugin directory with the scrubbed PM environment and writes only the plugin's
+/// own `node_modules`.
+pub fn plan_node_sidecar(
+    profile: &Path,
+    plugin_dir: &Path,
+    options: &PmOptions,
+) -> Option<PmPlanStep> {
+    if !node_sidecar_present(plugin_dir) {
+        return None;
+    }
+    let lock_path = plugin_dir.join("package-lock.json");
+    let has_lockfile = fs::symlink_metadata(&lock_path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false);
+    let command = if has_lockfile { "ci" } else { "install" };
+    let mut args = vec![
+        command.to_owned(),
+        "--no-audit".to_owned(),
+        "--no-fund".to_owned(),
+    ];
+    if options.offline {
+        args.push("--offline".to_owned());
+    }
+    let ambient = options
+        .ambient_env
+        .clone()
+        .unwrap_or_else(|| std::env::vars().collect());
+    let env = build_node_env(profile, options, &ambient);
+    Some(PmPlanStep {
+        id: "node_sidecar".to_owned(),
+        description: format!(
+            "install plugin-local Node dependencies into {} with npm {command}",
+            plugin_dir.display()
+        ),
+        program: node_program(),
+        args,
+        cwd: plugin_dir.to_path_buf(),
+        env_keys: env.keys().cloned().collect(),
+        requires_network: !options.offline,
+        mutates: true,
+    })
+}
+
+/// Run the plugin-local Node sidecar install (`npm ci` / `npm install`) through the injectable
+/// [`PmRunner`]. Returns `Ok(None)` when the plugin declares no `package.json`.
+pub fn install_node_sidecar(
+    profile: &Path,
+    plugin_dir: &Path,
+    options: &PmOptions,
+    runner: &dyn PmRunner,
+) -> Result<Option<PmOutcome>, PmError> {
+    let Some(step) = plan_node_sidecar(profile, plugin_dir, options) else {
+        return Ok(None);
+    };
+    if !options.confirmed {
+        return Err(PmError::ConfirmationRequired(
+            "Node dependency installation requires explicit confirmation (pass --yes-node / confirmed=true)"
+                .to_owned(),
+        ));
+    }
+    let options = options.clone().with_env_timeout();
+    let ambient = options
+        .ambient_env
+        .clone()
+        .unwrap_or_else(|| std::env::vars().collect());
+    let command = PmCommand {
+        program: step.program.clone(),
+        args: step.args.clone(),
+        cwd: step.cwd.clone(),
+        env: build_node_env(profile, &options, &ambient),
+        timeout: options.timeout,
+    };
+    let plugin_name = plugin_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut receipt = PmReceipt::begin("node", Some(&plugin_name), &[]);
+    let output = match runner.run(&command) {
+        Ok(output) => output,
+        Err(error) => {
+            receipt.record_step("node_sidecar", false, &error.to_string());
+            receipt.finalize(profile, "failed", 1, &[]);
+            return Err(error);
+        }
+    };
+    if !output.success {
+        let detail = output
+            .stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .or_else(|| {
+                output
+                    .stdout
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+            })
+            .unwrap_or("no output");
+        let detail: String = detail.trim().chars().take(400).collect();
+        let error = PmError::Runner(format!(
+            "PM step 'node_sidecar' failed (exit {:?}): {detail}",
+            output.status
+        ));
+        receipt.record_step("node_sidecar", false, &error.to_string());
+        receipt.finalize(profile, "failed", 1, &[]);
+        return Err(error);
+    }
+    receipt.record_step("node_sidecar", true, &step.args.join(" "));
+    receipt.finalize(profile, "ok", 0, &[]);
+    Ok(Some(PmOutcome {
+        action: PmAction::Node,
+        plugin: Some(plugin_name),
+        requirements: Vec::new(),
+        executed_steps: vec![step.id],
+        missing: Vec::new(),
+        warnings: Vec::new(),
+        no_op: false,
+    }))
+}
+
+/// One PM doctor finding.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmDoctorFinding {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Deterministic PM state/lock/environment integrity report (`hermes pm doctor`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmDoctorReport {
+    pub profile: PathBuf,
+    pub ok: bool,
+    pub findings: Vec<PmDoctorFinding>,
+    pub owners: usize,
+    pub lock_owners: usize,
+    pub interpreter: Option<String>,
+    pub state_present: bool,
+    pub lock_present: bool,
+}
+
+impl PmDoctorReport {
+    fn push(&mut self, severity: &str, code: &str, message: impl Into<String>) {
+        self.findings.push(PmDoctorFinding {
+            severity: severity.to_owned(),
+            code: code.to_owned(),
+            message: message.into(),
+        });
+    }
+}
+
+/// Inspect PM durable state, lock agreement, interpreter availability and stale temp files.
+pub fn doctor_pm(profile: &Path, options: &PmOptions) -> PmDoctorReport {
+    let mut report = PmDoctorReport {
+        profile: profile.to_path_buf(),
+        ok: true,
+        findings: Vec::new(),
+        owners: 0,
+        lock_owners: 0,
+        interpreter: None,
+        state_present: pm_state_path(profile).is_file(),
+        lock_present: pm_lock_path(profile).is_file(),
+    };
+    let mut state = PmState {
+        version: STATE_VERSION,
+        owners: BTreeMap::new(),
+    };
+    if report.state_present {
+        match read_state(profile) {
+            Ok(loaded) => state = loaded,
+            Err(error) => report.push("error", "state_invalid", error.to_string()),
+        }
+    }
+    let mut lock = PmLock {
+        version: STATE_VERSION,
+        owners: BTreeMap::new(),
+    };
+    if report.lock_present {
+        match read_pm_lock(profile) {
+            Ok(loaded) => lock = loaded,
+            Err(error) => report.push("error", "lock_invalid", error.to_string()),
+        }
+    } else if report.state_present && !state.owners.is_empty() {
+        report.push(
+            "error",
+            "lock_missing",
+            "PM state records owners but pm/lock.json is missing",
+        );
+    }
+    if !report.state_present && !report.lock_present {
+        report.push(
+            "info",
+            "not_initialized",
+            "No PM state or lock recorded yet.",
+        );
+    }
+    report.owners = state.owners.len();
+    report.lock_owners = lock.owners.len();
+    let expected_environment = pm_environment_dir(profile);
+    for (owner, entry) in &state.owners {
+        let expected_hash = requirement_set_hash(&entry.requirements);
+        if entry.requirements_hash != expected_hash {
+            report.push(
+                "error",
+                "owner_hash_mismatch",
+                format!(
+                    "owner '{owner}' requirements hash {} does not match state requirements ({expected_hash})",
+                    if entry.requirements_hash.is_empty() {
+                        "(empty)"
+                    } else {
+                        entry.requirements_hash.as_str()
+                    }
+                ),
+            );
+        }
+        if entry.environment != expected_environment {
+            report.push(
+                "warning",
+                "owner_environment_mismatch",
+                format!(
+                    "owner '{owner}' environment {} differs from {}",
+                    entry.environment.display(),
+                    expected_environment.display()
+                ),
+            );
+        }
+        for spec in &entry.requirements {
+            if let Err(error) = validate_requirement_spec(spec) {
+                report.push(
+                    "error",
+                    "invalid_requirement",
+                    format!("owner '{owner}' requirement {spec:?}: {error}"),
+                );
+            }
+        }
+        match lock.owners.get(owner) {
+            None => {
+                if report.lock_present {
+                    report.push(
+                        "error",
+                        "lock_owner_missing",
+                        format!(
+                            "owner '{owner}' is recorded in state but missing from pm/lock.json"
+                        ),
+                    );
+                }
+            }
+            Some(lock_owner) => {
+                if lock_owner.requirements_hash != expected_hash
+                    || lock_owner.requirements != entry.requirements
+                {
+                    report.push(
+                        "error",
+                        "lock_state_mismatch",
+                        format!(
+                            "owner '{owner}' requirements differ between state.json and lock.json"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    for owner in lock.owners.keys() {
+        if !state.owners.contains_key(owner) {
+            report.push(
+                "warning",
+                "lock_only_owner",
+                format!("owner '{owner}' exists in pm/lock.json but not in state.json"),
+            );
+        }
+    }
+    if let Some(interpreter) = interpreter_override(options) {
+        report.interpreter = Some(interpreter.to_string_lossy().into_owned());
+        if !interpreter.is_file() {
+            report.push(
+                "error",
+                "interpreter_missing",
+                format!(
+                    "configured PM interpreter {} does not exist",
+                    interpreter.display()
+                ),
+            );
+        }
+    } else {
+        let interpreter = pm_venv_python(profile);
+        if interpreter.is_file() {
+            report.interpreter = Some(interpreter.to_string_lossy().into_owned());
+        } else {
+            report.push(
+                "warning",
+                "environment_not_created",
+                format!(
+                    "PM environment interpreter {} does not exist yet",
+                    interpreter.display()
+                ),
+            );
+        }
+    }
+    let mut stale_temp_files = Vec::new();
+    if let Ok(entries) = fs::read_dir(pm_root(profile)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        (name.starts_with(".state.") || name.starts_with(".lock."))
+                            && name.ends_with(".tmp")
+                    })
+            {
+                stale_temp_files.push(path);
+            }
+        }
+    }
+    if !stale_temp_files.is_empty() {
+        report.push(
+            "warning",
+            "stale_temp_file",
+            format!(
+                "{} stale PM temp file(s) present; run `hermes pm gc --yes`",
+                stale_temp_files.len()
+            ),
+        );
+    }
+    report.ok = report
+        .findings
+        .iter()
+        .all(|finding| finding.severity != "error");
+    report
+}
+
+/// Result of `hermes pm gc` (bounded cleanup of stale temp files).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmGcReport {
+    pub removed_temp_files: Vec<PathBuf>,
+    pub owners: usize,
+    pub lock_owners: usize,
+}
+
+/// Remove PM atomic-write temp files left behind by interrupted operations (and stale temp
+/// files under the receipt directory). Requires explicit confirmation.
+pub fn gc_pm(profile: &Path, options: &PmOptions) -> Result<PmGcReport, PmError> {
+    if !options.confirmed {
+        return Err(PmError::ConfirmationRequired(
+            "PM cleanup requires explicit confirmation (pass --yes / confirmed=true)".to_owned(),
+        ));
+    }
+    let state = read_state(profile)?;
+    let lock = read_pm_lock(profile)?;
+    let mut removed_temp_files = Vec::new();
+    for dir in [
+        pm_root(profile),
+        super::pm_receipt::pm_receipts_dir(profile),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_stale = path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp"));
+            if is_stale && fs::remove_file(&path).is_ok() {
+                removed_temp_files.push(path);
+            }
+        }
+    }
+    removed_temp_files.sort();
+    Ok(PmGcReport {
+        removed_temp_files,
+        owners: state.owners.len(),
+        lock_owners: lock.owners.len(),
+    })
 }
 
 #[cfg(test)]
@@ -2281,6 +2821,232 @@ mod tests {
         assert_eq!(
             env.get("HERMES_HOME").map(String::as_str),
             Some(temp.path().to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn pyproject_package_installs_add_plugin_package_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = temp.path().join("pkg-plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            "name: pkg-plugin\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\ndependencies = [\"alpha>=1,<2\"]\n\n[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n",
+        )
+        .unwrap();
+        let options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            ..PmOptions::default()
+        };
+        let (plan, _) = plan_plugin_install(&profile, "pkg-plugin", &dir, &options).unwrap();
+        let ids: Vec<&str> = plan.steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "install_requirements",
+                "install_plugin_package",
+                "verify_requirements"
+            ]
+        );
+        let package_step = &plan.steps[1];
+        assert!(package_step.args.contains(&"--no-deps".to_owned()));
+        assert!(
+            package_step
+                .args
+                .contains(&dir.to_string_lossy().into_owned())
+        );
+        assert!(plan.needs_confirmation);
+        assert!(plan.needs_network);
+
+        let runner = FakeRunner::default();
+        let outcome =
+            install_plugin_dependencies(&profile, "pkg-plugin", &dir, &options, &runner).unwrap();
+        assert_eq!(
+            outcome.executed_steps,
+            [
+                "install_requirements",
+                "install_plugin_package",
+                "verify_requirements"
+            ]
+        );
+        assert_eq!(runner.commands().len(), 3);
+
+        // A buildable package with no declared dependencies still needs consent and installs.
+        fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n",
+        )
+        .unwrap();
+        let offline = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            offline: true,
+            allow_network: false,
+            ..PmOptions::default()
+        };
+        let (plan, _) = plan_plugin_install(&profile, "pkg-plugin", &dir, &offline).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].id, "install_plugin_package");
+        assert!(!plan.no_op);
+        assert!(!plan.needs_network);
+        assert!(plan.steps[0].args.contains(&"--no-index".to_owned()));
+        let runner = FakeRunner::default();
+        install_plugin_dependencies(&profile, "pkg-plugin", &dir, &offline, &runner).unwrap();
+        assert_eq!(runner.commands().len(), 1);
+        let receipt = super::super::pm_receipt::latest_pm_receipt(&profile).unwrap();
+        assert_eq!(receipt["action"], "install");
+        assert_eq!(receipt["outcome"], "ok");
+        assert_eq!(receipt["steps"][0]["name"], "install_plugin_package");
+    }
+
+    #[test]
+    fn node_sidecar_uses_lockfile_command_and_scrubbed_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = temp.path().join("node-plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.yaml"), "name: node-plugin\n").unwrap();
+        fs::write(dir.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        let options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            ambient_env: Some(BTreeMap::from([
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+                ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ])),
+            ..PmOptions::default()
+        };
+        let plan = plan_node_sidecar(&profile, &dir, &options).unwrap();
+        assert_eq!(plan.id, "node_sidecar");
+        assert_eq!(plan.args[0], "install");
+        fs::write(dir.join("package-lock.json"), "{}\n").unwrap();
+        let plan = plan_node_sidecar(&profile, &dir, &options).unwrap();
+        assert_eq!(plan.args[0], "ci");
+        assert!(plan.args.contains(&"--no-audit".to_owned()));
+        assert!(plan.args.contains(&"--no-fund".to_owned()));
+
+        let runner = FakeRunner::default();
+        let denied = PmOptions {
+            confirmed: false,
+            ..options.clone()
+        };
+        let error = install_node_sidecar(&profile, &dir, &denied, &runner).unwrap_err();
+        assert!(matches!(error, PmError::ConfirmationRequired(_)), "{error}");
+        assert!(runner.commands().is_empty());
+
+        let outcome = install_node_sidecar(&profile, &dir, &options, &runner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.action, PmAction::Node);
+        assert_eq!(outcome.executed_steps, ["node_sidecar"]);
+        let commands = runner.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].cwd, dir);
+        assert_eq!(commands[0].args[0], "ci");
+        assert_eq!(
+            commands[0].env.get("NPM_CONFIG_CACHE"),
+            Some(
+                &pm_cache_dir(&profile)
+                    .join("npm")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(!commands[0].env.contains_key("OPENAI_API_KEY"));
+        let receipt = super::super::pm_receipt::latest_pm_receipt(&profile).unwrap();
+        assert_eq!(receipt["action"], "node");
+        assert_eq!(receipt["outcome"], "ok");
+
+        assert!(
+            install_node_sidecar(&profile, &temp.path().join("empty"), &options, &runner)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn doctor_reports_state_lock_and_gc_cleans_temp_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = plugin_dir(
+            &temp,
+            "name: p\npython_dependencies: ['alpha>=1,<2']\n",
+            None,
+        );
+        let fake_python = temp.path().join("fake-python");
+        fs::write(&fake_python, "#!/bin/sh\n").unwrap();
+        let options = PmOptions {
+            interpreter: Some(fake_python),
+            confirmed: true,
+            ..PmOptions::default()
+        };
+        let runner = FakeRunner::default();
+        install_plugin_dependencies(&profile, "p", &dir, &options, &runner).unwrap();
+        let report = doctor_pm(&profile, &options);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.owners, 1);
+        assert_eq!(report.lock_owners, 1);
+        assert!(report.state_present && report.lock_present);
+
+        let temp_file = pm_root(&profile).join(".state.99.1.tmp");
+        fs::write(&temp_file, "partial").unwrap();
+        let report = doctor_pm(&profile, &options);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "stale_temp_file"),
+            "{report:?}"
+        );
+        let denied = PmOptions {
+            confirmed: false,
+            ..options.clone()
+        };
+        assert!(matches!(
+            gc_pm(&profile, &denied).unwrap_err(),
+            PmError::ConfirmationRequired(_)
+        ));
+        let gc = gc_pm(&profile, &options).unwrap();
+        assert_eq!(gc.removed_temp_files, vec![temp_file.clone()]);
+        assert!(!temp_file.exists());
+        assert_eq!(gc.owners, 1);
+
+        // Tamper with the lock and state hash so doctor reports both failures.
+        let mut lock = read_pm_lock(&profile).unwrap();
+        lock.owners.get_mut("p").unwrap().requirements = vec!["tampered>=1".to_owned()];
+        write_lock(&profile, &lock).unwrap();
+        let mut state = read_state(&profile).unwrap();
+        state.owners.get_mut("p").unwrap().requirements_hash = "bad".to_owned();
+        let encoded = serde_json::to_vec_pretty(&state).unwrap();
+        fs::write(pm_state_path(&profile), encoded).unwrap();
+        let report = doctor_pm(&profile, &options);
+        assert!(!report.ok);
+        let codes: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect();
+        assert!(codes.contains(&"owner_hash_mismatch"), "{codes:?}");
+        assert!(codes.contains(&"lock_state_mismatch"), "{codes:?}");
+
+        fs::remove_file(pm_lock_path(&profile)).unwrap();
+        let report = doctor_pm(&profile, &options);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "lock_missing"),
+            "{report:?}"
         );
     }
 

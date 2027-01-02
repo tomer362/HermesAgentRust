@@ -18,6 +18,9 @@ pub struct ReasoningDisplayConfig {
     /// `display.reasoning_full` (default `false`): show all reasoning lines
     /// instead of the clamped preview.
     pub reasoning_full: bool,
+    /// `display.show_commentary` (default `true`): Codex Responses commentary is
+    /// delivered as interim assistant text when true, else stays on the reasoning channel.
+    pub show_commentary: bool,
     platform_show_reasoning: BTreeMap<String, bool>,
 }
 
@@ -26,6 +29,7 @@ impl Default for ReasoningDisplayConfig {
         Self {
             show_reasoning: true,
             reasoning_full: false,
+            show_commentary: true,
             platform_show_reasoning: BTreeMap::new(),
         }
     }
@@ -76,6 +80,9 @@ pub(crate) fn parse(root: &Yaml<'_>) -> ReasoningDisplayConfig {
     if let Some(value) = field(display, "reasoning_full").and_then(truthy) {
         config.reasoning_full = value;
     }
+    if let Some(value) = field(display, "show_commentary").and_then(truthy) {
+        config.show_commentary = value;
+    }
     if let Some(platforms) = field(display, "platforms").and_then(Yaml::as_mapping) {
         for (key, value) in platforms {
             let Some(platform) = key_text(key) else {
@@ -107,13 +114,15 @@ mod tests {
         let default = ReasoningDisplayConfig::default();
         assert!(default.show_reasoning);
         assert!(!default.reasoning_full);
+        assert!(default.show_commentary);
         assert!(default.show_for_platform(Some("cli")));
 
         let parsed = parse_doc(
-            "display:\n  show_reasoning: false\n  reasoning_full: true\n  platforms:\n    cli:\n      show_reasoning: true\n    telegram:\n      show_reasoning: \"off\"\n",
+            "display:\n  show_reasoning: false\n  reasoning_full: true\n  show_commentary: false\n  platforms:\n    cli:\n      show_reasoning: true\n    telegram:\n      show_reasoning: \"off\"\n",
         );
         assert!(!parsed.show_reasoning);
         assert!(parsed.reasoning_full);
+        assert!(!parsed.show_commentary);
         assert!(parsed.show_for_platform(Some("cli")));
         assert!(!parsed.show_for_platform(Some("telegram")));
         assert!(!parsed.show_for_platform(Some("api_server")));

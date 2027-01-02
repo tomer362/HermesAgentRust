@@ -65,6 +65,7 @@ pub mod cli_ops;
 pub mod commands;
 pub mod completion;
 pub mod connectors;
+pub mod connectors_portal;
 pub mod cron;
 pub mod delegation_handoff;
 pub mod diagnostics;
@@ -119,7 +120,8 @@ pub use backend::{
 pub use billing::BillingBackend;
 pub use browser::BrowserController;
 pub use cli_ops::{CliExecError, CliExecutor, CliOutput};
-pub use connectors::ConnectorRegistry;
+pub use connectors::{ConnectorRegistry, UnavailableConnectorRegistry};
+pub use connectors_portal::PortalConnectorRegistry;
 pub use diagnostics::DiagnosticsBackend;
 pub use display::DisplayBackend;
 pub use free_tier::{FreeTierBackend, FreeTierFailure};

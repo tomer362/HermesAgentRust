@@ -470,6 +470,116 @@ async fn fake_relay() -> (FakeRelay, String) {
 }
 
 #[tokio::test]
+async fn buzz_attachment_fetch_pins_dns_at_connect_time_and_blocks_rebinding() {
+    use crate::media::FetchPolicy;
+    use hermes_tools::web::safety::DnsLookup;
+    use sha2::{Digest, Sha256};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_server() -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<Vec<u8>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buffer = vec![0u8; 2048];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = buffer[..read].to_vec();
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 16\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n01234567",
+                )
+                .await;
+            request
+        });
+        (address, accepted, handle)
+    }
+
+    fn attachment_metadata(port: u16, body: &[u8]) -> Value {
+        let digest = Sha256::digest(body);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        json!({
+            "url": format!("http://pinned.test:{port}/attachment.png"),
+            "sha256": hex,
+            "size": body.len(),
+            "filename": "attachment.png",
+            "mime_type": "image/png"
+        })
+    }
+
+    let body = b"\x89PNG\r\n\x1a\n01234567";
+    let profile = tempfile::tempdir().unwrap();
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = write_script(script_dir.path(), "exit 0\n");
+
+    // Rejection: the allowed host resolves to loopback and is refused before connect.
+    let (address, accepted, handle) = spawn_server().await;
+    let config = BuzzConfig {
+        relay_url: "https://relay.test".to_owned(),
+        private_key: TEST_PRIVATE_KEY.to_owned(),
+        cli_path: script.clone(),
+        attachment_hosts: vec![format!("pinned.test:{}", address.port())],
+        profile_root: Some(profile.path().to_path_buf()),
+        ..BuzzConfig::default()
+    };
+    let lookup: DnsLookup =
+        Arc::new(move |_host: &str| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+    let platform = BuzzPlatform::new(config, None)
+        .unwrap()
+        .with_download_policy(FetchPolicy {
+            allow_private: false,
+            dns_lookup: Some(lookup),
+            ..FetchPolicy::default()
+        });
+    let metadata = attachment_metadata(address.port(), body);
+    assert!(platform.download_attachment(&metadata).await.is_none());
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    handle.abort();
+
+    // Control: explicit allow_private dials the vetted loopback answer with the original Host.
+    let (address, accepted, handle) = spawn_server().await;
+    let config = BuzzConfig {
+        relay_url: "https://relay.test".to_owned(),
+        private_key: TEST_PRIVATE_KEY.to_owned(),
+        cli_path: script,
+        attachment_hosts: vec![format!("pinned.test:{}", address.port())],
+        profile_root: Some(profile.path().to_path_buf()),
+        ..BuzzConfig::default()
+    };
+    let lookup: DnsLookup =
+        Arc::new(move |_host: &str| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+    let platform = BuzzPlatform::new(config, None)
+        .unwrap()
+        .with_download_policy(FetchPolicy {
+            allow_private: true,
+            dns_lookup: Some(lookup),
+            ..FetchPolicy::default()
+        });
+    let metadata = attachment_metadata(address.port(), body);
+    let attachment = platform
+        .download_attachment(&metadata)
+        .await
+        .expect("pinned loopback answer is dialed and cached");
+    assert_eq!(attachment.kind, MessageType::Photo);
+    assert!(Path::new(&attachment.location).is_file());
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    let request = handle.await.unwrap();
+    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    assert!(
+        request.contains(&format!("host: pinned.test:{}", address.port())),
+        "{request}"
+    );
+}
+
+#[tokio::test]
 async fn websocket_nip42_auth_subscribes_and_dispatches_events() {
     let dir = tempfile::tempdir().unwrap();
     let self_pubkey = nostr::public_key_hex(TEST_PRIVATE_KEY).unwrap();
