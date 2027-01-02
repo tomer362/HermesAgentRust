@@ -181,6 +181,9 @@ pub struct CatalogDiagnostic {
 pub struct CatalogError {
     pub message: String,
     pub future_manifest: bool,
+    /// Closed failure-class name for install diagnostics (upstream
+    /// `shared_metrics_contract.EXTENSION_MCP_FAILURE_CLASSES`).
+    pub failure_class: String,
 }
 
 impl CatalogError {
@@ -188,6 +191,7 @@ impl CatalogError {
         Self {
             message: message.into(),
             future_manifest: false,
+            failure_class: "config_invalid".to_owned(),
         }
     }
 
@@ -195,6 +199,19 @@ impl CatalogError {
         Self {
             message: message.into(),
             future_manifest: true,
+            failure_class: "config_invalid".to_owned(),
+        }
+    }
+
+    /// Manifest/install error carrying a specific failure class and default message shape.
+    pub fn with_failure_class(
+        message: impl Into<String>,
+        failure_class: impl Into<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            future_manifest: false,
+            failure_class: failure_class.into(),
         }
     }
 }
@@ -948,7 +965,22 @@ fn expand_install_dir(value: &str, install_dir: Option<&Path>) -> Result<String,
             "manifest references {VAR} but no install block exists"
         )));
     };
-    Ok(value.replace(VAR, &install_dir.to_string_lossy()))
+    let base = install_dir.to_string_lossy();
+    if let Some(rest) = value.strip_prefix(VAR) {
+        if rest.is_empty() {
+            return Ok(base.into_owned());
+        }
+        let separator = rest.chars().next().filter(|ch| *ch == '/' || *ch == '\\');
+        let rest = separator.map_or(rest, |_| &rest[1..]);
+        if separator.is_some() {
+            if base.contains('\\') {
+                return Ok(format!("{base}\\{}", rest.replace('/', "\\")));
+            }
+            return Ok(format!("{base}/{}", rest.replace('\\', "/")));
+        }
+        return Ok(format!("{base}{rest}"));
+    }
+    Ok(value.replace(VAR, &base))
 }
 
 /// Translate a catalog manifest into the `mcp_servers.<name>` config block.

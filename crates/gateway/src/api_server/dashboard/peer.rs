@@ -300,13 +300,10 @@ pub(super) fn authenticate_peer_pass(
     headers: &HeaderMap,
 ) -> PeerAuthOutcome {
     let providers: Vec<Arc<dyn super::DashboardTokenProvider>> = state
-        .token_providers
+        .auth_providers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|provider| provider.supports_peer_pass())
-        .cloned()
-        .collect();
+        .list_peer_pass_providers(None);
     if providers.is_empty() {
         return PeerAuthOutcome::NoProviders;
     }

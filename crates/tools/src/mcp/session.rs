@@ -388,11 +388,14 @@ fn connection_options(
         blob_cache: Some(Arc::new(super::blob_cache::FileBlobCache::new(
             profile.to_path_buf(),
         ))),
-        response_cache: Some(Arc::new(super::response_cache::FileResponseCache::new(
-            profile.to_path_buf(),
-        ))),
         ..ClientOptions::default()
     };
+    if server.response_cache {
+        options.response_cache = Some(Arc::new(super::response_cache::FileResponseCache::new(
+            profile.to_path_buf(),
+            super::response_cache::ResponseCacheConfig::default(),
+        )));
+    }
     if server.sampling.enabled {
         options.sampling = Some(Arc::new(SessionSamplingHandler::new(
             name.to_owned(),

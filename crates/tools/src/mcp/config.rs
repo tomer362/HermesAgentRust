@@ -152,6 +152,8 @@ pub struct ServerConfig {
     pub events_enabled: bool,
     /// Generated resource subscription utilities (`resource_subscriptions: true`, opt-in).
     pub resource_subscriptions: bool,
+    /// Prompt/resource response cache (`response_cache: true`, opt-in; bounded TTL).
+    pub response_cache: bool,
     /// `lazy: true` registers the cached schema manifest without connecting; the first call
     /// connects on demand (upstream `tools/mcp/discovery.py::_resolve_server_lazy`).
     pub lazy: bool,
@@ -199,6 +201,7 @@ impl ServerConfig {
             prompts_enabled: true,
             events_enabled: false,
             resource_subscriptions: false,
+            response_cache: false,
             lazy: false,
             trust: TrustTier::Full,
             transport: None,
@@ -432,6 +435,7 @@ fn parse_server(
     let (resources_enabled, prompts_enabled) = parse_utility_flags(map.get("tools"));
     let events_enabled = boolish(map.get("events"), false);
     let resource_subscriptions = boolish(map.get("resource_subscriptions"), false);
+    let response_cache = boolish(map.get("response_cache"), false);
     let lazy = boolish(map.get("lazy"), false);
     let trust = TrustTier::parse(map.get("trust"));
     let transport = text("transport")
@@ -475,6 +479,7 @@ fn parse_server(
         prompts_enabled,
         events_enabled,
         resource_subscriptions,
+        response_cache,
         lazy,
         trust,
         transport,

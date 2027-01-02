@@ -17,6 +17,7 @@
 //! without real helper binaries, network access or sleeps.
 
 pub mod bitwarden;
+pub mod bws_install;
 pub mod cache;
 pub mod command;
 pub mod lifecycle;
@@ -1005,6 +1006,190 @@ pub fn hydrate_profile_secret_sources(root: &Path) -> Hydration {
     hydrate_with_registry(root, &SecretSourceRegistry::builtin(), now, None)
 }
 
+/// Source name that supplied `env_var` for one profile (metadata only; `None` for `.env`/shell).
+pub fn applied_source_for(root: &Path, env_var: &str) -> Option<String> {
+    lifecycle::source_for_name(root, env_var)
+}
+
+/// `" (from Bitwarden)"`-style suffix for an applied variable (upstream
+/// `format_secret_source_suffix`); empty for `.env`/shell keys.
+pub fn format_secret_source_suffix(
+    root: &Path,
+    env_var: &str,
+    registry: &SecretSourceRegistry,
+) -> String {
+    let Some(source) = applied_source_for(root, env_var) else {
+        return String::new();
+    };
+    if source == "bitwarden" {
+        return " (from Bitwarden)".to_owned();
+    }
+    if let Some(registered) = registry.get(&source) {
+        let label = registered.label();
+        if !label.trim().is_empty() {
+            return format!(" (from {label})");
+        }
+    }
+    format!(" (from {source})")
+}
+
+/// Value-free startup status lines for one apply pass (upstream env_loader status output):
+/// per-source applied counts, errors, remediation hints, warnings and cross-source conflicts.
+pub fn format_startup_report(
+    report: &ApplyReport,
+    secrets_cfg: &Value,
+    registry: &SecretSourceRegistry,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for source in &report.sources {
+        if !source.applied.is_empty() {
+            lines.push(format!(
+                "  {}: applied {} secret{}",
+                source.label,
+                source.applied.len(),
+                if source.applied.len() == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(error) = &source.result.error {
+            lines.push(format!("  {}: {}", source.label, error));
+            if let Some(registered) = registry.get(&source.name) {
+                let cfg = section(secrets_cfg, &source.name);
+                let hint = registered.remediation(source.result.error_kind, cfg);
+                if !hint.is_empty() {
+                    lines.push(format!("  {}: \u{2192} {}", source.label, hint));
+                }
+            }
+        }
+        for warning in &source.result.warnings {
+            lines.push(format!("  {}: {}", source.label, warning));
+        }
+    }
+    for conflict in &report.conflicts {
+        lines.push(format!("  Secret sources: {conflict}"));
+    }
+    lines
+}
+
+/// Value-free per-profile hydration summary (never carries applied values).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileHydrationSummary {
+    pub root: PathBuf,
+    pub applied_names: Vec<String>,
+    pub delta: HydrationDelta,
+    pub status_lines: Vec<String>,
+}
+
+/// Outcome of hydrating/reconciling the served profile plus its sibling profiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileTreeHydration {
+    pub profiles: Vec<ProfileHydrationSummary>,
+    pub revoked_profiles: Vec<PathBuf>,
+    pub revoked_names: Vec<String>,
+}
+
+const MAX_TREE_PROFILES: usize = 256;
+
+fn profiles_dir_for(profile_root: &Path) -> Option<PathBuf> {
+    let parent = profile_root.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) == Some("profiles") {
+        return Some(parent.to_path_buf());
+    }
+    if profile_root.file_name().and_then(|name| name.to_str()) == Some("profiles") {
+        return Some(profile_root.to_path_buf());
+    }
+    let nested = profile_root.join("profiles");
+    nested.is_dir().then_some(nested)
+}
+
+fn collect_tree_profile_roots(profile_root: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![profile_root.to_path_buf()];
+    if let Some(profiles_dir) = profiles_dir_for(profile_root) {
+        if let Some(state_root) = profiles_dir.parent()
+            && state_root != profile_root
+            && (state_root.join("config.yaml").is_file() || state_root.join(".env").is_file())
+        {
+            roots.push(state_root.to_path_buf());
+        }
+        if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+            let mut children: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !name.starts_with('.'))
+                })
+                .collect();
+            children.sort();
+            for child in children {
+                if roots.len() >= MAX_TREE_PROFILES {
+                    break;
+                }
+                if !roots.iter().any(|existing| existing == &child) {
+                    roots.push(child);
+                }
+            }
+        }
+    }
+    roots.truncate(MAX_TREE_PROFILES);
+    roots
+}
+
+/// Hydrate/reconcile every profile served by this multiplex tree (`profile_root` plus sibling
+/// profile directories, and the default root when it is a sibling of a named served profile),
+/// revoking bookkeeping for profile directories removed from the tree. Each profile keeps its
+/// own overlay/redaction scope; values never cross profiles and are never returned here.
+pub fn reconcile_profile_tree_secret_sources(
+    profile_root: &Path,
+    registry: &SecretSourceRegistry,
+    now_unix: f64,
+) -> ProfileTreeHydration {
+    let roots = collect_tree_profile_roots(profile_root);
+    let mut outcome = ProfileTreeHydration::default();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in roots {
+        let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let secrets_cfg = secrets_section_for_profile(&root);
+        let hydration = reconcile_profile_secret_sources(&root, registry, now_unix);
+        let status_lines = format_startup_report(&hydration.report, &secrets_cfg, registry);
+        outcome.profiles.push(ProfileHydrationSummary {
+            root: key,
+            applied_names: hydration.applied_names,
+            delta: hydration.delta,
+            status_lines,
+        });
+    }
+    let profiles_dir = profiles_dir_for(profile_root)
+        .and_then(|dir| dir.canonicalize().ok())
+        .or_else(|| profiles_dir_for(profile_root));
+    if let Some(profiles_dir) = profiles_dir {
+        for tracked in lifecycle::tracked_roots() {
+            if seen.contains(&tracked) || !tracked.starts_with(&profiles_dir) {
+                continue;
+            }
+            let names = revoke_profile_secret_sources(&tracked);
+            if !names.is_empty() {
+                outcome.revoked_profiles.push(tracked);
+                outcome.revoked_names.extend(names);
+            }
+        }
+    }
+    outcome
+}
+
+/// Convenience wrapper using the bundled registry and the current wall clock.
+pub fn reconcile_profile_tree_builtin(profile_root: &Path) -> ProfileTreeHydration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    reconcile_profile_tree_secret_sources(profile_root, &SecretSourceRegistry::builtin(), now)
+}
+
 /// Resolve one whole external source reference (`${bws:KEY}`, `${op:ENV}`, `${bitwarden:KEY}`,
 /// `${command:KEY}`) by fetching that source directly with the profile's configuration.
 /// Returns a safe error (never containing values) on disabled/missing/failed references.
@@ -1618,5 +1803,205 @@ mod tests {
             let report = apply_all(&cfg, Path::new("/tmp/p"), &mut env, &registry, 1.0);
             assert!(report.sources.is_empty() || report.provenance.is_empty());
         }
+    }
+
+    #[test]
+    fn startup_report_and_source_suffix_format_provenance_without_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".env"), "").unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "secrets:\n  bitwarden:\n    enabled: true\n",
+        )
+        .unwrap();
+        let mut registry = SecretSourceRegistry::new();
+        registry
+            .register(source(
+                "bitwarden",
+                SourceShape::Bulk,
+                &[("ANTHROPIC_API_KEY", "sk-ant-opaque-value-12345")],
+            ))
+            .unwrap();
+        let hydration = reconcile_profile_secret_sources(root, &registry, 10.0);
+        assert_eq!(
+            applied_source_for(root, "ANTHROPIC_API_KEY").as_deref(),
+            Some("bitwarden")
+        );
+        assert_eq!(
+            format_secret_source_suffix(root, "ANTHROPIC_API_KEY", &registry),
+            " (from Bitwarden)"
+        );
+        assert_eq!(
+            format_secret_source_suffix(root, "GITHUB_TOKEN", &registry),
+            ""
+        );
+        let lines = format_startup_report(
+            &hydration.report,
+            &secrets_section_for_profile(root),
+            &registry,
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "  bitwarden: applied 1 secret"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.join("\n").contains("sk-ant-opaque-value-12345"),
+            "{lines:?}"
+        );
+
+        // Failure lines include remediation hints and conflicts without any secret value.
+        let report = ApplyReport {
+            sources: vec![
+                SourceReport {
+                    name: "bitwarden".to_owned(),
+                    label: "Bitwarden Secrets Manager".to_owned(),
+                    result: FetchResult {
+                        error: Some("token rejected".to_owned()),
+                        error_kind: Some(ErrorKind::AuthFailed),
+                        warnings: vec!["one warning".to_owned()],
+                        ..FetchResult::default()
+                    },
+                    applied: Vec::new(),
+                    skipped_existing: Vec::new(),
+                    skipped_claimed: Vec::new(),
+                    skipped_protected: Vec::new(),
+                    skipped_invalid: Vec::new(),
+                },
+                SourceReport {
+                    name: "mapped".to_owned(),
+                    label: "Mapped".to_owned(),
+                    result: FetchResult::default(),
+                    applied: vec!["KEY".to_owned()],
+                    skipped_existing: Vec::new(),
+                    skipped_claimed: Vec::new(),
+                    skipped_protected: Vec::new(),
+                    skipped_invalid: Vec::new(),
+                },
+            ],
+            provenance: BTreeMap::new(),
+            conflicts: vec!["KEY: kept value from alpha; beta also supplies it".to_owned()],
+        };
+        let lines =
+            format_startup_report(&report, &json!({"bitwarden": {"enabled": true}}), &registry);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Bitwarden Secrets Manager: token rejected"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Bitwarden Secrets Manager: \u{2192} Credentials rejected \u{2014} run `hermes secrets bitwarden setup`"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Bitwarden Secrets Manager: one warning"),
+            "{text}"
+        );
+        assert!(text.contains("  Mapped: applied 1 secret"), "{text}");
+        assert!(
+            text.contains("Secret sources: KEY: kept value from alpha"),
+            "{text}"
+        );
+        revoke_profile_secret_sources(root);
+        crate::vault::clear_secret_values_for(&root.canonicalize().unwrap().to_string_lossy());
+    }
+
+    #[test]
+    fn profile_tree_reconciliation_isolates_siblings_and_revokes_removed_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let served = state.join("profiles/served");
+        let sibling = state.join("profiles/sibling");
+        let disabled = state.join("profiles/disabled");
+        let removed = state.join("profiles/removed");
+        for dir in [&served, &sibling, &disabled, &removed] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".env"), "").unwrap();
+            std::fs::write(
+                dir.join("config.yaml"),
+                "secrets:\n  alpha:\n    enabled: true\n",
+            )
+            .unwrap();
+        }
+        let mut registry = SecretSourceRegistry::new();
+        registry
+            .register(source(
+                "alpha",
+                SourceShape::Mapped,
+                &[("ALPHA_API_KEY", "alpha-tree-secret-value")],
+            ))
+            .unwrap();
+        let removed_root = removed.canonicalize().unwrap();
+        let removed_scope = removed_root.to_string_lossy().into_owned();
+        let tree = reconcile_profile_tree_secret_sources(&served, &registry, 10.0);
+        assert_eq!(tree.profiles.len(), 4);
+        assert!(tree.revoked_profiles.is_empty());
+        for dir in [&served, &sibling, &disabled, &removed] {
+            assert_eq!(
+                lookup_applied_secret(dir, "ALPHA_API_KEY").as_deref(),
+                Some("alpha-tree-secret-value")
+            );
+            assert_eq!(
+                applied_source_for(dir, "ALPHA_API_KEY").as_deref(),
+                Some("alpha")
+            );
+            let scope = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+            assert!(
+                crate::vault::secret_source_values_for(&scope)
+                    .contains(&"alpha-tree-secret-value".to_owned())
+            );
+            assert!(
+                tree.profiles
+                    .iter()
+                    .find(|profile| profile.root == dir.canonicalize().unwrap())
+                    .unwrap()
+                    .status_lines
+                    .iter()
+                    .any(|line| line == "  alpha: applied 1 secret")
+            );
+        }
+        // Disable one sibling and remove another; the next reconciliation revokes both without
+        // touching the remaining served/sibling profiles.
+        std::fs::write(
+            disabled.join("config.yaml"),
+            "secrets:\n  alpha:\n    enabled: false\n",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&removed).unwrap();
+        let tree = reconcile_profile_tree_secret_sources(&served, &registry, 20.0);
+        assert_eq!(tree.profiles.len(), 3);
+        let disabled_summary = tree
+            .profiles
+            .iter()
+            .find(|profile| profile.root == disabled.canonicalize().unwrap())
+            .unwrap();
+        assert_eq!(
+            disabled_summary.delta.revoked,
+            vec!["ALPHA_API_KEY".to_owned()]
+        );
+        assert_eq!(lookup_applied_secret(&disabled, "ALPHA_API_KEY"), None);
+        assert!(hydration_snapshot(&disabled).is_none());
+        assert_eq!(tree.revoked_profiles, vec![removed_root]);
+        assert_eq!(tree.revoked_names, vec!["ALPHA_API_KEY".to_owned()]);
+        assert_eq!(lookup_applied_secret(&removed, "ALPHA_API_KEY"), None);
+        assert!(crate::vault::secret_source_values_for(&removed_scope).is_empty());
+        assert_eq!(
+            lookup_applied_secret(&served, "ALPHA_API_KEY").as_deref(),
+            Some("alpha-tree-secret-value")
+        );
+        assert_eq!(
+            lookup_applied_secret(&sibling, "ALPHA_API_KEY").as_deref(),
+            Some("alpha-tree-secret-value")
+        );
+
+        for dir in [&served, &sibling, &disabled] {
+            revoke_profile_secret_sources(dir);
+            crate::vault::clear_secret_values_for(&dir.canonicalize().unwrap().to_string_lossy());
+        }
+        crate::vault::clear_secret_values_for(&removed_scope);
     }
 }

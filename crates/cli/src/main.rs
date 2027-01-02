@@ -106,6 +106,7 @@ mod release_r2;
 mod release_verify;
 mod release_waiver;
 mod save_transcript;
+mod secret_prompt;
 mod secrets_cmd;
 mod security_cmd;
 mod send_cmd;

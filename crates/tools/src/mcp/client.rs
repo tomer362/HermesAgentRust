@@ -22,7 +22,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::blob_cache::McpBlobCache;
-use super::cache::config_fingerprint;
 use super::config::{LifecycleConfig, ServerConfig};
 use super::content::{
     CallToolResult, render_resource_blob, sanitize_error, tool_error_json, truncate_mcp_text_result,
@@ -73,10 +72,8 @@ pub struct ClientOptions {
     pub call_context: Option<Arc<CallContextSlot>>,
     /// Optional cache for MCP image/audio/resource binary blobs.
     pub blob_cache: Option<Arc<dyn McpBlobCache>>,
-    /// Optional profile-scoped response cache for `resources/read` and `prompts/get`.
+    /// Optional bounded TTL cache for resource/prompt text responses.
     pub response_cache: Option<Arc<dyn super::response_cache::McpResponseCache>>,
-    /// TTL applied to new response cache entries (default 60s).
-    pub response_cache_ttl: Option<Duration>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -1541,6 +1538,9 @@ impl McpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(uri.to_owned());
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_resource(uri);
+        }
         Ok(())
     }
 
@@ -1572,6 +1572,9 @@ impl McpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(uri);
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_resource(uri);
+        }
         Ok(())
     }
 
@@ -2408,60 +2411,6 @@ impl McpClient {
         Ok(raw.iter().filter_map(ListedResource::from_json).collect())
     }
 
-    fn response_cache_profile_ready(&self) -> bool {
-        self.options.response_cache.is_some() && self.config.hermes_home.is_some()
-    }
-
-    fn cached_response(
-        &self,
-        kind: super::response_cache::ResponseCacheKind,
-        key: &str,
-    ) -> Option<Value> {
-        let cache = self.options.response_cache.as_deref()?;
-        if !self.response_cache_profile_ready() {
-            return None;
-        }
-        let fingerprint = config_fingerprint(&self.config);
-        cache.get(
-            kind,
-            &self.server_name,
-            key,
-            &fingerprint,
-            super::oauth::now_unix(),
-        )
-    }
-
-    fn store_cached_response(
-        &self,
-        kind: super::response_cache::ResponseCacheKind,
-        key: &str,
-        value: &Value,
-    ) {
-        let Some(cache) = self.options.response_cache.as_deref() else {
-            return;
-        };
-        if !self.response_cache_profile_ready() {
-            return;
-        }
-        let fingerprint = config_fingerprint(&self.config);
-        let ttl = self
-            .options
-            .response_cache_ttl
-            .unwrap_or(Duration::from_secs_f64(
-                super::response_cache::DEFAULT_RESPONSE_CACHE_TTL_SECS,
-            ))
-            .as_secs_f64();
-        let _ = cache.put(
-            kind,
-            &self.server_name,
-            key,
-            value,
-            &fingerprint,
-            super::oauth::now_unix(),
-            ttl,
-        );
-    }
-
     /// Read one resource by exact URI.
     pub async fn read_resource(&self, uri: &str) -> Result<ResourceReadResult, McpError> {
         if !self.ensure_initialized()?.advertises_resources() {
@@ -2471,10 +2420,14 @@ impl McpClient {
                 data: None,
             });
         }
-        if let Some(value) =
-            self.cached_response(super::response_cache::ResponseCacheKind::Resource, uri)
+        if let Some(cached) = self
+            .options
+            .response_cache
+            .as_deref()
+            .and_then(|cache| cache.get_resource(&self.server_name, uri))
+            .filter(|value| value.is_object())
         {
-            return Ok(ResourceReadResult::from_json(&value));
+            return Ok(ResourceReadResult::from_json(&cached));
         }
         let timeout = self.tool_timeout;
         let result = self
@@ -2485,13 +2438,10 @@ impl McpClient {
                 "resources/read result was not a JSON object".to_owned(),
             ));
         }
-        let parsed = ResourceReadResult::from_json(&result);
-        self.store_cached_response(
-            super::response_cache::ResponseCacheKind::Resource,
-            uri,
-            &json!({"contents": parsed.contents}),
-        );
-        Ok(parsed)
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.put_resource(&self.server_name, uri, result.clone());
+        }
+        Ok(ResourceReadResult::from_json(&result))
     }
 
     /// Drain every page of `prompts/list` when the server advertises `prompts`.
@@ -2525,11 +2475,14 @@ impl McpClient {
                 "get_prompt arguments must be an object".to_owned(),
             ));
         };
-        let cache_key = serde_json::to_string(&(name, &arguments)).unwrap_or_default();
-        if let Some(value) =
-            self.cached_response(super::response_cache::ResponseCacheKind::Prompt, &cache_key)
+        if let Some(cached) = self
+            .options
+            .response_cache
+            .as_deref()
+            .and_then(|cache| cache.get_prompt(&self.server_name, name, &arguments))
+            .filter(|value| value.is_object())
         {
-            return Ok(PromptGetResult::from_json(&value));
+            return Ok(PromptGetResult::from_json(&cached));
         }
         let timeout = self.tool_timeout;
         let result = self
@@ -2544,13 +2497,10 @@ impl McpClient {
                 "prompts/get result was not a JSON object".to_owned(),
             ));
         }
-        let parsed = PromptGetResult::from_json(&result);
-        self.store_cached_response(
-            super::response_cache::ResponseCacheKind::Prompt,
-            &cache_key,
-            &json!({"description": parsed.description, "messages": parsed.messages}),
-        );
-        Ok(parsed)
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.put_prompt(&self.server_name, name, &arguments, result.clone());
+        }
+        Ok(PromptGetResult::from_json(&result))
     }
 
     async fn call_utility(
@@ -2734,6 +2684,9 @@ impl McpClient {
             &self.closed,
             McpError::Closed("client shut down".to_owned()),
         );
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_all();
+        }
     }
 }
 

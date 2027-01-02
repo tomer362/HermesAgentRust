@@ -1,359 +1,380 @@
-//! Durable MCP prompt/resource response cache with TTL, fingerprint invalidation and a
-//! cross-process write lock.
+//! Bounded prompt/resource text response cache for MCP utility calls.
 //!
-//! The schema cache holds tool definitions for lazy startup; prompt/resource *responses* are a
-//! separate read cache. Entries are keyed by `(kind, server, key)` and checked against the
-//! connection config fingerprint and an absolute expiry. Notifications invalidate the matching
-//! kind/key (`resources/list_changed`, `prompts/list_changed`, `resources/updated`). The default
-//! file store writes one bounded `0600` JSON file under `<profile>/cache/` using an atomic rename
-//! and a `create_new` lock file with stale-lock reclaim.
+//! `read_resource` and `get_prompt` results are pure reads, so an opt-in
+//! `mcp_servers.<name>.response_cache: true` connection caches successful result JSON behind an
+//! injectable [`McpResponseCache`] seam. The default [`MemoryResponseCache`] bounds entries,
+//! per-value size and TTL with an injectable clock; notifications
+//! (`notifications/resources/list_changed`, `notifications/resources/updated`,
+//! `notifications/prompts/list_changed`), subscriptions and transport shutdown invalidate the
+//! affected entries.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-use super::client::McpNotification;
+use sha2::{Digest, Sha256};
 
 pub const RESPONSE_CACHE_FILENAME: &str = "mcp_response_cache.json";
 pub const RESPONSE_CACHE_LOCK_FILENAME: &str = "mcp_response_cache.lock";
+
 pub const DEFAULT_RESPONSE_CACHE_TTL_SECS: f64 = 60.0;
-pub const MAX_RESPONSE_CACHE_ENTRIES: usize = 512;
-const MAX_SERVER_NAME_CHARS: usize = 256;
-const MAX_KEY_CHARS: usize = 8192;
-const MAX_VALUE_CHARS: usize = 512 * 1024;
-const DEFAULT_LOCK_STALE_SECS: f64 = 30.0;
+pub const DEFAULT_RESPONSE_CACHE_MAX_ENTRIES: usize = 64;
+pub const DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS: usize = 128 * 1024;
 
-/// Which MCP read surface a cached response belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseCacheKind {
-    Resource,
-    Prompt,
+/// Bounded cache policy. Non-finite/negative values disable the cache safely.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResponseCacheConfig {
+    pub ttl_secs: f64,
+    pub max_entries: usize,
+    pub max_value_chars: usize,
 }
 
-impl ResponseCacheKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Resource => "resource",
-            Self::Prompt => "prompt",
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: DEFAULT_RESPONSE_CACHE_TTL_SECS,
+            max_entries: DEFAULT_RESPONSE_CACHE_MAX_ENTRIES,
+            max_value_chars: DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS,
         }
     }
 }
 
-/// One persisted cached response.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ResponseCacheEntry {
-    pub kind: ResponseCacheKind,
-    pub server: String,
-    pub key: String,
-    pub fingerprint: String,
-    pub value: Value,
-    pub written_at: f64,
-    pub expires_at: f64,
-}
-
-impl ResponseCacheEntry {
-    pub fn validate(&self) -> Result<(), String> {
-        validate_scope(&self.server, &self.key, &self.fingerprint)?;
-        if !self.written_at.is_finite() || self.written_at < 0.0 {
-            return Err("written_at must be a finite timestamp".to_owned());
-        }
-        if !self.expires_at.is_finite() || self.expires_at <= self.written_at {
-            return Err("expires_at must be after written_at".to_owned());
-        }
-        validate_value(&self.value)?;
-        Ok(())
-    }
-
-    pub fn is_live(&self, now: f64) -> bool {
-        self.expires_at > now
-    }
-
-    fn slot(&self) -> (ResponseCacheKind, String, String) {
-        (self.kind, self.server.clone(), self.key.clone())
+impl ResponseCacheConfig {
+    fn enabled(&self) -> bool {
+        self.ttl_secs.is_finite()
+            && self.ttl_secs > 0.0
+            && self.max_entries > 0
+            && self.max_value_chars > 0
     }
 }
 
-fn validate_scope(server: &str, key: &str, fingerprint: &str) -> Result<(), String> {
-    let server = server.trim();
-    if server.is_empty()
-        || server.chars().count() > MAX_SERVER_NAME_CHARS
-        || server.chars().any(char::is_control)
-    {
-        return Err("server name is empty or invalid".to_owned());
-    }
-    let key = key.trim();
-    if key.is_empty() || key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control) {
-        return Err("cache key is empty or invalid".to_owned());
-    }
-    if fingerprint.is_empty()
-        || fingerprint.chars().count() > 128
-        || fingerprint.chars().any(char::is_control)
-    {
-        return Err("cache fingerprint is empty or invalid".to_owned());
-    }
-    Ok(())
+/// Injectable wall clock returning unix seconds (fake clocks make TTL tests deterministic).
+pub type ResponseCacheClock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+fn system_clock() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
-fn validate_value(value: &Value) -> Result<(), String> {
-    let encoded = serde_json::to_string(value).map_err(|error| error.to_string())?;
-    if encoded.chars().count() > MAX_VALUE_CHARS {
-        return Err("cached response exceeds the size bound".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_ttl(now: f64, ttl_secs: f64) -> Result<(), String> {
-    if !now.is_finite() || now < 0.0 {
-        return Err("cache timestamp must be finite".to_owned());
-    }
-    if !ttl_secs.is_finite() || ttl_secs < 0.0 {
-        return Err("cache ttl must be a finite non-negative number".to_owned());
-    }
-    Ok(())
-}
-
-/// Injectable response-cache seam. Implementations are scoped to one profile.
+/// Injectable cache seam used by [`super::client::McpClient`].
 pub trait McpResponseCache: Send + Sync {
-    fn get(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        fingerprint: &str,
-        now: f64,
-    ) -> Option<Value>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn put(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        value: &Value,
-        fingerprint: &str,
-        now: f64,
-        ttl_secs: f64,
-    ) -> Result<(), String>;
-
-    fn invalidate_server(&self, server: &str) -> Result<usize, String>;
-    fn invalidate_key(&self, kind: ResponseCacheKind, key: &str) -> Result<usize, String>;
-    fn invalidate_kind(&self, kind: ResponseCacheKind) -> Result<usize, String>;
-
-    /// Invalidate cached responses for a server notification. Tool-list notifications do not
-    /// affect prompts/resources; resource/prompt list changes clear that kind, and a resource
-    /// update clears the changed URI. Failures are ignored (the cache is best-effort).
-    fn invalidate_notification(&self, notification: &McpNotification) {
-        match notification.method.as_str() {
-            "notifications/resources/list_changed" => {
-                let _ = self.invalidate_kind(ResponseCacheKind::Resource);
-            }
-            "notifications/prompts/list_changed" => {
-                let _ = self.invalidate_kind(ResponseCacheKind::Prompt);
-            }
-            "notifications/resources/updated" => {
-                if let Some(uri) = notification
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("uri"))
-                    .and_then(Value::as_str)
-                    .filter(|uri| !uri.trim().is_empty())
-                {
-                    let _ = self.invalidate_key(ResponseCacheKind::Resource, uri);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-type MemoryCacheKey = (ResponseCacheKind, String, String);
-type MemoryCacheMap = BTreeMap<MemoryCacheKey, ResponseCacheEntry>;
-
-/// Bounded in-memory response cache for tests and embedders.
-#[derive(Clone, Default)]
-pub struct MemoryResponseCache {
-    entries: Arc<Mutex<MemoryCacheMap>>,
-}
-
-impl MemoryResponseCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn entries(&self) -> Vec<ResponseCacheEntry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
-    pub fn is_empty(&self) -> bool {
+    fn get_resource(&self, server_name: &str, uri: &str) -> Option<Value>;
+    fn put_resource(&self, server_name: &str, uri: &str, result: Value);
+    fn get_prompt(&self, server_name: &str, name: &str, arguments: &Value) -> Option<Value>;
+    fn put_prompt(&self, server_name: &str, name: &str, arguments: &Value, result: Value);
+    /// Invalidate every cached resource with this exact URI (all servers).
+    fn invalidate_resource(&self, uri: &str);
+    fn invalidate_resources(&self);
+    fn invalidate_prompts(&self);
+    fn invalidate_all(&self);
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-impl McpResponseCache for MemoryResponseCache {
-    fn get(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        fingerprint: &str,
-        now: f64,
-    ) -> Option<Value> {
-        if validate_scope(server, key, fingerprint).is_err() {
-            return None;
-        }
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = (kind, server.to_owned(), key.to_owned());
-        let entry = guard.get(&slot)?;
-        if entry.fingerprint != fingerprint || !entry.is_live(now) {
-            guard.remove(&slot);
-            return None;
-        }
-        Some(entry.value.clone())
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CacheKind {
+    Resource,
+    Prompt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CacheKey {
+    kind: CacheKind,
+    server: String,
+    id: String,
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    value: Value,
+    stored_at: f64,
+    expires_at: f64,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: BTreeMap<CacheKey, CacheEntry>,
+}
+
+/// Bounded in-memory response cache with TTL and injectable clock.
+pub struct MemoryResponseCache {
+    config: ResponseCacheConfig,
+    clock: ResponseCacheClock,
+    inner: Mutex<CacheInner>,
+}
+
+impl std::fmt::Debug for MemoryResponseCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryResponseCache")
+            .field("config", &self.config)
+            .field("entries", &self.len())
+            .finish()
+    }
+}
+
+impl MemoryResponseCache {
+    pub fn new(config: ResponseCacheConfig) -> Self {
+        Self::with_clock(config, Arc::new(system_clock))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn put(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        value: &Value,
-        fingerprint: &str,
-        now: f64,
-        ttl_secs: f64,
-    ) -> Result<(), String> {
-        validate_scope(server, key, fingerprint)?;
-        validate_ttl(now, ttl_secs)?;
-        validate_value(value)?;
-        if ttl_secs == 0.0 {
-            return Ok(());
+    pub fn with_clock(config: ResponseCacheConfig, clock: ResponseCacheClock) -> Self {
+        Self {
+            config,
+            clock,
+            inner: Mutex::new(CacheInner::default()),
         }
-        let entry = ResponseCacheEntry {
-            kind,
-            server: server.to_owned(),
-            key: key.to_owned(),
-            fingerprint: fingerprint.to_owned(),
-            value: value.clone(),
-            written_at: now,
-            expires_at: now + ttl_secs,
-        };
-        let mut guard = self
-            .entries
+    }
+
+    pub fn config(&self) -> &ResponseCacheConfig {
+        &self.config
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    fn key_resource(server_name: &str, uri: &str) -> CacheKey {
+        CacheKey {
+            kind: CacheKind::Resource,
+            server: server_name.to_owned(),
+            id: uri.to_owned(),
+        }
+    }
+
+    fn key_prompt(server_name: &str, name: &str, arguments: &Value) -> CacheKey {
+        let mut canonical = String::new();
+        canonical_json(arguments, &mut canonical);
+        let digest = Sha256::digest(canonical.as_bytes());
+        let hash: String = digest
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        CacheKey {
+            kind: CacheKind::Prompt,
+            server: server_name.to_owned(),
+            id: format!("{name}:{hash}"),
+        }
+    }
+
+    fn get_key(&self, key: &CacheKey) -> Option<Value> {
+        if !self.config.enabled() {
+            return None;
+        }
+        let now = self.now();
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, existing| existing.is_live(now));
-        guard.insert(entry.slot(), entry);
-        while guard.len() > MAX_RESPONSE_CACHE_ENTRIES {
-            let oldest = guard
-                .values()
+        prune_expired(&mut inner, now);
+        inner
+            .entries
+            .get(key)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| entry.value.clone())
+    }
+
+    fn put_key(&self, key: CacheKey, value: Value) {
+        if !self.config.enabled() {
+            return;
+        }
+        let size = serde_json::to_string(&value)
+            .map(|text| text.chars().count())
+            .unwrap_or(usize::MAX);
+        if size > self.config.max_value_chars {
+            return;
+        }
+        let now = self.now();
+        let entry = CacheEntry {
+            value,
+            stored_at: now,
+            expires_at: now + self.config.ttl_secs,
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_expired(&mut inner, now);
+        inner.entries.insert(key, entry);
+        while inner.entries.len() > self.config.max_entries {
+            let oldest = inner
+                .entries
+                .iter()
                 .min_by(|left, right| {
-                    left.expires_at
-                        .total_cmp(&right.expires_at)
-                        .then_with(|| left.written_at.total_cmp(&right.written_at))
+                    left.1
+                        .stored_at
+                        .total_cmp(&right.1.stored_at)
+                        .then_with(|| left.0.cmp(right.0))
                 })
-                .map(ResponseCacheEntry::slot);
+                .map(|(key, _)| key.clone());
             match oldest {
-                Some(slot) => {
-                    guard.remove(&slot);
+                Some(oldest) => {
+                    inner.entries.remove(&oldest);
                 }
                 None => break,
             }
         }
-        Ok(())
-    }
-
-    fn invalidate_server(&self, server: &str) -> Result<usize, String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.len();
-        guard.retain(|(_, entry_server, _), _| entry_server != server);
-        Ok(before - guard.len())
-    }
-
-    fn invalidate_key(&self, kind: ResponseCacheKind, key: &str) -> Result<usize, String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.len();
-        guard.retain(|(entry_kind, _, entry_key), _| !(*entry_kind == kind && entry_key == key));
-        Ok(before - guard.len())
-    }
-
-    fn invalidate_kind(&self, kind: ResponseCacheKind) -> Result<usize, String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.len();
-        guard.retain(|(entry_kind, _, _), _| *entry_kind != kind);
-        Ok(before - guard.len())
     }
 }
 
-/// Durable per-profile response cache: `<profile>/cache/mcp_response_cache.json`.
-#[derive(Clone, Debug)]
+fn prune_expired(inner: &mut CacheInner, now: f64) {
+    inner.entries.retain(|_, entry| now < entry.expires_at);
+}
+
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                canonical_json(&map[key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        _ => out.push_str(&value.to_string()),
+    }
+}
+
+impl McpResponseCache for MemoryResponseCache {
+    fn get_resource(&self, server_name: &str, uri: &str) -> Option<Value> {
+        self.get_key(&Self::key_resource(server_name, uri))
+    }
+
+    fn put_resource(&self, server_name: &str, uri: &str, result: Value) {
+        self.put_key(Self::key_resource(server_name, uri), result);
+    }
+
+    fn get_prompt(&self, server_name: &str, name: &str, arguments: &Value) -> Option<Value> {
+        self.get_key(&Self::key_prompt(server_name, name, arguments))
+    }
+
+    fn put_prompt(&self, server_name: &str, name: &str, arguments: &Value, result: Value) {
+        self.put_key(Self::key_prompt(server_name, name, arguments), result);
+    }
+
+    fn invalidate_resource(&self, uri: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .entries
+            .retain(|key, _| !(key.kind == CacheKind::Resource && key.id == uri));
+    }
+
+    fn invalidate_resources(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .entries
+            .retain(|key, _| key.kind != CacheKind::Resource);
+    }
+
+    fn invalidate_prompts(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.retain(|key, _| key.kind != CacheKind::Prompt);
+    }
+
+    fn invalidate_all(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
+    fn len(&self) -> usize {
+        if !self.config.enabled() {
+            return 0;
+        }
+        let now = self.now();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_expired(&mut inner, now);
+        inner.entries.len()
+    }
+}
+
+/// Durable per-profile response cache backed by
+/// `<profile>/cache/mcp_response_cache.json` (`0600`, atomic writes) with a cross-process
+/// `create_new` write lock (`mcp_response_cache.lock`, stale/corrupt reclaim). Uses the same
+/// bounded TTL policy, canonical prompt keys and invalidation contract as
+/// [`MemoryResponseCache`], so cached responses survive process restarts and two processes
+/// sharing one profile do not clobber each other's writes.
 pub struct FileResponseCache {
     root: PathBuf,
+    config: ResponseCacheConfig,
+    clock: ResponseCacheClock,
     lock_stale_secs: f64,
 }
 
-impl FileResponseCache {
-    pub fn new(profile_root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: profile_root.into(),
-            lock_stale_secs: DEFAULT_LOCK_STALE_SECS,
-        }
-    }
-
-    /// Override how old a lock file timestamp must be before another writer may reclaim it.
-    pub fn with_lock_stale_secs(mut self, stale_secs: f64) -> Self {
-        self.lock_stale_secs = stale_secs.max(0.0);
-        self
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn cache_path(&self) -> PathBuf {
-        self.root.join("cache").join(RESPONSE_CACHE_FILENAME)
-    }
-
-    pub fn lock_path(&self) -> PathBuf {
-        self.root.join("cache").join(RESPONSE_CACHE_LOCK_FILENAME)
-    }
-
-    pub fn entries(&self) -> Vec<ResponseCacheEntry> {
-        load_entries(&self.cache_path())
+impl std::fmt::Debug for FileResponseCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileResponseCache")
+            .field("root", &self.root)
+            .field("config", &self.config)
+            .field("entries", &self.len())
+            .finish()
     }
 }
 
+fn kind_label(kind: CacheKind) -> &'static str {
+    match kind {
+        CacheKind::Resource => "resource",
+        CacheKind::Prompt => "prompt",
+    }
+}
+
+fn parse_kind(value: &str) -> Option<CacheKind> {
+    match value {
+        "resource" => Some(CacheKind::Resource),
+        "prompt" => Some(CacheKind::Prompt),
+        _ => None,
+    }
+}
+
+fn cache_field_ok(value: &str, max_chars: usize) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && value.chars().count() <= max_chars
+        && !value.chars().any(char::is_control)
+}
+
 #[cfg(unix)]
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
+fn ensure_private_cache_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
@@ -361,17 +382,17 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
+fn ensure_private_cache_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_private_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
-    ensure_private_dir(parent)?;
+    ensure_private_cache_dir(parent)?;
     let temp = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -393,11 +414,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_private_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
-    ensure_private_dir(parent)?;
+    ensure_private_cache_dir(parent)?;
     let temp = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -415,49 +436,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn load_entries(path: &Path) -> Vec<ResponseCacheEntry> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    value
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let entry = serde_json::from_value::<ResponseCacheEntry>(item.clone()).ok()?;
-                    entry.validate().ok()?;
-                    Some(entry)
-                })
-                .take(MAX_RESPONSE_CACHE_ENTRIES)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn save_entries(path: &Path, entries: &[ResponseCacheEntry]) -> io::Result<()> {
-    let value = json!({"version": 1, "entries": entries});
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    write_private(path, &bytes)
-}
-
-struct FileLockGuard {
+struct CacheFileLock {
     path: PathBuf,
     held: bool,
 }
 
-impl FileLockGuard {
-    fn acquire(lock_path: &Path, now: f64, stale_secs: f64) -> Result<Self, String> {
-        let parent = lock_path
-            .parent()
-            .ok_or_else(|| "response cache lock path has no parent".to_owned())?;
-        ensure_private_dir(parent).map_err(|error| error.to_string())?;
+impl CacheFileLock {
+    fn acquire(lock_path: &Path, now: f64, stale_secs: f64) -> Option<Self> {
+        if let Some(parent) = lock_path.parent() {
+            let _ = ensure_private_cache_dir(parent);
+        }
         for _ in 0..2 {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -475,7 +463,7 @@ impl FileLockGuard {
                     };
                     let _ = write!(file, "{stamp}");
                     let _ = file.sync_all();
-                    return Ok(Self {
+                    return Some(Self {
                         path: lock_path.to_path_buf(),
                         held: true,
                     });
@@ -486,26 +474,25 @@ impl FileLockGuard {
                         .and_then(|text| text.trim().parse::<f64>().ok());
                     let stale = match stamp {
                         Some(stamp) => !stamp.is_finite() || now - stamp > stale_secs,
-                        // Corrupt lock contents are treated as stale so they cannot wedge writers.
                         None => true,
                     };
                     if !stale {
-                        return Err("response cache lock is busy".to_owned());
+                        return None;
                     }
                     match fs::remove_file(lock_path) {
                         Ok(()) => continue,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.to_string()),
+                        Err(_) => return None,
                     }
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(_) => return None,
             }
         }
-        Err("response cache lock is busy".to_owned())
+        None
     }
 }
 
-impl Drop for FileLockGuard {
+impl Drop for CacheFileLock {
     fn drop(&mut self) {
         if self.held {
             self.held = false;
@@ -514,274 +501,445 @@ impl Drop for FileLockGuard {
     }
 }
 
-impl McpResponseCache for FileResponseCache {
-    fn get(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        fingerprint: &str,
-        now: f64,
-    ) -> Option<Value> {
-        if validate_scope(server, key, fingerprint).is_err() {
+impl FileResponseCache {
+    pub fn new(profile_root: impl Into<PathBuf>, config: ResponseCacheConfig) -> Self {
+        Self {
+            root: profile_root.into(),
+            config,
+            clock: Arc::new(system_clock),
+            lock_stale_secs: 30.0,
+        }
+    }
+
+    pub fn with_clock(mut self, clock: ResponseCacheClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_lock_stale_secs(mut self, stale_secs: f64) -> Self {
+        self.lock_stale_secs = stale_secs.max(0.0);
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config(&self) -> &ResponseCacheConfig {
+        &self.config
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.root.join("cache").join(RESPONSE_CACHE_FILENAME)
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.join("cache").join(RESPONSE_CACHE_LOCK_FILENAME)
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    fn load(&self) -> CacheInner {
+        let Ok(text) = fs::read_to_string(self.cache_path()) else {
+            return CacheInner::default();
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return CacheInner::default();
+        };
+        let mut inner = CacheInner::default();
+        for item in value
+            .get("entries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let Some(kind) = object
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(parse_kind)
+            else {
+                continue;
+            };
+            let Some(server) = object.get("server").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(id) = object.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !cache_field_ok(server, 256) || !cache_field_ok(id, 8192) {
+                continue;
+            }
+            let Some(value) = object.get("value").cloned() else {
+                continue;
+            };
+            let Some(stored_at) = object
+                .get("stored_at")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+            else {
+                continue;
+            };
+            let Some(expires_at) = object
+                .get("expires_at")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+            else {
+                continue;
+            };
+            if expires_at <= stored_at {
+                continue;
+            }
+            inner.entries.insert(
+                CacheKey {
+                    kind,
+                    server: server.to_owned(),
+                    id: id.to_owned(),
+                },
+                CacheEntry {
+                    value,
+                    stored_at,
+                    expires_at,
+                },
+            );
+        }
+        inner
+    }
+
+    fn save(&self, inner: &CacheInner) -> Result<(), String> {
+        let path = self.cache_path();
+        let entries: Vec<Value> = inner
+            .entries
+            .iter()
+            .map(|(key, entry)| {
+                json!({
+                    "kind": kind_label(key.kind),
+                    "server": key.server,
+                    "id": key.id,
+                    "value": entry.value,
+                    "stored_at": entry.stored_at,
+                    "expires_at": entry.expires_at,
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&json!({"version": 1, "entries": entries}))
+            .map_err(|error| error.to_string())?;
+        write_private_cache(&path, &bytes).map_err(|error| error.to_string())
+    }
+
+    fn mutate(&self, change: impl FnOnce(&mut CacheInner) -> bool) {
+        let now = self.now();
+        let Some(_lock) = CacheFileLock::acquire(&self.lock_path(), now, self.lock_stale_secs)
+        else {
+            return;
+        };
+        let mut inner = self.load();
+        if change(&mut inner) {
+            let _ = self.save(&inner);
+        }
+    }
+
+    fn get_key(&self, key: &CacheKey) -> Option<Value> {
+        if !self.config.enabled() {
             return None;
         }
-        load_entries(&self.cache_path())
-            .into_iter()
-            .find_map(|entry| {
-                (entry.kind == kind
-                    && entry.server == server
-                    && entry.key == key
-                    && entry.fingerprint == fingerprint
-                    && entry.is_live(now))
-                .then_some(entry.value)
-            })
+        let now = self.now();
+        self.load()
+            .entries
+            .get(key)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| entry.value.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn put(
-        &self,
-        kind: ResponseCacheKind,
-        server: &str,
-        key: &str,
-        value: &Value,
-        fingerprint: &str,
-        now: f64,
-        ttl_secs: f64,
-    ) -> Result<(), String> {
-        validate_scope(server, key, fingerprint)?;
-        validate_ttl(now, ttl_secs)?;
-        validate_value(value)?;
-        if ttl_secs == 0.0 {
-            return Ok(());
+    fn put_key(&self, key: CacheKey, value: Value) {
+        if !self.config.enabled() {
+            return;
         }
-        let _guard = FileLockGuard::acquire(&self.lock_path(), now, self.lock_stale_secs)?;
-        let entry = ResponseCacheEntry {
-            kind,
-            server: server.to_owned(),
-            key: key.to_owned(),
-            fingerprint: fingerprint.to_owned(),
-            value: value.clone(),
-            written_at: now,
-            expires_at: now + ttl_secs,
+        let size = serde_json::to_string(&value)
+            .map(|text| text.chars().count())
+            .unwrap_or(usize::MAX);
+        if size > self.config.max_value_chars {
+            return;
+        }
+        let now = self.now();
+        let Some(_lock) = CacheFileLock::acquire(&self.lock_path(), now, self.lock_stale_secs)
+        else {
+            return;
         };
-        let path = self.cache_path();
-        let mut entries: Vec<ResponseCacheEntry> = load_entries(&path)
-            .into_iter()
-            .filter(|existing| existing.slot() != entry.slot() && existing.is_live(now))
-            .collect();
-        entries.push(entry);
-        if entries.len() > MAX_RESPONSE_CACHE_ENTRIES {
-            entries.sort_by(|left, right| {
-                left.expires_at
-                    .total_cmp(&right.expires_at)
-                    .then_with(|| left.written_at.total_cmp(&right.written_at))
-            });
-            let overflow = entries.len() - MAX_RESPONSE_CACHE_ENTRIES;
-            entries.drain(0..overflow);
+        let mut inner = self.load();
+        prune_expired(&mut inner, now);
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                stored_at: now,
+                expires_at: now + self.config.ttl_secs,
+            },
+        );
+        while inner.entries.len() > self.config.max_entries {
+            let oldest = inner
+                .entries
+                .iter()
+                .min_by(|left, right| {
+                    left.1
+                        .stored_at
+                        .total_cmp(&right.1.stored_at)
+                        .then_with(|| left.0.cmp(right.0))
+                })
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(oldest) => {
+                    inner.entries.remove(&oldest);
+                }
+                None => break,
+            }
         }
-        save_entries(&path, &entries).map_err(|error| error.to_string())
+        let _ = self.save(&inner);
     }
 
-    fn invalidate_server(&self, server: &str) -> Result<usize, String> {
-        self.retain(|entry| entry.server != server)
-    }
-
-    fn invalidate_key(&self, kind: ResponseCacheKind, key: &str) -> Result<usize, String> {
-        self.retain(|entry| !(entry.kind == kind && entry.key == key))
-    }
-
-    fn invalidate_kind(&self, kind: ResponseCacheKind) -> Result<usize, String> {
-        self.retain(|entry| entry.kind != kind)
+    /// Invalidate every cached response for one server (for server removal/config changes).
+    pub fn invalidate_server(&self, server_name: &str) {
+        self.mutate(|inner| {
+            let before = inner.entries.len();
+            inner.entries.retain(|key, _| key.server != server_name);
+            before != inner.entries.len()
+        });
     }
 }
 
-impl FileResponseCache {
-    fn retain(&self, keep: impl Fn(&ResponseCacheEntry) -> bool) -> Result<usize, String> {
-        let _guard = FileLockGuard::acquire(
-            &self.lock_path(),
-            super::oauth::now_unix(),
-            self.lock_stale_secs,
-        )?;
-        let path = self.cache_path();
-        let entries = load_entries(&path);
-        let before = entries.len();
-        let kept: Vec<ResponseCacheEntry> =
-            entries.into_iter().filter(|entry| keep(entry)).collect();
-        let removed = before - kept.len();
-        if removed > 0 || path.exists() {
-            save_entries(&path, &kept).map_err(|error| error.to_string())?;
+impl McpResponseCache for FileResponseCache {
+    fn get_resource(&self, server_name: &str, uri: &str) -> Option<Value> {
+        self.get_key(&CacheKey {
+            kind: CacheKind::Resource,
+            server: server_name.to_owned(),
+            id: uri.to_owned(),
+        })
+    }
+
+    fn put_resource(&self, server_name: &str, uri: &str, result: Value) {
+        self.put_key(
+            CacheKey {
+                kind: CacheKind::Resource,
+                server: server_name.to_owned(),
+                id: uri.to_owned(),
+            },
+            result,
+        );
+    }
+
+    fn get_prompt(&self, server_name: &str, name: &str, arguments: &Value) -> Option<Value> {
+        self.get_key(&key_prompt_for(server_name, name, arguments))
+    }
+
+    fn put_prompt(&self, server_name: &str, name: &str, arguments: &Value, result: Value) {
+        self.put_key(key_prompt_for(server_name, name, arguments), result);
+    }
+
+    fn invalidate_resource(&self, uri: &str) {
+        self.mutate(|inner| {
+            let before = inner.entries.len();
+            inner
+                .entries
+                .retain(|key, _| !(key.kind == CacheKind::Resource && key.id == uri));
+            before != inner.entries.len()
+        });
+    }
+
+    fn invalidate_resources(&self) {
+        self.mutate(|inner| {
+            let before = inner.entries.len();
+            inner
+                .entries
+                .retain(|key, _| key.kind != CacheKind::Resource);
+            before != inner.entries.len()
+        });
+    }
+
+    fn invalidate_prompts(&self) {
+        self.mutate(|inner| {
+            let before = inner.entries.len();
+            inner.entries.retain(|key, _| key.kind != CacheKind::Prompt);
+            before != inner.entries.len()
+        });
+    }
+
+    fn invalidate_all(&self) {
+        self.mutate(|inner| {
+            if inner.entries.is_empty() {
+                return false;
+            }
+            inner.entries.clear();
+            true
+        });
+    }
+
+    fn len(&self) -> usize {
+        if !self.config.enabled() {
+            return 0;
         }
-        Ok(removed)
+        let now = self.now();
+        let mut inner = self.load();
+        prune_expired(&mut inner, now);
+        inner.entries.len()
+    }
+}
+
+fn key_prompt_for(server_name: &str, name: &str, arguments: &Value) -> CacheKey {
+    let mut canonical = String::new();
+    canonical_json(arguments, &mut canonical);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let hash: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    CacheKey {
+        kind: CacheKind::Prompt,
+        server: server_name.to_owned(),
+        id: format!("{name}:{hash}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn notification(method: &str, params: Option<Value>) -> McpNotification {
-        McpNotification {
-            method: method.to_owned(),
-            params,
-        }
+    fn fake_clock(initial: f64) -> (Arc<AtomicU64>, ResponseCacheClock) {
+        let millis = Arc::new(AtomicU64::new((initial * 1000.0) as u64));
+        let clock_source = Arc::clone(&millis);
+        (
+            millis,
+            Arc::new(move || clock_source.load(Ordering::SeqCst) as f64 / 1000.0),
+        )
+    }
+
+    fn set_clock(millis: &AtomicU64, seconds: f64) {
+        millis.store((seconds * 1000.0) as u64, Ordering::SeqCst);
     }
 
     #[test]
-    fn memory_cache_ttl_fingerprint_invalidation_and_bounds() {
-        let cache = MemoryResponseCache::new();
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "file://a",
-                &json!({"contents": []}),
-                "fp1",
-                100.0,
-                10.0,
-            )
-            .unwrap();
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "file://a", "fp1", 105.0)
-                .is_some()
+    fn caches_hits_ttl_expiry_and_key_isolation() {
+        let (clock, clock_fn) = fake_clock(100.0);
+        let cache = MemoryResponseCache::with_clock(
+            ResponseCacheConfig {
+                ttl_secs: 10.0,
+                ..ResponseCacheConfig::default()
+            },
+            clock_fn,
         );
+        let resource = json!({"contents": [{"uri": "file:///a", "text": "hello"}]});
+        cache.put_resource("srv", "file:///a", resource.clone());
+        assert_eq!(
+            cache.get_resource("srv", "file:///a"),
+            Some(resource.clone())
+        );
+        assert!(cache.get_resource("srv", "file:///b").is_none());
+        assert!(cache.get_resource("other", "file:///a").is_none());
+        assert_eq!(cache.len(), 1);
+
+        // Prompt arguments are canonicalized, so key order does not split the entry.
+        let prompt = json!({"messages": [{"role": "user", "content": "hi"}]});
+        cache.put_prompt("srv", "greet", &json!({"a": 1, "b": 2}), prompt.clone());
+        assert_eq!(
+            cache.get_prompt("srv", "greet", &json!({"b": 2, "a": 1})),
+            Some(prompt.clone())
+        );
+        assert!(cache.get_prompt("srv", "greet", &json!({"a": 1})).is_none());
+        assert_eq!(cache.len(), 2);
+
+        // TTL expiry is driven by the injected clock (no real sleeps).
+        set_clock(&clock, 109.5);
+        assert!(cache.get_resource("srv", "file:///a").is_some());
+        set_clock(&clock, 110.0);
+        assert!(cache.get_resource("srv", "file:///a").is_none());
         assert!(
             cache
-                .get(ResponseCacheKind::Resource, "srv", "file://a", "fp2", 105.0)
+                .get_prompt("srv", "greet", &json!({"a": 1, "b": 2}))
                 .is_none()
         );
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "file://a",
-                &json!({"contents": []}),
-                "fp1",
-                100.0,
-                5.0,
-            )
-            .unwrap();
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "file://a", "fp1", 106.0)
-                .is_none()
-        );
-        cache
-            .put(
-                ResponseCacheKind::Prompt,
-                "srv",
-                "greet",
-                &json!({"messages": []}),
-                "fp1",
-                100.0,
-                60.0,
-            )
-            .unwrap();
-        // Resource update only clears the matching resource key.
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "file://b",
-                &json!({"contents": []}),
-                "fp1",
-                100.0,
-                60.0,
-            )
-            .unwrap();
-        cache.invalidate_notification(&notification(
-            "notifications/resources/updated",
-            Some(json!({"uri": "file://a"})),
-        ));
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "file://a", "fp1", 101.0)
-                .is_none()
-        );
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "file://b", "fp1", 101.0)
-                .is_some()
-        );
-        // list_changed clears only its kind.
-        cache.invalidate_notification(&notification("notifications/prompts/list_changed", None));
-        assert!(
-            cache
-                .get(ResponseCacheKind::Prompt, "srv", "greet", "fp1", 101.0)
-                .is_none()
-        );
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "file://b", "fp1", 101.0)
-                .is_some()
-        );
-        cache.invalidate_notification(&notification("notifications/resources/list_changed", None));
         assert!(cache.is_empty());
-        // TTL zero skips storing; oversized values are rejected.
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "k",
-                &json!({}),
-                "fp",
-                1.0,
-                0.0,
-            )
-            .unwrap();
+    }
+
+    #[test]
+    fn entry_and_value_bounds_and_invalidation() {
+        let (clock, clock_fn) = fake_clock(100.0);
+        let cache = MemoryResponseCache::with_clock(
+            ResponseCacheConfig {
+                ttl_secs: 60.0,
+                max_entries: 2,
+                max_value_chars: 64,
+            },
+            clock_fn,
+        );
+        cache.put_resource("srv", "u1", json!({"contents": []}));
+        set_clock(&clock, 101.0);
+        cache.put_resource("srv", "u2", json!({"contents": []}));
+        set_clock(&clock, 102.0);
+        cache.put_resource("srv", "u3", json!({"contents": []}));
+        // Oldest entry was evicted.
+        assert!(cache.get_resource("srv", "u1").is_none());
+        assert!(cache.get_resource("srv", "u2").is_some());
+        assert!(cache.get_resource("srv", "u3").is_some());
+        assert_eq!(cache.len(), 2);
+
+        // Oversized values are skipped fail-safe.
+        cache.put_resource("srv", "big", json!({"contents": ["x".repeat(100)]}));
+        assert!(cache.get_resource("srv", "big").is_none());
+        assert_eq!(cache.len(), 2);
+
+        cache.put_prompt("srv", "p", &json!({}), json!({"messages": []}));
+        // resources invalidation leaves prompts.
+        cache.invalidate_resources();
+        assert!(cache.get_resource("srv", "u2").is_none());
+        assert!(cache.get_prompt("srv", "p", &json!({})).is_some());
+        cache.put_resource("srv", "u4", json!({"contents": []}));
+        cache.invalidate_resource("u4");
+        assert!(cache.get_resource("srv", "u4").is_none());
+        cache.invalidate_prompts();
         assert!(cache.is_empty());
-        let huge = Value::String("x".repeat(MAX_VALUE_CHARS + 1));
-        assert!(
-            cache
-                .put(
-                    ResponseCacheKind::Resource,
-                    "srv",
-                    "k",
-                    &huge,
-                    "fp",
-                    1.0,
-                    10.0
-                )
-                .is_err()
+        cache.put_resource("srv", "u5", json!({"contents": []}));
+        cache.invalidate_all();
+        assert!(cache.is_empty());
+
+        // Disabled configs never cache.
+        let disabled = MemoryResponseCache::with_clock(
+            ResponseCacheConfig {
+                ttl_secs: 0.0,
+                ..ResponseCacheConfig::default()
+            },
+            Arc::new(|| 100.0),
         );
-        // Bounds: inserting more than the cap evicts oldest-expiry entries.
-        for index in 0..=MAX_RESPONSE_CACHE_ENTRIES {
-            cache
-                .put(
-                    ResponseCacheKind::Prompt,
-                    "srv",
-                    &format!("k{index}"),
-                    &json!({}),
-                    "fp",
-                    1.0,
-                    (index + 1) as f64,
-                )
-                .unwrap();
-        }
-        assert_eq!(cache.len(), MAX_RESPONSE_CACHE_ENTRIES);
-        assert!(
-            cache
-                .get(ResponseCacheKind::Prompt, "srv", "k0", "fp", 2.0)
-                .is_none()
-        );
+        disabled.put_resource("srv", "u", json!({"contents": []}));
+        assert!(disabled.get_resource("srv", "u").is_none());
+        assert_eq!(disabled.len(), 0);
     }
 
     #[test]
     fn file_cache_persists_private_atomic_entries_with_ttl_and_invalidation() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = FileResponseCache::new(dir.path());
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "file://doc",
-                &json!({"contents": [{"text": "hello"}]}),
-                "fp1",
-                100.0,
-                30.0,
-            )
-            .unwrap();
+        let (_clock, clock_fn) = fake_clock(100.0);
+        let config = ResponseCacheConfig {
+            ttl_secs: 30.0,
+            max_entries: 4,
+            max_value_chars: 4096,
+        };
+        let cache = FileResponseCache::new(dir.path(), config.clone()).with_clock(clock_fn);
+        cache.put_resource(
+            "srv",
+            "file:///doc",
+            json!({"contents": [{"text": "hello"}]}),
+        );
+        assert_eq!(
+            cache.get_resource("srv", "file:///doc"),
+            Some(json!({"contents": [{"text": "hello"}]}))
+        );
         let path = cache.cache_path();
         assert!(path.is_file());
         #[cfg(unix)]
@@ -792,154 +950,96 @@ mod tests {
                 0o600
             );
         }
-        // A fresh cache instance over the same profile persists the entry.
-        let reopened = FileResponseCache::new(dir.path());
+        // Prompt arguments are canonicalized and persisted across cache instances.
+        cache.put_prompt(
+            "srv",
+            "greet",
+            &json!({"a": 1, "b": 2}),
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        );
+        let (clock2, clock2_fn) = fake_clock(110.0);
+        let reopened = FileResponseCache::new(dir.path(), config).with_clock(clock2_fn);
         assert_eq!(
-            reopened
-                .get(
-                    ResponseCacheKind::Resource,
-                    "srv",
-                    "file://doc",
-                    "fp1",
-                    110.0
-                )
-                .unwrap(),
-            json!({"contents": [{"text": "hello"}]})
+            reopened.get_prompt("srv", "greet", &json!({"b": 2, "a": 1})),
+            Some(json!({"messages": [{"role": "user", "content": "hi"}]}))
         );
-        // Expired, wrong fingerprint and wrong key miss.
+        assert_eq!(
+            reopened.get_resource("srv", "file:///doc"),
+            Some(json!({"contents": [{"text": "hello"}]}))
+        );
+        // TTL expiry follows the injected clock and is not persisted as an error.
+        set_clock(&clock2, 131.0);
+        assert!(reopened.get_resource("srv", "file:///doc").is_none());
         assert!(
             reopened
-                .get(
-                    ResponseCacheKind::Resource,
-                    "srv",
-                    "file://doc",
-                    "fp1",
-                    131.0
-                )
+                .get_prompt("srv", "greet", &json!({"a": 1, "b": 2}))
                 .is_none()
         );
-        assert!(
-            reopened
-                .get(
-                    ResponseCacheKind::Resource,
-                    "srv",
-                    "file://doc",
-                    "fp2",
-                    110.0
-                )
-                .is_none()
-        );
-        assert!(
-            reopened
-                .get(ResponseCacheKind::Prompt, "srv", "file://doc", "fp1", 110.0)
-                .is_none()
-        );
-        // New writes prune expired entries and are visible to a third instance.
-        reopened
-            .put(
-                ResponseCacheKind::Prompt,
-                "srv",
-                "greet",
-                &json!({"messages": []}),
-                "fp2",
-                140.0,
-                60.0,
-            )
-            .unwrap();
-        let third = FileResponseCache::new(dir.path());
-        assert!(
-            third
-                .entries()
-                .iter()
-                .all(|entry| entry.key != "file://doc")
-        );
-        assert!(
-            third
-                .get(ResponseCacheKind::Prompt, "srv", "greet", "fp2", 150.0)
-                .is_some()
-        );
-        // Invalidation is durable.
-        assert_eq!(third.invalidate_kind(ResponseCacheKind::Prompt).unwrap(), 1);
-        assert!(FileResponseCache::new(dir.path()).entries().is_empty());
-        // Corrupt cache file is tolerated as empty.
+
+        // Writes prune expired entries, and invalidation is durable.
+        let (_clock3, clock3_fn) = fake_clock(200.0);
+        let third = FileResponseCache::new(
+            dir.path(),
+            ResponseCacheConfig {
+                ttl_secs: 60.0,
+                max_entries: 4,
+                max_value_chars: 4096,
+            },
+        )
+        .with_clock(clock3_fn.clone());
+        third.put_resource("srv", "new", json!({"contents": []}));
+        assert_eq!(third.len(), 1);
+        third.invalidate_server("other");
+        assert_eq!(third.len(), 1);
+        third.invalidate_resource("new");
+        assert_eq!(third.len(), 0);
+        let fourth = FileResponseCache::new(
+            dir.path(),
+            ResponseCacheConfig {
+                ttl_secs: 60.0,
+                max_entries: 4,
+                max_value_chars: 4096,
+            },
+        )
+        .with_clock(clock3_fn);
+        assert_eq!(fourth.len(), 0);
+
+        // Corrupt files fail soft as an empty cache.
         fs::write(&path, b"{not json").unwrap();
-        assert!(
-            third
-                .get(ResponseCacheKind::Prompt, "srv", "greet", "fp2", 150.0)
-                .is_none()
-        );
-        third
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "new",
-                &json!({}),
-                "fp",
-                10.0,
-                60.0,
-            )
-            .unwrap();
-        assert!(
-            third
-                .get(ResponseCacheKind::Resource, "srv", "new", "fp", 11.0)
-                .is_some()
-        );
+        assert!(fourth.get_resource("srv", "new").is_none());
+        fourth.put_resource("srv", "after", json!({"contents": []}));
+        assert!(fourth.get_resource("srv", "after").is_some());
     }
 
     #[test]
-    fn file_cache_lock_blocks_concurrent_writers_and_reclaims_stale_locks() {
+    fn file_cache_lock_blocks_writers_and_reclaims_stale_or_corrupt_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = FileResponseCache::new(dir.path());
-        // A fresh lock held by another process blocks writes and invalidations.
+        let (clock, clock_fn) = fake_clock(1000.0);
+        let cache = FileResponseCache::new(
+            dir.path(),
+            ResponseCacheConfig {
+                ttl_secs: 60.0,
+                ..ResponseCacheConfig::default()
+            },
+        )
+        .with_clock(Arc::clone(&clock_fn))
+        .with_lock_stale_secs(30.0);
         let lock_path = cache.lock_path();
         fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-        let fresh = super::super::oauth::now_unix();
-        fs::write(&lock_path, format!("{fresh}")).unwrap();
-        let error = cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "k",
-                &json!({}),
-                "fp",
-                fresh + 10.0,
-                60.0,
-            )
-            .unwrap_err();
-        assert!(error.contains("lock"), "{error}");
-        assert!(cache.invalidate_kind(ResponseCacheKind::Resource).is_err());
-        assert!(lock_path.exists());
-        // After the stale window (or with an old timestamp) the lock is reclaimed.
         fs::write(&lock_path, "1000").unwrap();
-        cache
-            .put(
-                ResponseCacheKind::Resource,
-                "srv",
-                "k",
-                &json!({}),
-                "fp",
-                1100.0,
-                60.0,
-            )
-            .unwrap();
+        set_clock(&clock, 1010.0);
+        cache.put_resource("srv", "blocked", json!({"contents": []}));
+        assert!(cache.get_resource("srv", "blocked").is_none());
+        assert!(lock_path.exists());
+        // After the stale window the lock is reclaimed and the write succeeds.
+        set_clock(&clock, 1100.0);
+        cache.put_resource("srv", "allowed", json!({"contents": []}));
+        assert!(cache.get_resource("srv", "allowed").is_some());
         assert!(!lock_path.exists());
-        assert!(
-            cache
-                .get(ResponseCacheKind::Resource, "srv", "k", "fp", 1101.0)
-                .is_some()
-        );
         // Corrupt lock contents are treated as stale.
         fs::write(&lock_path, "not-a-timestamp").unwrap();
-        cache.invalidate_server("srv").unwrap();
+        cache.invalidate_all();
         assert!(!lock_path.exists());
-        // Writes release the lock on drop and leave no temp files.
-        let files: Vec<String> = fs::read_dir(dir.path().join("cache"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            files.iter().all(|name| !name.ends_with(".tmp")),
-            "{files:?}"
-        );
+        assert_eq!(cache.len(), 0);
     }
 }

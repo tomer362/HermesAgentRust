@@ -16,6 +16,7 @@ pub mod audit;
 pub mod blob_cache;
 pub mod cache;
 pub mod catalog;
+pub mod catalog_install;
 pub mod cimd;
 pub mod client;
 pub mod config;
@@ -67,6 +68,10 @@ pub use catalog::{
     builtin_presets, catalog_diagnostics, catalog_root, default_tools_filter, env_key_for_server,
     find_preset, get_entry, get_entry_in, inline_env_value, list_catalog, list_catalog_in,
     parse_manifest,
+};
+pub use catalog_install::{
+    CatalogInstallSeam, CommandOutcome, MCP_INSTALLS_DIR, SystemCatalogInstallSeam,
+    find_executable, git_install_entry, install_dir, install_root, is_sha_ref,
 };
 pub use cimd::{
     CIMD_CLIENT_NAME, CIMD_CLIENT_URI, CIMD_HOSTING_PATH, CIMD_LOGO_URI, CIMD_REDIRECT_HOSTS,
@@ -174,9 +179,9 @@ pub use protocol::{
 };
 pub use registry::{AdoptionGuard, McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
 pub use response_cache::{
-    DEFAULT_RESPONSE_CACHE_TTL_SECS, FileResponseCache, MAX_RESPONSE_CACHE_ENTRIES,
-    McpResponseCache, MemoryResponseCache, RESPONSE_CACHE_FILENAME, RESPONSE_CACHE_LOCK_FILENAME,
-    ResponseCacheEntry, ResponseCacheKind,
+    DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS,
+    DEFAULT_RESPONSE_CACHE_TTL_SECS, FileResponseCache, McpResponseCache, MemoryResponseCache,
+    RESPONSE_CACHE_FILENAME, RESPONSE_CACHE_LOCK_FILENAME, ResponseCacheClock, ResponseCacheConfig,
 };
 pub use sampling::{
     AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,

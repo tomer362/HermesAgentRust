@@ -152,7 +152,8 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
     slug and git install-block parsing; future/invalid manifests are skipped with diagnostics.
   - Install keeps secret values out of `config.yaml` (`--env` secrets go to the profile `.env` and
     config keeps `${VAR}`; non-secret values are inlined), preserves a prior user `tools` filter
-    on reinstall, validates suspicious entries, and refuses git-bootstrap installs. The model-facing
+    on reinstall, and validates suspicious entries (git-bootstrap installs are handled by the
+    `CatalogInstallSeam` slice below). The model-facing
     `manage_connections` MCP `install` action now resolves and writes catalog entries with the same
     env boundary (missing required vars fail closed).
 - **Persistent OAuth refresh fence and quarantine** (`tools/src/mcp/oauth.rs`):
@@ -698,7 +699,46 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   validation/secret boundary, redaction, deferred OAuth commit, cached-token probe/stale-token
   discovery error, enable/authorize).
 
-## Implemented (CIMD hosting/publishing, pinned-port leases, response cache, durable ownership and delivery seam)
+## Implemented (git-bootstrap catalog installs, durable flow tool rows and response cache)
+
+- **Git-bootstrap catalog installs** (`tools/src/mcp/catalog_install.rs`, `catalog.rs`,
+  `connector.rs`, `cli/src/mcp_cmd.rs`):
+  - New `CatalogInstallSeam` (`resolve_git`/`run_git`/`run_bootstrap`/fs helpers) with
+    `SystemCatalogInstallSeam`: clones manifest `install` repos into
+    `<profile>/mcp-installs/<name>`, uses a shallow `--branch` clone for branch/tag refs and a
+    full clone + `checkout` for SHA-shaped refs (or when the fast path fails), removes any prior
+    checkout first (idempotent fresh checkout), and runs declared `install.bootstrap` commands
+    in the checkout. Git subprocesses get the non-interactive isolated environment
+    (`GIT_TERMINAL_PROMPT=0`, no hooks/fsmonitor/global config/askpass, BatchMode SSH) with stdin
+    closed; diagnostics are bounded/sanitized and errors carry a `failure_class`
+    (`git_missing`/`clone_failed`/`bootstrap_failed`/`config_invalid`).
+  - `CatalogError` now carries `failure_class` (default `config_invalid`). `hermes mcp install`
+    and `RealMcpConnector::install` (with injectable `with_install_seam`) perform the git install
+    and expand `${INSTALL_DIR}` in the generated command/args; existing env-spec validation, the
+    `.env`-only secret boundary, error redaction and probe-before-save behavior are preserved.
+- **Durable flow tool rows** (`tools/src/mcp/oauth_flow_store.rs`, `oauth_session.rs`):
+  - `OAuthFlowRecord` persists bounded normalized `tools` rows (`{name, description}`, max 64,
+    name 128 chars, description 1024 chars) and `discovery_error` (max 2048 chars); validation
+    rejects malformed/oversized rows on load. Approval stores these alongside status so a
+    restarted registry hydrates discovered tool rows and discovery errors for terminal approvals
+    (interrupted pending flows still fail closed with tools/discovery error dropped).
+- **Prompt/resource response cache** (`tools/src/mcp/response_cache.rs`, `client.rs`, `inbound.rs`,
+  `config.rs`, `session.rs`):
+  - Injectable `McpResponseCache` seam and bounded `MemoryResponseCache`
+    (`ResponseCacheConfig`: TTL, max entries, max value chars, injectable clock); successful
+    `resources/read` and `prompts/get` results are cached (prompt arguments canonicalized), and
+    `mcp_servers.<name>.response_cache: true` opts a session connection in.
+  - Invalidation on `notifications/resources/list_changed`, `notifications/prompts/list_changed`,
+    `notifications/resources/updated` (exact URI, conservative on malformed params), resource
+    subscribe/unsubscribe, and transport shutdown/reconnect; oversized values are skipped.
+- **Tests**: `crates/tools/tests/mcp_response_cache.rs` (in-memory server cache hits/prompt key
+  canonicalization/injected-clock TTL/notification and subscription invalidation/shutdown clear
+  and config parsing), `crates/tools/tests/mcp_oauth_session.rs` (restart hydration retains tools
+  and discovery error; pending records drop them), `crates/cli/tests/mcp_catalog_cli.rs`
+  (missing-git failure and Unix fake-git bootstrap install/idempotent reinstall), plus unit tests
+  in `catalog_install.rs`, `oauth_flow_store.rs`, `response_cache.rs` and `connector.rs`.
+
+## Implemented (CIMD hosting/publishing, pinned-port leases, durable response cache, ownership ledger and delivery seam)
 
 - **CIMD document model, publication and hosting** (`tools/src/mcp/cimd.rs`,
   `gateway/src/api_server/dashboard/mcp_oauth.rs`, `mod.rs`):
@@ -722,16 +762,14 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
     on flow start); `humanize_oauth_error` now also covers `invalid_token`,
     `login_required`/`consent_required`/`interaction_required`,
     `temporarily_unavailable`/`server_error`, and `invalid_request`.
-- **Durable prompt/resource response cache** (`tools/src/mcp/response_cache.rs`, `client.rs`,
-  `inbound.rs`, `session.rs`):
-  - `McpResponseCache` seam with bounded `MemoryResponseCache` and durable
-    `FileResponseCache` (`<profile>/cache/mcp_response_cache.json`, 0600 atomic writes, bounded
-    512 entries/512 KiB values, `create_new` cross-process write lock with stale/corrupt reclaim).
-  - Entries carry kind/server/key/config fingerprint/TTL; `McpClient::read_resource` and
-    `get_prompt` read/write through `ClientOptions.response_cache` (default 60s TTL,
-    `response_cache_ttl` override) when the config has a profile home; session connections wire
-    the profile file cache. All transports invalidate through `InboundDispatcher` on
-    `notifications/resources|prompts/list_changed` and `notifications/resources/updated`.
+- **Durable prompt/resource response cache extension** (`tools/src/mcp/response_cache.rs`,
+  `session.rs`):
+  - `FileResponseCache` implements the existing `McpResponseCache` seam on top of
+    `<profile>/cache/mcp_response_cache.json` (0600 atomic writes, `create_new` cross-process
+    write lock with stale/corrupt reclaim) with the same TTL config, injectable clock, bounded
+    entries/value size, canonical prompt keys and invalidate-all/kind/resource contract as
+    `MemoryResponseCache`; opts a session connection into a durable profile cache when
+    `mcp_servers.<name>.response_cache: true`.
 - **Durable ownership and supervisor snapshot delivery seam**
   (`tools/src/mcp/ownership.rs`, `snapshot_delivery.rs`, `supervisor.rs`):
   - `OwnershipStore` (`MemoryOwnershipStore`, `FileOwnershipStore` per profile
@@ -743,27 +781,24 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
     loopback HTTP, no URL credentials/query/fragment, bounded attempts/backoff), injectable
     `SnapshotRetrySleeper`, retryable 408/425/429/5xx handling, bounded history, redacted
     authorization header/Debug, and `subscribe_snapshot_delivery` forwarding hub events.
-- **Post-login rollback, durable flow hydration and device-flow card selection**
-  (`tools/src/mcp/oauth_session.rs`, `manage.rs`, `oauth_flow_store.rs`, `connector.rs`):
+- **Post-login rollback and device-flow card selection** (`tools/src/mcp/oauth_session.rs`,
+  `manage.rs`, `connector.rs`):
   - `FlowApprovalOutcome.rollback` plus `RollbackDiscoveringFlowApproval` and detailed probe
     failures (`ProbeFailure { message, initialized }`, `probe_server_detailed`/
     `probe_configured_server_detailed`): a server that never initialized restores the pre-flow
     token/client snapshot and fails the flow closed; initialized-but-discovery-failed keeps the
     grant with `discovery_error`. Card install commit failures request rollback; default
     `DiscoveringFlowApproval` preserves its prior keep-token behavior.
-  - `OAuthFlowRecord` now persists bounded discovered `tools` and `discovery_error`, restored on
-    restart hydration. `ConnectorDeviceFlowStarter`/`BackgroundDeviceFlows` select RFC 8628
-    device authorization for `oauth.flow: device` in card `authorize` and OAuth `install`
-    (first prompt returns verification URL + user code; background polling runs the approval
-    hook and invalidates the live connection).
-- **Tests**: `crates/tools/tests/mcp_response_cache.rs` (client cache hits, notification
-  invalidation, persistence across clients, zero-TTL/missing-profile behavior),
-  `crates/tools/tests/mcp_oauth_session.rs` (rollback token restore/fail-closed, hydrated
-  tools/discovery_error), `crates/tools/tests/mcp_oauth_leases.rs` (lease GC sweep),
+  - `ConnectorDeviceFlowStarter`/`BackgroundDeviceFlows` select RFC 8628 device authorization
+    for `oauth.flow: device` in card `authorize` and OAuth `install` (first prompt returns
+    verification URL + user code; background polling runs the approval hook and invalidates the
+    live connection).
+- **Tests**: `crates/tools/tests/mcp_oauth_session.rs` (rollback token restore/fail-closed),
+  `crates/tools/tests/mcp_oauth_leases.rs` (lease GC sweep),
   `crates/gateway/src/api_server/dashboard/mcp_tests.rs` (public CIMD route), and unit tests in
-  `cimd.rs`, `port_lease.rs`, `response_cache.rs`, `ownership.rs`, `snapshot_delivery.rs`,
-  `connector.rs` (device-flow authorize/install, rollback flag) and `oauth.rs` (humanizer
-  extensions).
+  `cimd.rs`, `port_lease.rs`, `response_cache.rs` (durable file cache persistence/locking),
+  `ownership.rs`, `snapshot_delivery.rs`, `connector.rs` (device-flow authorize/install,
+  rollback flag) and `oauth.rs` (humanizer extensions).
 
 ## Remaining gaps
 
@@ -777,10 +812,10 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   owner-reload orphan re-registration callback at the registry layer (the session layer
   re-evaluates adoption on the adopter's next turn).
 
-- **OAuth (remaining gaps)**: durable flow records retain bounded terminal snapshots (now
-  including discovered `tools`/`discovery_error`) plus active cross-process leases; a gateway
-  restart reports terminal outcomes and interrupts pending flows closed rather than resuming
-  them, and hydration does not run post-login discovery again. Dashboard non-OAuth MCP lifecycle/
+- **OAuth (remaining gaps)**: durable flow records retain terminal outcomes plus discovered
+  `tools`/`discovery_error` across profile restarts, and active cross-process leases fence live
+  flows (a gateway restart still interrupts pending flows closed rather than resuming them).
+  Dashboard non-OAuth MCP lifecycle/
   management routes are already ported in `mcp_admin.rs`; explicit login surfaces (`hermes mcp
   login`, dashboard/RPC flow start, `add --auth oauth`, `manage_connections authorize/install`)
   start authorization directly so they do not depend on a server's anonymous 401 challenge.
@@ -796,8 +831,7 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   metadata classes above, and device flow remains deliberately atomic (failed grants preserve
   prior state; no partial DCR checkpoint). Card OAuth installs probe before committing
   config/env and request token rollback on commit failure; the default discovering approval keeps
-  a stale-token `discovery_error` unless the rollback approval variant is injected. Git-bootstrap
-  catalog installs remain unsupported.
+  a stale-token `discovery_error` unless the rollback approval variant is injected.
 - **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
   safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
   URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop
@@ -807,13 +841,12 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - **Resources/prompts/events (remaining gaps)**: MCP event webhook delivery/signing and
   verification/terminated/gap/ignored control handling plus refresh-loop wake and route-removal
   release are ported, and resource subscription utilities plus binary blob/document-cache
-  materialization are now implemented. Prompt/resource text responses are cached through the
-  profile response cache with TTL/fingerprint invalidation and notification-driven clearing; the
-  cache is wired into session connections and `ClientOptions`, but the standalone supervisor's
-  default options stay uncached unless a caller injects `response_cache` and there is no
-  explicit config/YAML knob for response TTL (defaults to 60s). The experimental delivery modes
-  `poll`/`push` (unimplemented upstream as well) are not ported, and a subjective event-approval
-  UI bridge remains injectable with a fail-closed default.
+  materialization are now implemented. Prompt/resource text response caching is opt-in bounded
+  TTL with notification invalidation and a durable profile `FileResponseCache`; the standalone
+  supervisor's default options stay uncached unless a caller injects `response_cache`, and there
+  is no explicit config/YAML knob for cache TTL/max entries (defaults apply). The experimental
+  delivery modes `poll`/`push` (unimplemented upstream as well) are not ported, and a subjective
+  event-approval UI bridge remains injectable with a fail-closed default.
 - **Supervisor (remaining gaps)**: the standalone supervisor has a durable per-profile
   ownership/adoption ledger (`OwnershipStore`/`FileOwnershipStore`) and an injectable snapshot
   push hub with an HTTP/webhook delivery sink seam (retry/backoff/redaction/history) plus
@@ -821,9 +854,9 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   server binding for those push events (callers inject a transport), and per-call in-flight
   cancellation remains session-bound. Lifecycle decisions are available synchronously via
   `run_maintenance(now)` and an optional background task driven by injectable timers.
-- **CLI/dashboard**: curses/arrow-key interaction and git-bootstrap catalog installs remain
-  unported (the numbered catalog picker and catalog install tool checklist are now ported in
-  `mcp_picker.rs` / `mcp_cmd.rs`). Dashboard non-OAuth MCP server/catalog REST routes are
+- **CLI/dashboard**: curses/arrow-key interaction remains unported (the numbered catalog picker,
+  catalog install tool checklist and git-bootstrap catalog installs are now ported in
+  `mcp_picker.rs` / `mcp_cmd.rs` / `catalog_install.rs`). Dashboard non-OAuth MCP server/catalog REST routes are
   ported in `mcp_admin.rs`; RPC `mcp.servers.add/set_api_key/test/remove/status` lifecycle
   methods and catalog `suggest` metadata are wired (CLI add/remove/test/configure/install
   remain available).

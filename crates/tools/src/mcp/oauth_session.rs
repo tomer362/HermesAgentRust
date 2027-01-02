@@ -26,7 +26,10 @@ use super::manage;
 use super::oauth::{
     self, AuthorizationPrompt, AuthorizationPromptFn, PasteCallbackFn, TokenStorage, now_unix,
 };
-use super::oauth_flow_store::{FileOAuthFlowStore, OAuthFlowRecord, OAuthFlowStore};
+use super::oauth_flow_store::{
+    FileOAuthFlowStore, OAuthFlowRecord, OAuthFlowStore, normalize_discovery_error,
+    normalize_flow_tools,
+};
 use super::oauth_lease::{
     FileOAuthFlowLeaseStore, FlowLeaseError, FlowLeaseGuard, OAuthFlowLease, OAuthFlowLeaseStore,
     new_flow_lease_owner,
@@ -264,8 +267,8 @@ impl FlowEntry {
             error_message,
             created_at: self.created_at,
             updated_at: now_unix(),
-            tools: self.tools(),
-            discovery_error: self.discovery_error(),
+            tools: normalize_flow_tools(&self.tools()),
+            discovery_error: normalize_discovery_error(self.discovery_error().as_deref()),
         }
     }
 
@@ -509,6 +512,16 @@ impl OAuthFlowRegistry {
             } else {
                 record.authorization_url.clone()
             };
+            let tools = if interrupted {
+                Vec::new()
+            } else {
+                normalize_flow_tools(&record.tools)
+            };
+            let discovery_error = if interrupted {
+                None
+            } else {
+                normalize_discovery_error(record.discovery_error.as_deref())
+            };
             let entry = Arc::new(FlowEntry {
                 flow_id: record.flow_id.clone(),
                 server_name: record.server_name.clone(),
@@ -524,8 +537,8 @@ impl OAuthFlowRegistry {
                 store: Arc::clone(&self.store),
                 lease: Mutex::new(None),
                 approval: Arc::clone(&approval),
-                tools: Mutex::new(record.tools.clone()),
-                discovery_error: Mutex::new(record.discovery_error.clone()),
+                tools: Mutex::new(tools),
+                discovery_error: Mutex::new(discovery_error),
                 notify: Notify::new(),
             });
             flows.insert(record.flow_id.clone(), Arc::clone(&entry));

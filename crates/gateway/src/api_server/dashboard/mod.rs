@@ -49,6 +49,7 @@ mod acp;
 mod actions;
 mod audio_admin;
 mod audit;
+mod auth_registry;
 mod backend_migration_admin;
 mod browser_admin;
 mod config_admin;
@@ -336,8 +337,9 @@ pub(super) struct DashboardState {
     media_fetcher: Mutex<Arc<dyn managed_files_admin::MediaProxyFetcher>>,
     /// Exact paths opted into bearer-token-provider auth (upstream `token_auth.register_token_route`).
     token_routes: Mutex<HashSet<String>>,
-    /// Non-interactive machine-credential providers (`supports_token` / `supports_peer_pass`).
-    token_providers: Mutex<Vec<Arc<dyn DashboardTokenProvider>>>,
+    /// Non-interactive machine-credential providers (`supports_token` / `supports_peer_pass`)
+    /// plus the general named/scoped dashboard-auth provider registry seam.
+    auth_providers: Mutex<auth_registry::DashboardAuthRegistry>,
     /// Injectable loopback API-server forwarder for `/api/peer/...` (upstream `_gateway_client`).
     peer_forwarder: Mutex<Option<Arc<dyn peer::PeerGatewayForwarder>>>,
     /// Managed local llama.cpp runtime view + download/quickstart job registry.
@@ -481,7 +483,7 @@ impl DashboardState {
             managed_files_root: Mutex::default(),
             media_fetcher: Mutex::new(managed_files_admin::default_media_proxy_fetcher()),
             token_routes: Mutex::default(),
-            token_providers: Mutex::default(),
+            auth_providers: Mutex::default(),
             peer_forwarder: Mutex::default(),
             local_models: Arc::new(local_models_admin::LocalModelsState::new(
                 local_models_admin::default_local_models_runtime(),
@@ -1561,17 +1563,118 @@ impl DashboardState {
             .contains(path)
     }
 
+    /// Named/scoped dashboard-auth provider registration (upstream `register_provider`): rejects
+    /// duplicate names in the effective merged layer.
     #[allow(dead_code)]
-    pub(super) fn register_token_provider(&self, provider: Arc<dyn DashboardTokenProvider>) {
-        self.token_providers
+    pub(super) fn register_auth_provider(
+        &self,
+        scope: Option<&str>,
+        provider: Arc<dyn DashboardTokenProvider>,
+    ) -> Result<(), String> {
+        self.auth_providers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(provider);
+            .register_provider(scope, provider)
+    }
+
+    /// Host-owned global upsert (upstream `register_global_provider`), replacing a same-name
+    /// provider in place so plugin re-discovery rotates credentials without reordering.
+    #[allow(dead_code)]
+    pub(super) fn register_global_auth_provider(&self, provider: Arc<dyn DashboardTokenProvider>) {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_global_provider(provider);
+    }
+
+    /// Remove a global provider only while the exact handle is still current.
+    #[allow(dead_code)]
+    pub(super) fn unregister_global_auth_provider(
+        &self,
+        name: &str,
+        provider: &Arc<dyn DashboardTokenProvider>,
+    ) -> bool {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister_global_provider(name, provider)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn get_auth_provider(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Option<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name, scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_auth_providers(
+        &self,
+        scope: Option<&str>,
+    ) -> Vec<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list(scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_token_providers(
+        &self,
+        scope: Option<&str>,
+    ) -> Vec<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_token_providers(scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_peer_pass_providers(
+        &self,
+        scope: Option<&str>,
+    ) -> Vec<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_peer_pass_providers(scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_session_providers(
+        &self,
+        scope: Option<&str>,
+    ) -> Vec<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_session_providers(scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_interactive_providers(
+        &self,
+        scope: Option<&str>,
+    ) -> Vec<Arc<dyn DashboardTokenProvider>> {
+        self.auth_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_interactive_providers(scope)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn register_token_provider(&self, provider: Arc<dyn DashboardTokenProvider>) {
+        self.register_global_auth_provider(provider);
     }
 
     #[allow(dead_code)]
     pub(super) fn clear_token_providers(&self) {
-        self.token_providers
+        self.auth_providers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1600,13 +1703,10 @@ impl DashboardState {
     /// `peer_access` contract advertised in `/api/status`: 1 while a provider takes peer passes.
     pub(super) fn peer_access_contract(&self) -> u32 {
         let providers = self
-            .token_providers
+            .auth_providers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if providers
-            .iter()
-            .any(|provider| provider.supports_peer_pass())
-        {
+        if providers.has_peer_pass_provider(None) {
             1
         } else {
             0
@@ -1907,8 +2007,20 @@ pub(super) enum TokenProviderError {
 #[allow(dead_code)]
 pub(super) trait DashboardTokenProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    fn display_name(&self) -> &'static str {
+        self.name()
+    }
+    fn supports_token(&self) -> bool {
+        true
+    }
     fn supports_peer_pass(&self) -> bool {
         false
+    }
+    fn supports_session(&self) -> bool {
+        true
+    }
+    fn interactive_login(&self) -> bool {
+        true
     }
     fn verify_token(&self, _token: &str) -> Result<Option<TokenPrincipal>, TokenProviderError> {
         Ok(None)
@@ -2083,10 +2195,10 @@ fn authenticate_token(state: &DashboardState, headers: &HeaderMap) -> TokenAuthO
         return TokenAuthOutcome::Unauthenticated;
     };
     let providers = state
-        .token_providers
+        .auth_providers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .list_token_providers(None);
     let mut unreachable = None;
     for provider in providers {
         match provider.verify_token(&token) {
