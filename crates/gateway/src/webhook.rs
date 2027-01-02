@@ -9,6 +9,8 @@
 //! session chat id whose responses route back through `send()` to the configured destination.
 //! Dynamic subscriptions from `webhook_subscriptions.json` reload on every request. MCP event
 //! control envelopes (verification / terminated / gap) are handled without an agent run.
+//! Deliveries routed to a `gateway.parked` profile answer retryable 503 before recording; durable
+//! admission receipts carry per-run generations with stale recovery at startup.
 
 pub mod coalesce;
 pub mod cron;
@@ -321,10 +323,17 @@ impl WebhookConfig {
     }
 }
 
+/// Stale non-terminal admission receipts older than this are recovered at adapter startup
+/// (provider retry is allowed again).
+pub const RECEIPT_RECOVERY_STALE_SECONDS: f64 = 1800.0;
+
 #[derive(Debug, Clone)]
 struct DeliveryInfo {
     destination: DeliveryDestination,
     created_at: Instant,
+    profile: Option<String>,
+    receipt_identity: String,
+    generation: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -998,6 +1007,43 @@ impl Inner {
         true
     }
 
+    fn receipt_generation(
+        &self,
+        profile: Option<&str>,
+        route_name: &str,
+        delivery_id: &str,
+    ) -> i64 {
+        let Some(root) = self.profile_root_for(profile) else {
+            return 1;
+        };
+        let identity = format!(
+            "{}|{}|{}",
+            profile.unwrap_or("default"),
+            route_name,
+            delivery_id
+        );
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+        ledger
+            .receipt(&identity)
+            .ok()
+            .flatten()
+            .map_or(1, |receipt| receipt.generation)
+    }
+
+    fn finalize_delivery_receipt(&self, info: &DeliveryInfo, status: &str) {
+        let Some(root) = self.profile_root_for(info.profile.as_deref()) else {
+            return;
+        };
+        let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+        match ledger.finalize_receipt(&info.receipt_identity, info.generation, status, now_epoch())
+        {
+            Ok(true) | Ok(false) => {}
+            Err(error) => {
+                eprintln!("[webhook] durable admission receipt finalization failed: {error}");
+            }
+        }
+    }
+
     fn release_delivery_id_for(&self, identity: &str, profile: Option<&str>) {
         self.seen
             .lock()
@@ -1259,6 +1305,13 @@ impl Inner {
         let extra = render_delivery_extra(route_config.get("deliver_extra"), payload);
         let destination =
             DeliveryDestination::from_route(route_config, extra, route_name, profile.clone());
+        let receipt_identity = format!(
+            "{}|{}|{}",
+            profile.as_deref().unwrap_or("default"),
+            route_name,
+            delivery_id
+        );
+        let generation = self.receipt_generation(profile.as_deref(), route_name, delivery_id);
         let now = Instant::now();
         {
             let mut info = self
@@ -1270,12 +1323,15 @@ impl Inner {
                 DeliveryInfo {
                     destination,
                     created_at: now,
+                    profile: profile.clone(),
+                    receipt_identity: receipt_identity.clone(),
+                    generation,
                 },
             );
         }
         self.prune_delivery_info(now);
         let profile_for_receipt = profile.clone();
-        let mut source = SessionSource::new(PlatformId::new("webhook"), identity);
+        let mut source = SessionSource::new(PlatformId::new("webhook"), identity.clone());
         source.chat_name = Some(format!("webhook/{route_name}"));
         source.chat_type = ChatType::Dm;
         source.user_id = Some(format!("webhook:{route_name}"));
@@ -1304,6 +1360,17 @@ impl Inner {
             delivery_id,
             "admitted",
         );
+        // Keep the receipt generation captured before admission in sync with the durable row.
+        let generation =
+            self.receipt_generation(profile_for_receipt.as_deref(), route_name, delivery_id);
+        if let Some(info) = self
+            .delivery_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&identity)
+        {
+            info.generation = generation;
+        }
         Ok(())
     }
 
@@ -1542,6 +1609,24 @@ async fn handle_webhook(
             crate::profile_routing::webhook_profile_for_route(base_root, &route_name)
     {
         profile = Some(routed);
+    }
+    // A delivery routed to a parked profile is answered retryably before any rate-limit or
+    // delivery-id record, so the provider's retry is processed once the profile is served again.
+    if let Some(routed) = profile.as_deref().filter(|name| *name != "default")
+        && let Some(root) = inner.profile_root_for(Some(routed))
+        && crate::profile_routing::profile_is_parked(&root)
+    {
+        let message = if request_profile.is_some() {
+            format!("Profile {routed} is not being served; retry this delivery")
+        } else {
+            "The routed profile is not being served right now; retry this delivery".to_owned()
+        };
+        let mut response = error_response(StatusCode::SERVICE_UNAVAILABLE, &message);
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("30"),
+        );
+        return response;
     }
     let now_instant = Instant::now();
     if !inner.record_rate_limit_hit(&route_name, now_instant, profile.as_deref()) {
@@ -1916,6 +2001,25 @@ impl WebhookPlatform {
             Some(root) => Coalescer::with_store(dispatch, Arc::new(LedgerCoalesceStore { root })),
             None => Coalescer::new(dispatch),
         };
+        if let Some(root) = inner.profile_root().map(Path::to_path_buf) {
+            let ledger = hermes_sqlite::SqliteWebhookLedger::open(&root);
+            match ledger.recover_stale_receipts(
+                now_epoch(),
+                RECEIPT_RECOVERY_STALE_SECONDS,
+                IDEMPOTENCY_TTL_SECONDS,
+            ) {
+                Ok(recovered) if !recovered.is_empty() => {
+                    eprintln!(
+                        "[webhook] recovered {} stale admission receipt(s) on startup",
+                        recovered.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("[webhook] stale receipt recovery failed: {error}");
+                }
+            }
+        }
         let _ = inner.coalescer.set(coalescer);
         Ok(Self {
             inner,
@@ -2155,7 +2259,16 @@ impl Platform for WebhookPlatform {
                 SendErrorKind::Forbidden,
             );
         };
-        self.inner.deliver_message(&info.destination, content).await
+        let result = self.inner.deliver_message(&info.destination, content).await;
+        self.inner.finalize_delivery_receipt(
+            &info,
+            if result.success {
+                "settled"
+            } else {
+                "delivery_failed"
+            },
+        );
+        result
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {

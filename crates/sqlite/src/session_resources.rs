@@ -1245,6 +1245,25 @@ pub fn session_model_config(root: &Path, id: &str) -> Result<Option<Value>> {
         .filter(Value::is_object))
 }
 
+/// Session ids whose `model_config` JSON object carries `key` (non-null), newest first.
+pub fn session_ids_with_model_config_key(root: &Path, key: &str) -> Result<Vec<String>> {
+    let Some(connection) = read_connection(root)? else {
+        return Ok(Vec::new());
+    };
+    let path = format!("$.{key}");
+    let mut statement = connection.prepare(
+        "SELECT session_id FROM session_metadata \
+         WHERE json_valid(model_config) AND json_extract(model_config, ?1) IS NOT NULL \
+         ORDER BY COALESCE(started_at, 0) DESC, session_id DESC",
+    )?;
+    let rows = statement.query_map([path], |row| row.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row?);
+    }
+    Ok(ids)
+}
+
 /// Merge top-level keys into an existing session's `model_config` JSON object.
 ///
 /// Missing rows are left untouched (empty editor/session drafts stay ephemeral until a turn writes

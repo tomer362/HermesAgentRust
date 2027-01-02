@@ -242,26 +242,154 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   `deliver_only`/response sends and direct router replies skip targets confirmed unreachable and
   self-heal/mark whole-chat failures (`docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`, depth slice 4).
 
+## Depth slice 5: Email/SMS/Telegram/Webhook bounded gaps
+
+Bounded follow-up on `feat/platform-messaging-depth5` closing remaining adapter gaps while
+preserving existing behavior and tests.
+
+### Email (`crates/gateway/src/email.rs`)
+- **IMAP ID (RFC 2971)**: after `LOGIN`, a `CAPABILITY` probe is sent and `ID (... "name"
+  "hermes-agent" ...)` is issued only when the server advertises `ID`; rejected `ID` responses
+  are swallowed so `SELECT` still proceeds, and servers without the capability never receive the
+  command (no untagged BYE). Loopback IMAP tests cover absent/accept/reject modes and command
+  ordering.
+- **Outbound charset transcoding**: `outbound_charset` / `EMAIL_OUTBOUND_CHARSET` accepts
+  `auto` (default; CJK bodies transcode to GB18030, ASCII/other bodies stay UTF-8), `utf-8`, and
+  `gb18030`/`gbk`/`gb2312`. Bodies and RFC 2047 subject words are encoded in the selected charset
+  (`Content-Type: text/plain; charset=gb18030`), with UTF-8 fallback on encoding errors.
+- **`message/rfc822` attached messages**: attached messages (including `message/global`, with or
+  without an attachment disposition) are decoded and rendered as a `message/rfc822` document
+  attachment (`[Attached message]` + From/Subject/Date + nested text body) with a filename from
+  the part or nested subject, and nested attachments are extracted recursively within the depth/
+  budget bounds.
+- **Attachment cache and `skip_attachments`**: profile-less adapters cache attachments into the
+  active profile root (`credentials::active_root`) instead of dropping them; `skip_attachments`
+  still skips all attachment/message extraction.
+- **Pairing sender gate + unknown-sender pass-through**: `sender_accepted` consults the profile
+  `PairingStore` (`email` approvals), and `unauthorized_dm_behavior: pair|decline`
+  (`EMAIL_UNAUTHORIZED_DM_BEHAVIOR`) passes authenticated unknown senders through to the router so
+  it can issue a pairing code. Unauthenticated/self/automated/local-part-only senders stay dropped.
+- **Reconnect watcher**: `ReconnectWatcher` (+ `ReconnectStep`) implements exponential backoff
+  (default 30 s → 300 s cap via `reconnect_initial_secs`/`reconnect_max_secs`) and one-shot
+  continuous-outage attention escalation (`reconnect_attention_after_secs`, default 7200 s; emits
+  `email_reconnect_needs_attention` through the fatal handler); `listen` uses the watcher after
+  each failed poll and resets on success.
+- **SMTP IPv4-only fallback seam**: `SmtpClient::connect_smtp_with` retries through the IPv4-only
+  `LineStream::connect_ipv4` path when the primary transport attempt fails; loopback tests cover
+  the fallback seam and IPv4 loopback resolution.
+
+### SMS / Twilio (`crates/gateway/src/sms.rs`)
+- **Message status callbacks**: `StatusCallback` is added to outbound `Messages.json` form posts
+  when `status_callback_url`/`SMS_STATUS_CALLBACK_URL` is configured; signed inbound callback
+  POSTs (`MessageStatus`/`SmsStatus` with no body) are recorded against `MessageSid`
+  (`SmsStatusCallback` with status/error code/to/from/account, bounded 512 FIFO) without
+  dispatching a turn, ignoring other `AccountSid`s and rejecting bad signatures.
+- **Per-profile credential isolation**: `TwilioConfig::from_platform_config` resolves env fallbacks
+  through the target profile's own `ProfileEnv` when `profile_root` is set, so secondary profiles
+  use their own `TWILIO_*` credentials.
+- **Proxy and shared-listener multiplexing**: `proxy_url`/`SMS_PROXY` builds the REST client
+  through the shared proxy bootstrap; `shared_listener`/`SMS_SHARED_LISTENER` skips binding in
+  `connect`, `webhook_router` exposes `/webhooks/twilio`, `/p/{profile}/webhooks/twilio` and
+  `/health` for a shared ingress, and `with_listener` injects a pre-bound listener for `listen`.
+- **Standalone outbound sender**: `SmsStandaloneSender` is registered as the `sms` entry's
+  `standalone_sender`, resolving scoped credentials, stripping markdown, chunking at 1600 chars,
+  applying the proxy and mapping Twilio errors.
+
+### Telegram (`crates/gateway/src/telegram/{events,topics,menu}.rs`, `telegram.rs`)
+- **Inbound platform-event triggers**: `normalize_platform_event` maps `message_reaction` to
+  `reaction` (`emojis`, `custom_emoji_ids`, chat/message ids, bounded) and `edited_message` to
+  `message_edited` (chat/message/forum-topic ids, bounded text/caption, UTC `edited_at`);
+  `platform_event_source` extracts the actor/editor chat source; `with_platform_event_handler`
+  receives authorized envelopes (allowlists/config/pairing, fail-closed) from polling and webhook
+  dispatch. Polling `allowed_updates` includes the two update types only when a handler is set.
+- **DM topic lanes**: `ensure_dm_topic` creates missing private-chat topics with
+  `createForumTopic` (configured icon fields, duplicate/not-a-forum errors swallowed),
+  `rename_dm_topic` calls `editForumTopic`, `setup_dm_topics` loads persisted/config lanes at
+  connect, and bindings persist atomically (0600) to
+  `<profile>/gateway/telegram_dm_topics.json`; `dm_topic_thread_id` resolves cached/config/
+  persisted bindings.
+- **Pairing-store callback authorization**: callback queries, inline queries and vault-code
+  replies consult the profile `PairingStore` (injected via `with_pairing_store` or opened from
+  `profile`) in addition to allowlists/config.
+- **CLI command registry projection**: `set_process_command_catalog`/`process_command_catalog`
+  expose a process-wide CLI command catalog; `entry()` snapshots it into each adapter and
+  `merge_menu_candidates` merges it with configured `command_menu.commands` (configured entries
+  win) for both the Telegram menu and inline catalog; the CLI gateway run projects
+  `slash_registry::telegram_command_catalog()` before serving.
+
+### Discord / Matrix
+- Discord: `no_thread_channels`/`DISCORD_NO_THREAD_CHANNELS` and
+  `free_response_auto_thread`/`DISCORD_FREE_RESPONSE_AUTO_THREAD` gate auto-threading (inline
+  replies for configured no-thread and free-response channels unless opted in).
+- Matrix: choice pickers now redact their seeded reaction controls on resolution and lazy expiry,
+  matching model pickers.
+
+### Webhook durability, paused routes and dashboard restart
+- **Paused-profile refusal** (`profile_routing::profile_is_parked`, `webhook.rs`): deliveries
+  routed to a profile home carrying `gateway.parked` (bare `profile_routes` or `/p/<profile>/`)
+  answer 503 with `Retry-After: 30` before rate-limit/delivery-id recording, naming the profile for
+  explicit prefixes; after unparking the same delivery id is accepted rather than answered
+  duplicate.
+- **Outbound hook idempotence, force reload and secret re-resolution** (`webhook/outbound.rs`,
+  `webhook/outbound_runtime.rs`): `OutboundWebhookDispatcher::register` is idempotent per
+  instance (pointer dedupe, count helper), `OutboundWebhookHooks::reload_profile`/`unload_profile`
+  rebuild/drop only one profile's cached dispatcher across plugin force-reloads and multiplexed
+  managers, restored durable queue rows re-resolve `secret_env`/target from current profile config
+  at drain time (rotated secrets sign with the new secret; removed targets drop their rows), and
+  `target_secret_from_profile` exposes the resolver.
+- **Receipt generations and recovery** (`crates/sqlite/src/webhook_ledger.rs`, `webhook.rs`):
+  admission claims bump a persisted `generation` (legacy tables migrate), `finalize_receipt` only
+  settles the matching generation and refuses terminal overwrite, successful webhook `send`
+  finalizes `settled`/`delivery_failed`, and adapter startup marks stale non-terminal
+  `admitting`/`admitted` receipts `admission_failed` while releasing their delivery ids for retry.
+- **Dashboard restart watcher seam** (`api_server/dashboard/webhooks.rs`): live-session refusal
+  reads fresh `gateway_runtime.json` (alive owner pid + active turns/sessions) and reports
+  `restart_busy` before spawning; `RestartCoalesce` reuses same-profile spawns within the 10 s
+  cooldown and refuses another profile; the process launcher writes
+  `<profile>/logs/gateway-restart.log` and `restart_log_last_line` extracts the bounded last line
+  (ANSI-stripped, latest-section fallback).
+
+### Tests
+- Email: IMAP ID modes/order, GB18030 body/subject round-trip and UTF-8 fallback/auto, rfc822
+  attached-message rendering + nested attachment + subject filename, profile-less active-root
+  caching, pairing/unknown-sender gate, reconnect backoff/attention fake clock, IPv4 fallback.
+- SMS: proxy/status/shared/profile config scoping, outbound StatusCallback + inbound signed
+  callback recording/rejection/account isolation, shared-listener router, standalone sender
+  loopback/scoping/missing config.
+- Telegram: event normalization bounds + authorized/unauthorized dispatch + polling updates,
+  pairing-store callback authorization, DM topic create/persist/reload/rename/force-create and
+  error swallowing, CLI catalog merge/projection.
+- Discord: no-thread/free-response auto-thread gates; Matrix: choice picker reaction redaction.
+- Webhook: parked profile/bare route 503 + Retry-After + no durable record + unpark retry,
+  outbound idempotent registration/reload/unload, restored queue secret rotation/target removal,
+  receipt generation finalization/recovery/migration, dashboard live-busy restart refusal, restart
+  coalescing/log helper.
+
 ## Remaining gaps
 
 - Webhook ingress: `/p/<profile>/` uses the routed profile home for scripts/skills/home
-  channel/cron/mirror/gh tokens and bare routes now resolve `profile_routes`, but the port still
+  channel/cron/mirror/gh tokens and bare routes resolve `profile_routes`, but the port still
   serves one launch profile's listener without multiplexed profile adapter registries or full
   shared-bot target routing. Coalescer snapshots live in the base profile's ledger (routed profile
-  is carried in the snapshot); full upstream durable session-authority admission ledger, per-run
-  receipt finalization/generation recovery and paused-profile `profile_routes` refusal are not
-  ported. Legacy body-only V1 signatures are intentionally rejected. Dashboard auto-restart is a
-  seam with a detached default process launcher rather than the upstream restart-watcher PID/log
-  lifecycle and live-session busy refusal.
-- Outbound webhooks: idempotent registration bookkeeping across plugin force-reloads and
-  multiplexed per-profile plugin managers remains process-local; durable queue rows re-resolve
-  secrets from current profile config (a target removed before restart drops its stale rows).
-- Email: no IMAP ID extension, no IPv4-only fallback/proxy support, no full reconnect watcher
-  with backoff/pairing notification, no GB18030/character-set transcoding for outbound bodies
-  beyond RFC 2047/2231 headers, and `message/rfc822` attached messages are treated as opaque
-  attachments. STARTTLS/TLS paths are implemented via rustls but loopback tests exercise
-  plaintext; `skip_attachments`/profile-less attachments are dropped rather than cached.
-- SMS: text-only (no MMS media, no message status callbacks), no per-profile scoped credential
-  isolation beyond the caller's resolved config, no proxy support/shared-listener multiplexing,
-  no standalone outbound sender outside the gateway platform, and inbound signature validation
-  requires the configured public webhook URL (insecure mode is explicit opt-in).
+  is carried in the snapshot); full upstream durable session-authority admission ledger and
+  cross-process run-receipt generation recovery are approximated by the local receipt generation/
+  stale-recovery seam above, and paused-profile refusal checks the `gateway.parked` marker rather
+  than the full multiplexed authority registry. Legacy body-only V1 signatures are intentionally
+  rejected. Dashboard auto-restart is a seam with a detached default process launcher plus
+  coalescing/log/live-busy refusal; it does not track child exit codes or gate on launchd drain
+  budgets.
+- Outbound webhooks: idempotent registration and force-reload replacement are per-profile in the
+  Rust host (`reload_profile` API); there is no automatic Python plugin-manager hook, and
+  multiplexed profile managers must call the reload seam after plugin/config reloads.
+- Email: no IMAP/SMTP proxy support, no full cross-process reconnect watcher (in-process backoff/
+  attention watcher only; reconnects rely on the host adapter recreate path), and TLS/STARTTLS
+  endpoints and IPv4 fallback are covered by seams/loopback rather than live TLS servers.
+  `message/rfc822` is rendered as a text document attachment (no nested message threading).
+- SMS: text-only (no MMS media), no signature-independent status callback replay protection
+  beyond SID upsert, and no outbound message-status polling; proxy is wired into the REST client
+  but not the inbound listener.
+- Telegram: rich-message (`sendRichMessage`) formatting, model-picker expensive-model
+  confirmation warning, and live slash-confirm callback binding remain unported; DM topic seed
+  messages are not sent when creating a topic; pairing-store authorization is wired for callbacks/
+  inline/vault replies, not for all media downloads. CLI command projection includes the full CLI
+  registry (no gateway-only/plugin/skill dynamic catalog gating).
