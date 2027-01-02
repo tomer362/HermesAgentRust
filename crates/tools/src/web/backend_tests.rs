@@ -2043,6 +2043,134 @@ fn xai_pool_401_then_second_account(path: &str, _: &Value) -> (u16, Value) {
     )
 }
 
+#[derive(Clone)]
+struct XaiPeerState {
+    profile: std::path::PathBuf,
+    calls: Calls,
+    attempts: Arc<AtomicUsize>,
+}
+
+async fn xai_peer_handler(
+    State(state): State<XaiPeerState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> (StatusCode, String) {
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    state.calls.lock().unwrap().push(Call {
+        method: method.to_string(),
+        target: uri.to_string(),
+        headers,
+        body,
+    });
+    if uri.path() == "/oauth/token" {
+        // A sibling process wins the single-use refresh rotation and persists the rotated row
+        // before our POST returns its consumed-token error.
+        let path = state.profile.join("auth.json");
+        let mut stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if let Some(rows) = stored["credential_pool"]["xai-oauth"].as_array_mut() {
+            for row in rows {
+                if row["id"] == "row-a" {
+                    row["access_token"] = json!("fresh-peer");
+                    row["refresh_token"] = json!("rt-peer");
+                }
+            }
+        }
+        std::fs::write(&path, stored.to_string()).unwrap();
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_grant"}).to_string(),
+        );
+    }
+    if uri.path() == "/v1/responses" {
+        if state.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return (
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "unauthorized"}).to_string(),
+            );
+        }
+        let text = "{\"results\":[{\"title\":\"Peer rotated\",\"url\":\"https://x.ai/peer\",\"description\":\"ok\"}]}";
+        return (
+            StatusCode::OK,
+            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]})
+                .to_string(),
+        );
+    }
+    (StatusCode::NOT_FOUND, "{}".to_owned())
+}
+
+#[tokio::test]
+async fn xai_oauth_401_adopts_peer_rotated_pool_row_without_marking_dead() {
+    let profile = tempfile::tempdir().unwrap();
+    let calls = Calls::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let state = XaiPeerState {
+        profile: profile.path().to_path_buf(),
+        calls: Arc::clone(&calls),
+        attempts,
+    };
+    let app = Router::new().fallback(xai_peer_handler).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = format!("http://{address}");
+    let endpoint = format!("{api}/oauth/token");
+    std::fs::write(
+        profile.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": {"xai-oauth": [
+                {"id": "row-a", "label": "a", "auth_type": "oauth", "priority": 0,
+                 "source": "manual:device_code", "access_token": "stale-a",
+                 "refresh_token": "rt-a", "base_url": "https://api.x.ai/v1",
+                 "token_endpoint": endpoint}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let web = tool(Settings {
+        config: pinned("xai"),
+        profile: Some(profile.path().to_path_buf()),
+        xai_api_key: Some("stale-a".into()),
+        xai_base_url: Some(format!("{api}/v1")),
+        xai_oauth: true,
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "peer rotation"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["data"]["web"][0]["url"], "https://x.ai/peer");
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        3,
+        "{:?}",
+        calls.iter().map(|c| &c.target).collect::<Vec<_>>()
+    );
+    assert_eq!(calls[0].target, "/v1/responses");
+    assert_eq!(
+        header(&calls[0], "authorization").as_deref(),
+        Some("Bearer stale-a")
+    );
+    assert_eq!(calls[1].target, "/oauth/token");
+    assert_eq!(calls[2].target, "/v1/responses");
+    assert_eq!(
+        header(&calls[2], "authorization").as_deref(),
+        Some("Bearer fresh-peer")
+    );
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(profile.path().join("auth.json")).unwrap())
+            .unwrap();
+    let row = &stored["credential_pool"]["xai-oauth"][0];
+    assert_eq!(row["access_token"], "fresh-peer");
+    assert_eq!(row["refresh_token"], "rt-peer");
+    assert_ne!(row["last_status"], "dead");
+    assert_ne!(row["last_status"], "exhausted");
+}
+
 #[tokio::test]
 async fn xai_oauth_401_failed_refresh_rotates_to_next_healthy_pool_row() {
     let (api, api_calls) = serve(xai_pool_401_then_second_account).await;

@@ -188,18 +188,68 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
   `media::pinned_download_client` with the same policy seam (`with_download_policy`) instead of
   its own unpinned client.
 
+### Depth slice 4: normalized Portal account snapshot cache and xAI peer rotation adoption
+
+- **Normalized Portal account snapshot and identity-bound cache**
+  (`crates/providers/src/nous_account.rs`, `crates/providers/src/lib.rs`): ports
+  `hermes_cli/nous_account.py`'s normalized `NousPortalAccountInfo` (source, identity, org/user,
+  entitlement, paid-service-access details, tool access, usage window, subscription, raw
+  claims/account, error/failure, account tier, managed-tools flag) with JWT claim snapshots (60s
+  TTL floor), `/api/oauth/account` payload coercion (bool/int/float/string/gauges tuple coercers,
+  member spend-cap/credit numbers, legacy plan fields), `credential_pool.nous` portal-OAuth row and
+  inference-key-only fallbacks, guest/welcome-trial `held_connectors_token` rules, and
+  `stored_token_account_info` (60s skew, never refreshes). `get_nous_portal_account_info_with`
+  probes through injectable `PortalAccountSeams` (auth store, token resolver, HTTP probe, guest
+  policy, env) and `PortalAccountOptions` (force-fresh, TTL, wall/monotonic clock); fresh reads
+  cache for 60s under `(portal base, sha256(token))`, successful snapshots are bound to the login
+  identity (portal + JWT `sub`/`org_id`, else the token hash) so a same-account refresh stays
+  readable while an account/org/portal switch or logout hides the snapshot; error snapshots are
+  never cached. `cached_nous_portal_account_info[_at]` is cache-only and never raises.
+- **Portal billing/entitlement copy** (`nous_account.rs`): billing/top-up URLs (org slug
+  percent-encoded, blank slug falls back to `/billing?topup=open`), free-tier anonymous-tier copy
+  (case/whitespace-insensitive, in-chat vs terminal), full entitlement message matrix
+  (logged-out/inference-key-only, lookup-failure details, refresh hint, account_missing,
+  no_usable_credits/member-spend-cap/exhausted/plan/active-subscription copy, coverage-category
+  neutral nudge), `format_usage_window_block_guidance` (complete all-scope window gate, pause
+  copy, keep-going/credits action rules, auto top-up nudge) and `nous_policy_notice`.
+- **Picker wiring** (`crates/providers/src/model_picker_usage.rs`): `PickerUsage::from_portal_account`
+  derives window-plan chrome from the normalized snapshot; `nous_picker_usage[_with]` is cache-only
+  by default, reads `any_age` stale snapshots for plan shape, and with `warm` fetches once only
+  when no fresh snapshot exists, forcing the fetch only for a known complete window plan.
+- **xAI OAuth peer-rotation adoption** (`crates/tools/src/web/managed.rs`): a 401 refresh now
+  re-reads the persisted pool row (and, for upstream `device_code` rows, the
+  `providers.xai-oauth.tokens` singleton) before and after a failed refresh POST; a fresh,
+  non-stale, non-expiring, non-dead/exhausted peer rotation is adopted without spending the
+  refresh token or marking the row dead. The existing dead-row quarantine and
+  `mark_exhausted_and_rotate` fallback to the next healthy row remain.
+
+## Tests
+
+- `crates/providers/tests/nous_account_depth.rs`: fresh payload normalization/cache reuse, spend
+  cap coercion and copy, inference-key-only snapshot, pool OAuth JWT/force-fresh probes, JWT
+  claims/TTL floor/force-fresh, cache identity binding across token refresh/account/org/portal
+  switch/logout and TTL/any_age, guest/welcome-trial token selection and failed-lookup anonymous
+  copy, error snapshot non-caching and lookup-error copy, full entitlement message matrix,
+  billing/top-up URLs, usage-window guidance matrix, stored-token no-refresh/skew/hidden-guest
+  cases, held-token skew, account identity hashing, env portal override, policy notice, and picker
+  usage/warm-cache refetch behavior.
+- `crates/tools/src/web/backend_tests.rs`: `xai_oauth_401_adopts_peer_rotated_pool_row_without_marking_dead`
+  drives a deterministic loopback token endpoint that persists a peer rotation while answering
+  the stale refresh POST with `invalid_grant`, proving the retry adopts the peer bearer and the
+  row is not marked dead/exhausted.
+
 ## Remaining gaps
 
-- Managed entitlement probing now covers the `credential_pool.nous` OAuth-row and
-  inference-key-only fallbacks; the broader normalized Portal account snapshot cache/TTL identity
-  binding and cached error copy used by UI pickers (`cached_nous_portal_account_info`) remain
-  outside this web slice.
+- Dashboard/CLI billing, usage and status routes still format from their existing payload
+  builders; wiring every UI surface through the new normalized Portal snapshot cache is a
+  follow-up (the normalized snapshot and picker usage seam are in place).
 - Exa/Parallel are REST clients rather than lazy Python SDKs: the SDK-missing path is an injected
   error seam, and only one bounded transient retry is performed instead of the vendors' full SDK
   retry/timeout policy.
-- xAI OAuth refresh recovers to the next pool row through `Pool::mark_exhausted_and_rotate`; the
-  full upstream `try_refresh_matching` adopt-peer-rotation-without-spend path and non-xAI pool
-  providers are outside this web slice.
+- xAI OAuth adopts peer rotations persisted in its own pool row (and `device_code` singletons) and
+  falls back to the next healthy pool row on failed refresh; the generic `try_refresh_matching`
+  adopt-peer path for non-xAI pool providers, and singleton adoption for Rust's
+  `manual:device_code`-seeded xAI rows, remain outside this web slice.
 - `WEB_TOOLS_DEBUG` still records call parameters verbatim (matching upstream) and the env
   snapshot is per-process first use rather than literally at module import.
 - Host-allowlisted media fetches (dashboard `/api/media/proxy`, Buzz attachments and shared
