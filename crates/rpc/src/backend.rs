@@ -271,6 +271,14 @@ pub trait TurnRunner: Send + Sync {
         None
     }
 
+    /// Language-pack layers dynamically registered by the profile's loaded plugin host
+    /// (`ctx.register_locale` / `register_locale_dir`); empty when no host has been loaded yet.
+    async fn plugin_locale_registrations(
+        &self,
+    ) -> Vec<hermes_tools::plugins::PluginLocaleRegistration> {
+        Vec::new()
+    }
+
     /// Run one bounded manual context compression (`session.compress`).
     async fn compress(
         &self,
@@ -514,6 +522,18 @@ impl TurnRunner for ProfileBackend {
 
     async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
         self.hook_runtime().await.invoke_hook(name, payload).await
+    }
+
+    async fn plugin_locale_registrations(
+        &self,
+    ) -> Vec<hermes_tools::plugins::PluginLocaleRegistration> {
+        let Some(runtime) = self.hook_runtime.get() else {
+            return Vec::new();
+        };
+        match runtime.plugin_host() {
+            Some(host) => host.locale_registrations().await,
+            None => Vec::new(),
+        }
     }
 
     fn auxiliary_call_observer(
@@ -1334,6 +1354,7 @@ impl ProfileBackend {
                 compaction: None,
                 approval_context: host_approval_context,
                 process_registry: Some(process_view.clone()),
+                hooks: Some(Arc::clone(&plugin_runtime) as Arc<dyn hermes_runtime::TurnHooks>),
             },
         ));
         let registry = self.subagent_registry(Arc::clone(&host), &root);

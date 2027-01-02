@@ -52,6 +52,9 @@ mod non_unix {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for key in &spec.env_remove {
+            command.env_remove(key);
+        }
         command
     }
 
@@ -271,6 +274,9 @@ mod unix {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        for key in &spec.env_remove {
+            command.env_remove(key);
+        }
         command
     }
 

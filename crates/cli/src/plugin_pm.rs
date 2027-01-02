@@ -14,6 +14,98 @@ use hermes_tools::plugins::pm::{
     self, PmOptions, PmState, ProcessPmRunner, PythonDeclaration, read_python_declaration,
 };
 
+fn valid_policy_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(char::is_control)
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn valid_policy_text(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Apply `plugins.pm` mirror/release-age policy from profile config and env overrides.
+/// `HERMES_PM_RELEASE_AGE_DAYS` overrides `plugins.pm.release_age_days` (0 disables).
+/// `plugins.pm.index_url` / `extra_index_url` / `trusted_host` / `npm_registry` seed the
+/// scrubbed child env through [`PmOptions::ambient_env`] with validated values.
+pub(crate) fn apply_pm_policy(root: &Path, mut options: PmOptions) -> PmOptions {
+    let mut release_age: Option<u32> = None;
+    let mut mirror: Vec<(&'static str, String)> = Vec::new();
+    if let Ok(text) = crate::profiles::read_config(root)
+        && !text.trim().is_empty()
+        && let Ok(config) = hermes_config::document::parse_document(&text)
+    {
+        if let Some(days) =
+            hermes_config::document::get_path(&config, "plugins.pm.release_age_days")
+                .ok()
+                .flatten()
+                .and_then(serde_json::Value::as_u64)
+                .filter(|days| *days <= 3650)
+        {
+            release_age = (days > 0).then_some(days as u32);
+        }
+        let field = |path: &str| {
+            hermes_config::document::get_path(&config, path)
+                .ok()
+                .flatten()
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        if let Some(url) = field("plugins.pm.index_url")
+            .as_deref()
+            .and_then(valid_policy_url)
+        {
+            mirror.push(("PIP_INDEX_URL", url));
+        }
+        if let Some(url) = field("plugins.pm.extra_index_url")
+            .as_deref()
+            .and_then(valid_policy_url)
+        {
+            mirror.push(("PIP_EXTRA_INDEX_URL", url));
+        }
+        if let Some(host) = field("plugins.pm.trusted_host")
+            .as_deref()
+            .and_then(valid_policy_text)
+        {
+            mirror.push(("PIP_TRUSTED_HOST", host));
+        }
+        if let Some(url) = field("plugins.pm.npm_registry")
+            .as_deref()
+            .and_then(valid_policy_url)
+        {
+            mirror.push(("NPM_CONFIG_REGISTRY", url));
+        }
+    }
+    if let Ok(value) = std::env::var("HERMES_PM_RELEASE_AGE_DAYS")
+        && let Ok(days) = value.trim().parse::<u64>()
+        && days <= 3650
+    {
+        release_age = (days > 0).then_some(days as u32);
+    }
+    options = options.with_release_age_days(release_age);
+    if !mirror.is_empty() {
+        let mut ambient = options
+            .ambient_env
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect());
+        for (key, value) in mirror {
+            ambient.insert(key.to_owned(), value);
+        }
+        options.ambient_env = Some(ambient);
+    }
+    options
+}
+
 pub(crate) fn offline_requested(explicit: bool) -> bool {
     explicit
         || std::env::var("HERMES_PM_OFFLINE")
@@ -92,8 +184,11 @@ pub(crate) fn prepare_install_dependencies(
             false
         };
         if install_node {
-            let options = PmOptions::gated(true, offline_requested(false) || config_offline(root))
-                .with_env_timeout();
+            let options = apply_pm_policy(
+                root,
+                PmOptions::gated(true, offline_requested(false) || config_offline(root))
+                    .with_env_timeout(),
+            );
             let runner = default_runner();
             match pm::install_node_sidecar(root, plugin_dir, &options, &runner) {
                 Ok(Some(outcome)) => {
@@ -151,8 +246,10 @@ pub(crate) fn prepare_install_dependencies(
             });
         }
     }
-    let options =
-        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout();
+    let options = apply_pm_policy(
+        root,
+        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout(),
+    );
     let runner = default_runner();
     let outcome = match pm::install_plugin_dependencies(root, name, plugin_dir, &options, &runner) {
         Ok(outcome) => outcome,
@@ -187,6 +284,79 @@ fn recorded_requirements(root: &Path, owner: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn refresh_node_sidecar_after_update(
+    root: &Path,
+    name: &str,
+    plugin_dir: &Path,
+    interactive: bool,
+    yes_node: bool,
+) {
+    if !pm::node_sidecar_present(plugin_dir) {
+        return;
+    }
+    let install = if yes_node {
+        true
+    } else if interactive {
+        println!("\n{name} declares Node dependencies (package.json).");
+        ask_yes("  Refresh them in the plugin's own node_modules now? [y/N]: ")
+    } else {
+        eprintln!(
+            "warning: plugin '{name}' updated with a Node sidecar (package.json); pass --yes-node to refresh it."
+        );
+        false
+    };
+    if !install {
+        return;
+    }
+    let options = apply_pm_policy(
+        root,
+        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout(),
+    );
+    let runner = default_runner();
+    match pm::install_node_sidecar(root, plugin_dir, &options, &runner) {
+        Ok(Some(outcome)) => {
+            println!(
+                "\u{2713} Node dependencies refreshed for {name}: {}",
+                outcome.executed_steps.join(", ")
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("warning: Node dependencies for {name}: {error}");
+        }
+    }
+}
+
+/// Uninstall a removed plugin's recorded PM requirements and authored package (best effort).
+pub(crate) fn cleanup_removed_plugin(root: &Path, name: &str) -> Result<()> {
+    let owners = pm::list_pm_owners(root).map_err(format_pm_error)?;
+    let Some(owner) = [name.to_owned()]
+        .into_iter()
+        .find(|candidate| owners.contains_key(candidate))
+    else {
+        return Ok(());
+    };
+    let Some(entry) = owners.get(&owner) else {
+        return Ok(());
+    };
+    if entry.requirements.is_empty() && entry.plugin_package.is_none() {
+        return Ok(());
+    }
+    let options = apply_pm_policy(root, PmOptions::gated(true, true).with_env_timeout());
+    let runner = default_runner();
+    match pm::remove_requirements(root, Some(&owner), &[], &options, &runner) {
+        Ok(outcome) if !outcome.executed_steps.is_empty() => {
+            println!(
+                "Removed PM packages for {owner}: {}",
+                outcome.executed_steps.join(", ")
+            );
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
 /// Dependency admission after `plugins update`: installs newly declared/changed requirements when
 /// consented; otherwise keeps the plugin installed but disabled with a clear reason. Returns an
 /// error when an explicitly requested (`--yes-deps`) install fails or admission refuses.
@@ -195,12 +365,14 @@ pub(crate) fn admit_after_update(
     name: &str,
     interactive: bool,
     yes_deps: bool,
+    yes_node: bool,
 ) -> Result<()> {
     let Some((_dir_name, plugin_dir, _manifest)) =
         crate::plugins_cmd::installed_plugin_for_command(root, name)
     else {
         return Ok(());
     };
+    refresh_node_sidecar_after_update(root, name, &plugin_dir, interactive, yes_node);
     let declaration = match declaration_or_error(name, &plugin_dir) {
         Ok(declaration) => declaration,
         Err(reason) => {
@@ -256,8 +428,10 @@ pub(crate) fn admit_after_update(
             return Ok(());
         }
     }
-    let options =
-        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout();
+    let options = apply_pm_policy(
+        root,
+        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout(),
+    );
     let runner = default_runner();
     match pm::install_plugin_dependencies(root, name, &plugin_dir, &options, &runner) {
         Ok(outcome) => {
@@ -322,8 +496,10 @@ pub(crate) fn install_deps_for_doctor(
             bail!("Python dependency install declined.");
         }
     }
-    let options =
-        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout();
+    let options = apply_pm_policy(
+        root,
+        PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout(),
+    );
     let runner = default_runner();
     pm::install_plugin_dependencies(root, name, plugin_dir, &options, &runner)
         .map_err(|error| anyhow::anyhow!("{error}"))

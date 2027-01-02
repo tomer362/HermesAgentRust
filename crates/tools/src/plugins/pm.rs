@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -181,6 +182,10 @@ pub struct PythonDeclaration {
     pub pyproject: Option<PathBuf>,
     pub pyproject_installs: bool,
     pub external: bool,
+    /// Normalized distribution name installed from an authored `pyproject.toml` plugin package
+    /// (`[project].name`, falling back to the manifest name), tracked so remove/update can
+    /// uninstall it from the profile PM environment.
+    pub package_name: Option<String>,
 }
 
 impl PythonDeclaration {
@@ -260,6 +265,7 @@ pub fn read_python_declaration(plugin_dir: &Path) -> Result<PythonDeclaration, P
     let mut requires_python: Option<String> = None;
     let mut pyproject_installs = false;
     let mut project_owned = false;
+    let mut package_name: Option<String> = None;
 
     match fs::read_to_string(&pyproject_path) {
         Ok(text) => {
@@ -270,6 +276,9 @@ pub fn read_python_declaration(plugin_dir: &Path) -> Result<PythonDeclaration, P
                 })?;
                 if let Some(project) = document.get("project").and_then(toml::Value::as_table) {
                     project_owned = true;
+                    if let Some(name) = project.get("name").and_then(toml::Value::as_str) {
+                        package_name = normalized_requirement_name(name);
+                    }
                     if let Some(deps) = project.get("dependencies") {
                         let Some(items) = deps.as_array() else {
                             return Err(PmError::Declaration(format!(
@@ -371,6 +380,14 @@ pub fn read_python_declaration(plugin_dir: &Path) -> Result<PythonDeclaration, P
         deduped.clear();
         pyproject_installs = false;
     }
+    if !pyproject_installs {
+        package_name = None;
+    } else if package_name.is_none() {
+        package_name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(normalized_requirement_name);
+    }
     Ok(PythonDeclaration {
         requirements: deduped,
         requires_python,
@@ -381,6 +398,7 @@ pub fn read_python_declaration(plugin_dir: &Path) -> Result<PythonDeclaration, P
         },
         pyproject_installs,
         external,
+        package_name,
     })
 }
 
@@ -913,6 +931,11 @@ pub struct PmOptions {
     pub timeout: Duration,
     pub interpreter: Option<PathBuf>,
     pub ambient_env: Option<BTreeMap<String, String>>,
+    /// Optional PyPI release-age policy (`plugins.pm.release_age_days`): pip receives
+    /// `--uploaded-prior-to=<now - days>` on resolution commands.
+    pub release_age_days: Option<u32>,
+    /// Injectable clock for deterministic release-age cutoffs in tests.
+    pub clock_epoch_seconds: Option<i64>,
 }
 
 impl Default for PmOptions {
@@ -925,6 +948,8 @@ impl Default for PmOptions {
             timeout: Duration::from_secs(DEFAULT_PM_TIMEOUT_SECONDS),
             interpreter: None,
             ambient_env: None,
+            release_age_days: None,
+            clock_epoch_seconds: None,
         }
     }
 }
@@ -944,6 +969,34 @@ impl PmOptions {
     pub fn with_upgrade(mut self, upgrade: bool) -> Self {
         self.upgrade = upgrade;
         self
+    }
+
+    /// Enable a bounded release-age policy: packages uploaded within `days` days are excluded.
+    /// `0` or out-of-range values disable the policy (bounded to 3650 days).
+    #[must_use]
+    pub fn with_release_age_days(mut self, days: Option<u32>) -> Self {
+        self.release_age_days = days.filter(|days| (1..=3650).contains(days));
+        self
+    }
+
+    /// Inject the clock used to compute the release-age cutoff (tests).
+    #[must_use]
+    pub fn with_clock(mut self, epoch_seconds: i64) -> Self {
+        self.clock_epoch_seconds = Some(epoch_seconds);
+        self
+    }
+
+    /// ISO-8601 UTC cutoff passed to pip as `--uploaded-prior-to`, when release-age is enabled.
+    pub fn release_age_cutoff(&self) -> Option<String> {
+        let days = self.release_age_days?;
+        let now = self.clock_epoch_seconds.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64)
+        });
+        let cutoff = now.checked_sub(i64::from(days) * 86_400)?;
+        DateTime::<Utc>::from_timestamp(cutoff, 0)
+            .map(|value| value.format("%Y-%m-%dT%H:%M:%SZ").to_string())
     }
 
     /// Resolve `HERMES_PM_TIMEOUT_SECONDS` with the same bounded clamping as plugin timeouts.
@@ -1013,6 +1066,9 @@ pub struct PmOwnerState {
     /// Deterministic SHA-256 digest of the sorted requirement set (lock integrity marker).
     #[serde(default)]
     pub requirements_hash: String,
+    /// Distribution installed from an authored `pyproject.toml` plugin package, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_package: Option<String>,
 }
 
 /// Durable requirement lock artifact (`<profile>/pm/lock.json`), mirroring the state owners.
@@ -1027,6 +1083,8 @@ pub struct PmLock {
 pub struct PmLockOwner {
     pub requirements: Vec<String>,
     pub requirements_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_package: Option<String>,
 }
 
 /// Deterministic hash of a requirement set (normalized names sorted, original specs included).
@@ -1133,6 +1191,23 @@ fn is_safe_env_key(key: &str) -> bool {
         || key.starts_with("XDG_")
 }
 
+/// Validate one forwarded mirror/transport value: non-empty, bounded, no control/NUL bytes;
+/// URL settings must be http(s). Fail-closed to `None` on anything suspicious.
+fn sanitize_mirror_value(value: &str, require_url: bool) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    if require_url && !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Fail-closed environment for PM subprocesses. Public so unit tests can assert ambient
 /// credentials never cross into package-manager commands.
 pub fn build_pm_env(
@@ -1145,6 +1220,34 @@ pub fn build_pm_env(
         if is_safe_env_key(key) && value.len() <= 64 * 1024 && !value.contains('\0') {
             env.insert(key.clone(), value.clone());
         }
+    }
+    // Mirror / index policy: forward a narrow, validated allowlist of package-index knobs so a
+    // configured PyPI mirror still resolves while ambient credentials stay scrubbed. A pip-only
+    // mirror (`PIP_INDEX_URL`) is preferred; `UV_INDEX_URL` bridges when pip has none.
+    for key in [
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_TRUSTED_HOST",
+        "PIP_CERT",
+        "PIP_CLIENT_CERT",
+        "PIP_PROXY",
+        "PIP_TIMEOUT",
+        "PIP_RETRIES",
+    ] {
+        let url_key = matches!(key, "PIP_INDEX_URL" | "PIP_EXTRA_INDEX_URL" | "PIP_PROXY");
+        if let Some(value) = ambient
+            .get(key)
+            .and_then(|value| sanitize_mirror_value(value, url_key))
+        {
+            env.insert(key.to_owned(), value);
+        }
+    }
+    if !env.contains_key("PIP_INDEX_URL")
+        && let Some(value) = ambient
+            .get("UV_INDEX_URL")
+            .and_then(|value| sanitize_mirror_value(value, true))
+    {
+        env.insert("PIP_INDEX_URL".to_owned(), value);
     }
     env.insert(
         "HERMES_HOME".to_owned(),
@@ -1305,6 +1408,9 @@ fn build_plan_with_package(
             if options.upgrade {
                 args.push("--upgrade".to_owned());
             }
+            if let Some(cutoff) = options.release_age_cutoff() {
+                args.push(format!("--uploaded-prior-to={cutoff}"));
+            }
             args.extend(requirements.iter().cloned());
             steps.push(step(
                 profile,
@@ -1451,7 +1557,14 @@ pub fn plan_plugin_install(
     let declaration = read_python_declaration(plugin_dir)?;
     let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
     let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
-    let plan = build_plan_with_package(
+    let previous_package = owner_plugin_package(profile, plugin);
+    let current_package = if declaration.pyproject_installs {
+        declaration.package_name.as_deref()
+    } else {
+        None
+    };
+    let stale = stale_plugin_packages(previous_package.as_deref(), current_package);
+    let mut plan = build_plan_with_package(
         profile,
         PmAction::Install,
         Some(plugin),
@@ -1460,6 +1573,7 @@ pub fn plan_plugin_install(
         admission.warnings.clone(),
         plugin_package,
     )?;
+    append_uninstall_plugin_package(profile, options, &mut plan, &stale);
     Ok((plan, admission))
 }
 
@@ -1656,6 +1770,7 @@ fn lock_from_state(state: &PmState) -> PmLock {
                     PmLockOwner {
                         requirements: entry.requirements.clone(),
                         requirements_hash: entry.requirements_hash.clone(),
+                        plugin_package: entry.plugin_package.clone(),
                     },
                 )
             })
@@ -1725,6 +1840,10 @@ fn update_owner_state(
     match requirements {
         Some(requirements) => {
             let requirements_hash = requirement_set_hash(&requirements);
+            let plugin_package = state
+                .owners
+                .get(owner)
+                .and_then(|entry| entry.plugin_package.clone());
             state.owners.insert(
                 owner.to_owned(),
                 PmOwnerState {
@@ -1732,6 +1851,7 @@ fn update_owner_state(
                     verified,
                     environment: pm_environment_dir(profile),
                     requirements_hash,
+                    plugin_package,
                 },
             );
         }
@@ -1740,6 +1860,81 @@ fn update_owner_state(
         }
     }
     write_state(profile, &state)
+}
+
+/// Record or clear the plugin-package distribution owned by an existing PM owner.
+fn set_owner_plugin_package(
+    profile: &Path,
+    owner: &str,
+    package: Option<String>,
+) -> Result<(), PmError> {
+    let package = package.and_then(|name| normalized_requirement_name(&name));
+    let mut state = read_state(profile)?;
+    let Some(entry) = state.owners.get_mut(owner) else {
+        return Ok(());
+    };
+    if entry.plugin_package == package {
+        return Ok(());
+    }
+    entry.plugin_package = package;
+    write_state(profile, &state)
+}
+
+fn owner_plugin_package(profile: &Path, owner: &str) -> Option<String> {
+    read_state(profile).ok().and_then(|state| {
+        state
+            .owners
+            .get(owner)
+            .and_then(|entry| entry.plugin_package.clone())
+    })
+}
+
+fn stale_plugin_packages(previous: Option<&str>, current: Option<&str>) -> Vec<String> {
+    match previous {
+        Some(previous) if Some(previous) != current => vec![previous.trim().to_owned()],
+        _ => Vec::new(),
+    }
+}
+
+/// Append the `uninstall_plugin_package` step for a removed/replaced authored plugin package.
+fn append_uninstall_plugin_package(
+    profile: &Path,
+    options: &PmOptions,
+    plan: &mut PmPlan,
+    packages: &[String],
+) {
+    let mut names: Vec<String> = Vec::new();
+    for package in packages {
+        let Some(name) = normalized_requirement_name(package) else {
+            continue;
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let python = active_python(profile, options);
+    let mut args = vec![
+        "-m".to_owned(),
+        "pip".to_owned(),
+        "uninstall".to_owned(),
+        "-y".to_owned(),
+    ];
+    args.extend(names);
+    plan.steps.push(step(
+        profile,
+        options,
+        "uninstall_plugin_package",
+        "uninstall the plugin package installed from pyproject.toml from the profile PM environment",
+        &python,
+        args,
+        false,
+        true,
+    ));
+    plan.needs_confirmation = true;
+    plan.no_op = false;
 }
 
 fn check_gates(plan: &PmPlan, options: &PmOptions) -> Result<(), PmError> {
@@ -1863,7 +2058,14 @@ pub fn install_plugin_dependencies(
     let declaration = read_python_declaration(plugin_dir)?;
     let (_admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
     let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
-    let plan = build_plan_with_package(
+    let previous_package = owner_plugin_package(profile, plugin);
+    let current_package = if declaration.pyproject_installs {
+        declaration.package_name.clone()
+    } else {
+        None
+    };
+    let stale = stale_plugin_packages(previous_package.as_deref(), current_package.as_deref());
+    let mut plan = build_plan_with_package(
         profile,
         PmAction::Install,
         Some(plugin),
@@ -1872,9 +2074,11 @@ pub fn install_plugin_dependencies(
         _admission.warnings.clone(),
         plugin_package,
     )?;
+    append_uninstall_plugin_package(profile, &options, &mut plan, &stale);
     let outcome = execute_plan(profile, &options, &plan, runner)?;
-    if !plan.no_op || declaration.installs_packages() {
+    if !plan.no_op || declaration.installs_packages() || !stale.is_empty() {
         update_owner_state(profile, plugin, Some(requirements), true)?;
+        set_owner_plugin_package(profile, plugin, current_package)?;
     }
     Ok(outcome)
 }
@@ -1962,7 +2166,14 @@ pub fn update_plugin_dependencies(
     let declaration = read_python_declaration(plugin_dir)?;
     let (admission, requirements) = validated_admitted(Some(plugin), &declaration, None)?;
     let plugin_package = declaration.pyproject_installs.then_some(plugin_dir);
-    let plan = build_plan_with_package(
+    let previous_package = owner_plugin_package(profile, plugin);
+    let current_package = if declaration.pyproject_installs {
+        declaration.package_name.clone()
+    } else {
+        None
+    };
+    let stale = stale_plugin_packages(previous_package.as_deref(), current_package.as_deref());
+    let mut plan = build_plan_with_package(
         profile,
         PmAction::Update,
         Some(plugin),
@@ -1971,9 +2182,11 @@ pub fn update_plugin_dependencies(
         admission.warnings.clone(),
         plugin_package,
     )?;
+    append_uninstall_plugin_package(profile, &options, &mut plan, &stale);
     let outcome = execute_plan(profile, &options, &plan, runner)?;
-    if !plan.no_op || declaration.installs_packages() {
+    if !plan.no_op || declaration.installs_packages() || !stale.is_empty() {
         update_owner_state(profile, plugin, Some(requirements), true)?;
+        set_owner_plugin_package(profile, plugin, current_package)?;
     }
     Ok(outcome)
 }
@@ -1988,6 +2201,7 @@ pub fn remove_requirements(
 ) -> Result<PmOutcome, PmError> {
     let options = options.clone().with_env_timeout();
     let mut requirements = Vec::new();
+    let mut removed_packages = Vec::new();
     if packages.is_empty() {
         let owner = owner.ok_or_else(|| {
             PmError::Requirement(
@@ -2007,6 +2221,9 @@ pub fn remove_requirements(
             });
         };
         requirements = entry.requirements.clone();
+        if let Some(package) = &entry.plugin_package {
+            removed_packages.push(package.clone());
+        }
     } else {
         for raw in packages {
             let policy = validate_requirement_spec(raw)?;
@@ -2015,7 +2232,7 @@ pub fn remove_requirements(
             }
         }
     }
-    let plan = build_plan(
+    let mut plan = build_plan(
         profile,
         PmAction::Remove,
         owner,
@@ -2023,6 +2240,7 @@ pub fn remove_requirements(
         &options,
         Vec::new(),
     )?;
+    append_uninstall_plugin_package(profile, &options, &mut plan, &removed_packages);
     let outcome = execute_plan(profile, &options, &plan, runner)?;
     if let Some(owner) = owner {
         if packages.is_empty() {
@@ -2123,6 +2341,14 @@ fn build_node_env(
             .to_string_lossy()
             .into_owned(),
     );
+    // npm mirror policy: explicit registry env only (validated http/https), no npmrc/ambient creds.
+    if let Some(value) = ambient
+        .get("NPM_CONFIG_REGISTRY")
+        .or_else(|| ambient.get("npm_config_registry"))
+        .and_then(|value| sanitize_mirror_value(value, true))
+    {
+        env.insert("NPM_CONFIG_REGISTRY".to_owned(), value);
+    }
     env
 }
 
@@ -2387,6 +2613,15 @@ pub fn doctor_pm(profile: &Path, options: &PmOptions) -> PmDoctorReport {
                         "lock_state_mismatch",
                         format!(
                             "owner '{owner}' requirements differ between state.json and lock.json"
+                        ),
+                    );
+                }
+                if lock_owner.plugin_package != entry.plugin_package {
+                    report.push(
+                        "warning",
+                        "lock_state_package_mismatch",
+                        format!(
+                            "owner '{owner}' plugin package differs between state.json and lock.json"
                         ),
                     );
                 }
@@ -3058,5 +3293,234 @@ mod tests {
         assert!(python_version_satisfies("~=3.11.0", "3.11.9"));
         assert!(!python_version_satisfies("~=3.11.0", "3.12.0"));
         assert!(!python_version_satisfies("bogus", "3.11.0"));
+    }
+
+    #[test]
+    fn plugin_package_uninstalls_on_remove_and_update_and_tracks_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let dir = temp.path().join("pkg-plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            "name: pkg-plugin\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        let pyproject = |name: &str, installs: bool| {
+            if installs {
+                format!(
+                    "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n"
+                )
+            } else {
+                format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = []\n")
+            }
+        };
+        fs::write(dir.join("pyproject.toml"), pyproject("demo-pkg", true)).unwrap();
+        let options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            ..PmOptions::default()
+        };
+        let runner = FakeRunner::default();
+        install_plugin_dependencies(&profile, "pkg-plugin", &dir, &options, &runner).unwrap();
+        let state = read_state(&profile).unwrap();
+        assert_eq!(
+            state.owners["pkg-plugin"].plugin_package.as_deref(),
+            Some("demo-pkg")
+        );
+        assert_eq!(
+            read_pm_lock(&profile).unwrap().owners["pkg-plugin"]
+                .plugin_package
+                .as_deref(),
+            Some("demo-pkg")
+        );
+
+        let remove_runner = FakeRunner::default();
+        let outcome =
+            remove_requirements(&profile, Some("pkg-plugin"), &[], &options, &remove_runner)
+                .unwrap();
+        assert_eq!(outcome.executed_steps, ["uninstall_plugin_package"]);
+        let commands = remove_runner.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args[0..3], ["-m", "pip", "uninstall"]);
+        assert!(commands[0].args.contains(&"demo-pkg".to_owned()));
+        assert!(read_state(&profile).unwrap().owners.is_empty());
+
+        // Update that changes the authored package name installs the new package and uninstalls
+        // the old distribution; dropping packaging uninstalls it and clears state.
+        let runner = FakeRunner::default();
+        install_plugin_dependencies(&profile, "pkg-plugin", &dir, &options, &runner).unwrap();
+        fs::write(dir.join("pyproject.toml"), pyproject("demo-pkg-v2", true)).unwrap();
+        let update_runner = FakeRunner::default();
+        let outcome =
+            update_plugin_dependencies(&profile, "pkg-plugin", &dir, &options, &update_runner)
+                .unwrap();
+        assert_eq!(
+            outcome.executed_steps,
+            ["install_plugin_package", "uninstall_plugin_package"]
+        );
+        let commands = update_runner.commands();
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.args.contains(&"demo-pkg".to_owned())),
+            "{commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.args.contains(&dir.to_string_lossy().into_owned())),
+            "{commands:?}"
+        );
+        assert_eq!(
+            read_state(&profile).unwrap().owners["pkg-plugin"]
+                .plugin_package
+                .as_deref(),
+            Some("demo-pkg-v2")
+        );
+
+        fs::write(dir.join("pyproject.toml"), pyproject("demo-pkg-v2", false)).unwrap();
+        let drop_runner = FakeRunner::default();
+        let outcome =
+            update_plugin_dependencies(&profile, "pkg-plugin", &dir, &options, &drop_runner)
+                .unwrap();
+        assert_eq!(outcome.executed_steps, ["uninstall_plugin_package"]);
+        let state = read_state(&profile).unwrap();
+        assert!(
+            state.owners["pkg-plugin"].plugin_package.is_none(),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn mirror_policy_forwards_validated_index_knobs_and_release_age_cutoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let ambient = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            (
+                "PIP_INDEX_URL".to_owned(),
+                "https://mirror.example/simple".to_owned(),
+            ),
+            (
+                "PIP_EXTRA_INDEX_URL".to_owned(),
+                "https://extra.example/simple".to_owned(),
+            ),
+            ("PIP_TRUSTED_HOST".to_owned(), "mirror.example".to_owned()),
+            ("PIP_CERT".to_owned(), "/etc/ssl/mirror.pem".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            (
+                "NPM_CONFIG_REGISTRY".to_owned(),
+                "https://npm.example/".to_owned(),
+            ),
+        ]);
+        let env = build_pm_env(&profile, &PmOptions::default(), &ambient);
+        assert_eq!(
+            env.get("PIP_INDEX_URL").map(String::as_str),
+            Some("https://mirror.example/simple")
+        );
+        assert_eq!(
+            env.get("PIP_EXTRA_INDEX_URL").map(String::as_str),
+            Some("https://extra.example/simple")
+        );
+        assert_eq!(
+            env.get("PIP_TRUSTED_HOST").map(String::as_str),
+            Some("mirror.example")
+        );
+        assert_eq!(
+            env.get("PIP_CERT").map(String::as_str),
+            Some("/etc/ssl/mirror.pem")
+        );
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        // `UV_INDEX_URL` bridges to pip when no pip index is set; invalid schemes are refused.
+        let bridged = build_pm_env(
+            &profile,
+            &PmOptions::default(),
+            &BTreeMap::from([(
+                "UV_INDEX_URL".to_owned(),
+                "https://uv-mirror.example/simple".to_owned(),
+            )]),
+        );
+        assert_eq!(
+            bridged.get("PIP_INDEX_URL").map(String::as_str),
+            Some("https://uv-mirror.example/simple")
+        );
+        let refused = build_pm_env(
+            &profile,
+            &PmOptions::default(),
+            &BTreeMap::from([("PIP_INDEX_URL".to_owned(), "file:///etc/passwd".to_owned())]),
+        );
+        assert!(!refused.contains_key("PIP_INDEX_URL"));
+        let offline = build_pm_env(
+            &profile,
+            &PmOptions {
+                offline: true,
+                allow_network: false,
+                ..PmOptions::default()
+            },
+            &ambient,
+        );
+        assert_eq!(offline.get("PIP_NO_INDEX").map(String::as_str), Some("1"));
+
+        let options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            ..PmOptions::default()
+        }
+        .with_release_age_days(Some(14))
+        .with_clock(1_700_000_000);
+        let cutoff = DateTime::<Utc>::from_timestamp(1_700_000_000 - 14 * 86_400, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        assert_eq!(
+            options.release_age_cutoff().as_deref(),
+            Some(cutoff.as_str())
+        );
+        let plan = plan_requirements(
+            &profile,
+            PmAction::Install,
+            Some("p"),
+            &["demo>=1,<2".to_owned()],
+            &options,
+        )
+        .unwrap();
+        assert!(
+            plan.steps[0]
+                .args
+                .contains(&format!("--uploaded-prior-to={cutoff}")),
+            "{:?}",
+            plan.steps[0].args
+        );
+        assert!(
+            PmOptions::default()
+                .with_release_age_days(Some(0))
+                .release_age_cutoff()
+                .is_none()
+        );
+
+        let node_options = PmOptions {
+            interpreter: Some(PathBuf::from("fake-python")),
+            confirmed: true,
+            ambient_env: Some(ambient),
+            ..PmOptions::default()
+        };
+        let dir = temp.path().join("node-plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        let runner = FakeRunner::default();
+        install_node_sidecar(&profile, &dir, &node_options, &runner)
+            .unwrap()
+            .unwrap();
+        let commands = runner.commands();
+        assert_eq!(
+            commands[0]
+                .env
+                .get("NPM_CONFIG_REGISTRY")
+                .map(String::as_str),
+            Some("https://npm.example/")
+        );
+        assert!(!commands[0].env.contains_key("OPENAI_API_KEY"));
     }
 }

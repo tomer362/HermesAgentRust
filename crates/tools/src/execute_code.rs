@@ -196,6 +196,7 @@ pub struct ExecuteCode {
     backend: std::sync::Arc<dyn CodeExecutionBackend>,
     owner_lock: Mutex<String>,
     sandbox_tools: BTreeSet<String>,
+    session_hooks: Mutex<Option<std::sync::Arc<dyn hermes_runtime::TurnHooks>>>,
 }
 
 impl ExecuteCode {
@@ -216,6 +217,15 @@ impl ExecuteCode {
             backend,
             owner_lock: Mutex::new(String::new()),
             sandbox_tools: BTreeSet::new(),
+            session_hooks: Mutex::new(None),
+        }
+    }
+
+    /// Attach the profile hook chain so plugin `ctx.register_session_env` values reach the
+    /// session kernel child process.
+    pub fn use_session_hooks(&self, hooks: std::sync::Arc<dyn hermes_runtime::TurnHooks>) {
+        if let Ok(mut guard) = self.session_hooks.lock() {
+            *guard = Some(hooks);
         }
     }
 
@@ -319,6 +329,37 @@ impl ExecuteCode {
         let owner = if owner.is_empty() { "default" } else { &owner };
         let noop = NoopBridge;
         let bridge = bridge.unwrap_or(&noop);
+        let mut env_passthrough = resolve_env_passthrough(&self.profile);
+        let mut env_unset = BTreeSet::new();
+        let hooks = self
+            .session_hooks
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(hooks) = hooks {
+            for (name, value) in hooks.resolve_session_env(owner).await {
+                if !name
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    || !name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    continue;
+                }
+                match value {
+                    Some(value) if !value.contains(' ') => {
+                        env_passthrough.insert(name, value);
+                    }
+                    Some(_) => {}
+                    None => {
+                        env_passthrough.remove(&name);
+                        env_unset.insert(name);
+                    }
+                }
+            }
+        }
         let code_request = CodeRequest {
             owner,
             code: &request.code,
@@ -332,7 +373,8 @@ impl ExecuteCode {
             bridge,
             cancel,
             interrupt_reason: None,
-            env_passthrough: resolve_env_passthrough(&self.profile),
+            env_passthrough,
+            env_unset,
         };
         let started = Instant::now();
         match self.backend.execute(code_request).await {

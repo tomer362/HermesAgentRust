@@ -2566,6 +2566,9 @@ enum PluginsAction {
         /// Answer Python dependency consent for new/changed requirements on this update.
         #[arg(long)]
         yes_deps: bool,
+        /// Answer Node sidecar (package.json) refresh consent for this update.
+        #[arg(long)]
+        yes_node: bool,
     },
     /// Search the curated plugin catalog (local YAML directory or live JSON catalog).
     Search {
@@ -3372,6 +3375,7 @@ async fn run() -> Result<()> {
                     compaction: compaction.clone(),
                     approval_context,
                     process_registry,
+                    hooks: tools.turn_hook_handle(),
                 },
             ));
             let host_dyn: Arc<dyn hermes_runtime::subagent::SubagentHost> = host.clone();
@@ -5393,8 +5397,10 @@ async fn run() -> Result<()> {
                     yes,
                     force,
                     yes_deps,
+                    yes_node,
                 } => {
-                    if !plugins_cmd::update(&root, name.as_deref(), yes, force, yes_deps)? {
+                    if !plugins_cmd::update(&root, name.as_deref(), yes, force, yes_deps, yes_node)?
+                    {
                         std::process::exit(1);
                     }
                 }

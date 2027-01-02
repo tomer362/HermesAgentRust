@@ -231,6 +231,31 @@ impl TurnHooks for CompositeTurnHooks {
         }
         payload
     }
+
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.stream_reasoning_deltas())
+    }
+
+    async fn resolve_session_env(
+        &self,
+        session_id: &str,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
+        let mut resolved = std::collections::BTreeMap::new();
+        for layer in &self.layers {
+            resolved.extend(layer.resolve_session_env(session_id).await);
+        }
+        resolved
+    }
+
+    async fn session_env_names(&self) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for layer in &self.layers {
+            names.extend(layer.session_env_names().await);
+        }
+        names
+    }
 }
 
 #[cfg(test)]

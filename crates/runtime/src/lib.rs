@@ -147,6 +147,12 @@ async fn summarize_on_route(
     Ok(result.map(|(summary, _)| summary))
 }
 
+struct StreamHookTarget<'a> {
+    hooks: &'a dyn TurnHooks,
+    base: crate::native_hooks::StreamHookBase,
+    reasoning_deltas: bool,
+}
+
 /// Collects live text deltas while forwarding them to the turn renderer.
 pub struct TextOutput<'a> {
     events: &'a mpsc::Sender<TurnEvent>,
@@ -157,13 +163,26 @@ pub struct TextOutput<'a> {
     usage: Option<TokenUsage>,
     /// Whether the adapter already streamed a reasoning delta for this reply.
     reasoning_emitted: bool,
+    /// Streaming observer hooks (`on_stream_delta`) for this provider attempt.
+    stream: Option<StreamHookTarget<'a>>,
 }
 
 impl TextOutput<'_> {
     pub async fn push(&mut self, delta: String) -> Result<(), TurnError> {
         if !delta.is_empty() {
             self.response.push_str(&delta);
-            emit(self.events, TurnEvent::Text { delta }).await?;
+            emit(
+                self.events,
+                TurnEvent::Text {
+                    delta: delta.clone(),
+                },
+            )
+            .await?;
+            if let Some(stream) = self.stream.as_ref() {
+                let payload =
+                    crate::native_hooks::build_stream_delta_payload(&stream.base, &delta, "text");
+                let _ = stream.hooks.invoke_hook("on_stream_delta", payload).await;
+            }
         }
         Ok(())
     }
@@ -173,7 +192,23 @@ impl TextOutput<'_> {
     pub async fn push_reasoning(&mut self, delta: String) -> Result<(), TurnError> {
         if !delta.is_empty() {
             self.reasoning_emitted = true;
-            emit(self.events, TurnEvent::Reasoning { delta }).await?;
+            emit(
+                self.events,
+                TurnEvent::Reasoning {
+                    delta: delta.clone(),
+                },
+            )
+            .await?;
+            if let Some(stream) = self.stream.as_ref()
+                && stream.reasoning_deltas
+            {
+                let payload = crate::native_hooks::build_stream_delta_payload(
+                    &stream.base,
+                    &delta,
+                    "reasoning",
+                );
+                let _ = stream.hooks.invoke_hook("on_stream_delta", payload).await;
+            }
         }
         Ok(())
     }
@@ -206,6 +241,7 @@ pub async fn complete_text(
         prompt_tokens: None,
         usage: None,
         reasoning_emitted: false,
+        stream: None,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
@@ -257,6 +293,7 @@ pub async fn complete_model_reply(
         prompt_tokens: None,
         usage: None,
         reasoning_emitted: false,
+        stream: None,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
@@ -357,6 +394,11 @@ pub trait ToolDispatcher: Sync + Send {
         "native".to_owned()
     }
 
+    /// Whether `on_stream_delta` receives reasoning deltas (`plugins.stream_reasoning_deltas`).
+    fn stream_reasoning_deltas(&self) -> bool {
+        false
+    }
+
     /// Description of the approval request this call would raise, for
     /// `pre_approval_request` / `post_approval_response` observer hooks.
     fn approval_hook_details(
@@ -409,6 +451,25 @@ pub trait TurnHooks: Send + Sync {
     /// payload. The default leaves the payload unchanged.
     async fn apply_middleware(&self, _kind: &str, payload: serde_json::Value) -> serde_json::Value {
         payload
+    }
+
+    /// Whether reasoning deltas are forwarded to `on_stream_delta` (`plugins.stream_reasoning_deltas`,
+    /// upstream default false; text deltas are always observed).
+    fn stream_reasoning_deltas(&self) -> bool {
+        false
+    }
+
+    /// Resolved `ctx.register_session_env` values for one session (`None` unsets the name).
+    async fn resolve_session_env(
+        &self,
+        _session_id: &str,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
+        std::collections::BTreeMap::new()
+    }
+
+    /// Every `ctx.register_session_env` name declared in the profile (snapshot exclusion set).
+    async fn session_env_names(&self) -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::new()
     }
 }
 
@@ -1287,6 +1348,14 @@ async fn run_turn_core(
                 api_started_at,
                 request.len(),
             );
+            let stream_base = hooks.map(|_| {
+                crate::native_hooks::StreamHookBase::new(
+                    session.id().as_str(),
+                    &tools.hook_platform(),
+                    route.as_ref(),
+                    api_calls,
+                )
+            });
             if let Some(hooks) = hooks {
                 let payload = crate::native_hooks::build_pre_api_request_payload(
                     &api_context,
@@ -1295,12 +1364,23 @@ async fn run_turn_core(
                 );
                 let _ = hooks.invoke_hook("pre_api_request", payload).await;
             }
+            if let (Some(hooks), Some(base)) = (hooks, stream_base.as_ref()) {
+                let payload = crate::native_hooks::build_stream_start_payload(base);
+                let _ = hooks.invoke_hook("on_stream_start", payload).await;
+            }
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
                 prompt_tokens: None,
                 usage: None,
                 reasoning_emitted: false,
+                stream: hooks
+                    .zip(stream_base.as_ref())
+                    .map(|(hooks, base)| StreamHookTarget {
+                        hooks,
+                        base: base.clone(),
+                        reasoning_deltas: tools.stream_reasoning_deltas(),
+                    }),
             };
             let reply_result = tokio::select! {
                 biased;
@@ -1320,6 +1400,19 @@ async fn run_turn_core(
                             ended_at,
                         );
                         let _ = hooks.invoke_hook("post_api_request", payload).await;
+                        if let Some(base) = stream_base.as_ref() {
+                            let (final_text, _, _) = crate::native_hooks::reply_content_and_calls(
+                                &reply,
+                                &output.response,
+                            );
+                            let payload = crate::native_hooks::build_stream_end_payload(
+                                base,
+                                &final_text,
+                                true,
+                                None,
+                            );
+                            let _ = hooks.invoke_hook("on_stream_end", payload).await;
+                        }
                     }
                     reply
                 }
@@ -1332,6 +1425,15 @@ async fn run_turn_core(
                             ended_at,
                         );
                         let _ = hooks.invoke_hook("api_request_error", payload).await;
+                        if let Some(base) = stream_base.as_ref() {
+                            let payload = crate::native_hooks::build_stream_end_payload(
+                                base,
+                                &output.response,
+                                false,
+                                Some(&error.to_string()),
+                            );
+                            let _ = hooks.invoke_hook("on_stream_end", payload).await;
+                        }
                     }
                     return Err(adapter("model")(error));
                 }
@@ -1480,6 +1582,17 @@ async fn run_turn_core(
                     } else {
                         final_content
                     };
+                    if let (Some(hooks), Some(base), Some(text)) =
+                        (hooks, stream_base.as_ref(), visible_content.as_deref())
+                        && !text.trim().is_empty()
+                    {
+                        let payload = crate::native_hooks::build_interim_message_payload(
+                            base,
+                            text,
+                            has_streamed,
+                        );
+                        let _ = hooks.invoke_hook("on_interim_message", payload).await;
+                    }
                     let prompt_tokens = output.prompt_tokens;
                     let usage = output.usage;
                     empty_ladder.reset();

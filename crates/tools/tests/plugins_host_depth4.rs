@@ -433,3 +433,123 @@ async fn host_gates_requires_hermes_before_spawning_plugins() {
     assert!(hermes_tools::plugins::version_spec_valid(">=0.19"));
     host.shutdown().await;
 }
+#[tokio::test]
+async fn ctx_locale_registration_and_manifest_locale_pack() {
+    let config = host_config(&["localized"]);
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "localized",
+        "name: localized\nversion: 1.0.0\ndescription: locale pack\n",
+        r#"
+from pathlib import Path
+
+def register(ctx):
+    ctx.register_locale(
+        "pl",
+        {"greeting": "Cześć", "nested": {"direct": "tak"}},
+        endonym="Polski",
+        rtl=False,
+    )
+    base = Path(__file__).resolve().parent
+    ctx.register_locale_dir(
+        base / "locales",
+        metadata={"pl": {"endonym": "Polski", "rtl": False}},
+    )
+    # A path outside the plugin tree is rejected by the host with a warning.
+    ctx.register_locale("pl", "/etc/hosts", surface="core")
+"#,
+    );
+    let plugin_dir = temp.path().join("plugins/localized");
+    fs::create_dir_all(plugin_dir.join("locales")).unwrap();
+    fs::write(
+        plugin_dir.join("locales/pl.yaml"),
+        "greeting: Cześć z pliku\nnested:\n  key: wartość\n",
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("locales/pl.tui.yaml"), "tui_title: Tytuł\n").unwrap();
+    fs::write(plugin_dir.join("locales/xx.yaml"), "- not\n- a mapping\n").unwrap();
+
+    let host = load_host(temp.path(), &config).await;
+    assert_eq!(host.loaded_plugins().await, ["localized"]);
+    assert!(
+        host.diagnostics()
+            .iter()
+            .all(|diag| diag.level != DiagnosticLevel::Error),
+        "{:?}",
+        host.diagnostics()
+    );
+    assert!(
+        host.diagnostics()
+            .iter()
+            .any(|diag| diag.message.contains("escapes the plugin directory")),
+        "{:?}",
+        host.diagnostics()
+    );
+    assert!(
+        host.diagnostics()
+            .iter()
+            .any(|diag| diag.message.contains("xx.yaml")),
+        "{:?}",
+        host.diagnostics()
+    );
+
+    let registrations = host.locale_registrations().await;
+    assert_eq!(registrations.len(), 3, "{registrations:?}");
+    assert!(
+        registrations
+            .iter()
+            .all(|item| item.plugin_key == "localized")
+    );
+    assert!(
+        registrations
+            .iter()
+            .all(|item| item.source == "plugin:localized")
+    );
+    let core = host.locale_messages("pl", "core").await;
+    assert_eq!(
+        core.get("greeting").map(String::as_str),
+        Some("Cześć z pliku")
+    );
+    assert_eq!(core.get("nested.direct").map(String::as_str), Some("tak"));
+    assert_eq!(core.get("nested.key").map(String::as_str), Some("wartość"));
+    let tui = host.locale_messages("pl", "tui").await;
+    assert_eq!(tui.get("tui_title").map(String::as_str), Some("Tytuł"));
+    assert!(host.locale_messages("pl", "desktop").await.is_empty());
+    host.shutdown().await;
+
+    // A manifest-only provides_locales pack loads without Python / a worker.
+    let config = host_config(&["manifest-pack"]);
+    let temp = write_profile(&config);
+    let pack = temp.path().join("plugins/manifest-pack");
+    fs::create_dir_all(pack.join("locales")).unwrap();
+    fs::write(
+        pack.join("plugin.yaml"),
+        "name: manifest-pack\nversion: 1.0.0\ndescription: language pack\nprovides_locales:\n  - id: de\n    endonym: Deutsch\n    rtl: false\n  - id: fr\n",
+    )
+    .unwrap();
+    fs::write(pack.join("locales/de.yaml"), "greeting: Hallo\n").unwrap();
+    let host = load_host(temp.path(), &config).await;
+    assert_eq!(host.loaded_plugins().await, ["manifest-pack"]);
+    assert!(host.worker_pid().await.is_none());
+    let registrations = host.locale_registrations().await;
+    assert_eq!(registrations.len(), 1, "{registrations:?}");
+    assert_eq!(registrations[0].lang, "de");
+    assert_eq!(registrations[0].surface, "core");
+    assert_eq!(registrations[0].endonym.as_deref(), Some("Deutsch"));
+    assert_eq!(
+        host.locale_messages("de", "core")
+            .await
+            .get("greeting")
+            .map(String::as_str),
+        Some("Hallo")
+    );
+    assert!(
+        host.diagnostics()
+            .iter()
+            .any(|diag| diag.message.contains("declares provides_locales \"fr\"")),
+        "{:?}",
+        host.diagnostics()
+    );
+    host.shutdown().await;
+}

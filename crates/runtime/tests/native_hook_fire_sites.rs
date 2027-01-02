@@ -154,6 +154,7 @@ struct TestTools {
     surface: String,
     effect: ToolEffect,
     approval: ApprovalDecision,
+    reasoning_deltas: bool,
 }
 
 impl TestTools {
@@ -170,6 +171,7 @@ impl TestTools {
             surface: "cli".to_owned(),
             effect: ToolEffect::ReplaySafe,
             approval: ApprovalDecision::Approved,
+            reasoning_deltas: false,
         }
     }
 }
@@ -207,6 +209,10 @@ impl ToolDispatcher for TestTools {
 
     fn hook_platform(&self) -> String {
         self.platform.clone()
+    }
+
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.reasoning_deltas
     }
 
     fn approval_hook_details(&self, _: &ToolCall) -> Option<ApprovalHookDetails> {
@@ -544,4 +550,156 @@ async fn post_compaction_observer_fires_on_committed_compaction() {
     assert!(!payload["session_id"].as_str().unwrap().is_empty());
     assert!(payload["before_tokens"].as_u64().unwrap() > payload["after_tokens"].as_u64().unwrap());
     assert!(payload["messages_removed"].as_u64().unwrap() > 0);
+}
+struct StreamingModel {
+    text_deltas: Vec<String>,
+    reasoning_deltas: Vec<String>,
+    reply: Result<ModelReply, String>,
+    route: hermes_runtime::pricing::BillingRoute,
+}
+
+#[async_trait]
+impl Model for StreamingModel {
+    async fn reply(
+        &mut self,
+        _: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
+        for delta in &self.text_deltas {
+            output.push(delta.clone()).await.expect("push text");
+        }
+        for delta in &self.reasoning_deltas {
+            output
+                .push_reasoning(delta.clone())
+                .await
+                .expect("push reasoning");
+        }
+        match &self.reply {
+            Ok(reply) => Ok(reply.clone()),
+            Err(message) => Err(io::Error::other(message.clone()).into()),
+        }
+    }
+
+    fn billing_route(&self) -> Option<hermes_runtime::pricing::BillingRoute> {
+        Some(self.route.clone())
+    }
+}
+
+async fn run_streaming(
+    model: &mut StreamingModel,
+    tools: &TestTools,
+) -> Result<hermes_runtime::CommittedTurn, hermes_runtime::TurnError> {
+    let mut session = Store {
+        id: SessionId::new_interactive(),
+        history: History::default(),
+    };
+    let (events, _receiver) = mpsc::channel(32);
+    run_turn(
+        &mut session,
+        model,
+        tools,
+        TurnInput::New("hello".to_owned()),
+        events,
+        CancellationToken::new(),
+        limits(3),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn streaming_hooks_fire_start_deltas_end_and_opt_in_reasoning() {
+    let hooks = Arc::new(RecordingHooks::default());
+    let mut tools = TestTools::new(Arc::clone(&hooks));
+    tools.reasoning_deltas = true;
+    let mut model = StreamingModel {
+        text_deltas: vec!["he".to_owned(), "llo".to_owned()],
+        reasoning_deltas: vec!["think".to_owned()],
+        reply: text_reply("!"),
+        route: route(),
+    };
+    let result = run_streaming(&mut model, &tools).await.unwrap();
+    assert_eq!(result.response, "hello!");
+    let names = hooks.names();
+    let start = names
+        .iter()
+        .position(|name| name == "on_stream_start")
+        .unwrap();
+    let end = names
+        .iter()
+        .position(|name| name == "on_stream_end")
+        .unwrap();
+    assert!(start < end, "{names:?}");
+    let deltas = hooks.payloads("on_stream_delta");
+    assert_eq!(deltas.len(), 3, "{deltas:?}");
+    assert_eq!(deltas[0]["delta"], "he");
+    assert_eq!(deltas[0]["kind"], "text");
+    assert_eq!(deltas[0]["session_id"], result.session_id.as_str());
+    assert_eq!(deltas[0]["model"], "demo-model");
+    assert_eq!(deltas[0]["provider"], "demo");
+    assert_eq!(deltas[0]["surface"], "cli");
+    assert_eq!(deltas[0]["iteration"], 1);
+    assert_eq!(deltas[2]["delta"], "think");
+    assert_eq!(deltas[2]["kind"], "reasoning");
+    let end = &hooks.payloads("on_stream_end")[0];
+    assert_eq!(end["finished"], true);
+    assert_eq!(end["final_text"], "hello!");
+    assert!(end["error"].is_null());
+
+    // Reasoning deltas stay opt-in (default off).
+    let hooks = Arc::new(RecordingHooks::default());
+    let tools = TestTools::new(Arc::clone(&hooks));
+    let mut model = StreamingModel {
+        text_deltas: vec!["ok".to_owned()],
+        reasoning_deltas: vec!["hidden".to_owned()],
+        reply: text_reply(""),
+        route: route(),
+    };
+    let result = run_streaming(&mut model, &tools).await.unwrap();
+    assert_eq!(result.response, "ok");
+    let deltas = hooks.payloads("on_stream_delta");
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    assert_eq!(deltas[0]["kind"], "text");
+}
+
+#[tokio::test]
+async fn streaming_hooks_fire_end_finished_false_on_provider_error() {
+    let hooks = Arc::new(RecordingHooks::default());
+    let tools = TestTools::new(Arc::clone(&hooks));
+    let mut model = StreamingModel {
+        text_deltas: vec!["partial".to_owned()],
+        reasoning_deltas: Vec::new(),
+        reply: Err("provider exploded".to_owned()),
+        route: route(),
+    };
+    assert!(run_streaming(&mut model, &tools).await.is_err());
+    assert_eq!(hooks.payloads("on_stream_start").len(), 1);
+    let end = &hooks.payloads("on_stream_end")[0];
+    assert_eq!(end["finished"], false);
+    assert_eq!(end["final_text"], "partial");
+    assert!(
+        end["error"].as_str().unwrap().contains("provider exploded"),
+        "{end}"
+    );
+}
+
+#[tokio::test]
+async fn interim_message_hook_fires_for_tool_call_content() {
+    let hooks = Arc::new(RecordingHooks::default());
+    let tools = TestTools::new(Arc::clone(&hooks));
+    let tool_call = Ok(ModelReply::ToolCalls {
+        reasoning: Vec::new(),
+        calls: vec![ToolCall {
+            id: "call-1".to_owned(),
+            name: "external_tool".to_owned(),
+            arguments: json!({"command": "echo hi"}),
+        }],
+        content: Some("working on it".to_owned()),
+    });
+    let (result, _) = run(vec![tool_call, text_reply("done")], &tools, 4).await;
+    assert_eq!(result.unwrap().response, "done");
+    let interim = hooks.payloads("on_interim_message");
+    assert_eq!(interim.len(), 1, "{interim:?}");
+    assert_eq!(interim[0]["text"], "working on it");
+    assert_eq!(interim[0]["already_streamed"], false);
+    assert_eq!(interim[0]["surface"], "cli");
 }

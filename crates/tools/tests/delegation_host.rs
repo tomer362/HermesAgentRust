@@ -77,6 +77,7 @@ fn host(root: &std::path::Path, workspace: &std::path::Path, auto_approve: bool)
         compaction: None,
         approval_context: ApprovalContext::SingleQuery,
         process_registry: None,
+        hooks: None,
     };
     DelegationHost::new(options)
 }
@@ -268,6 +269,7 @@ async fn worktree_isolation_creates_child_worktree_and_reports_finalize_payload(
         compaction: None,
         approval_context: ApprovalContext::SingleQuery,
         process_registry: None,
+        hooks: None,
     });
     let child = host.spawn(request("sa-0-worktree", None)).await.unwrap();
     assert!(

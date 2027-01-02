@@ -1241,7 +1241,13 @@ impl RpcServer {
                 crate::projects::handle(&self.inner.profile_root, method, params)?
             }
             method if method.starts_with("i18n.") => {
-                crate::i18n::handle(&self.inner.profile_root, method, params)?
+                crate::i18n::handle(
+                    &self.inner.profile_root,
+                    method,
+                    params,
+                    self.inner.runner.as_ref(),
+                )
+                .await?
             }
             method if method.starts_with("plugins.") => {
                 crate::plugins::handle(&self.inner.profile_root, method, params)?

@@ -178,7 +178,7 @@ pub fn build_pre_api_request_payload(
     payload
 }
 
-fn reply_content_and_calls(
+pub(crate) fn reply_content_and_calls(
     reply: &ModelReply,
     streamed_text: &str,
 ) -> (String, Vec<Value>, &'static str) {
@@ -368,6 +368,226 @@ pub fn approval_decision_choice(decision: &crate::ApprovalDecision) -> &'static 
     }
 }
 
+/// Shared identity fields for streaming observer payloads (`on_stream_start`,
+/// `on_stream_delta`, `on_stream_end`, `on_interim_message`). Mirrors upstream
+/// `agent/stream_delivery.py::_stream_hook_base_payload`.
+#[derive(Clone, Debug)]
+pub struct StreamHookBase {
+    pub turn_id: String,
+    pub iteration: u32,
+    pub session_id: String,
+    pub model: String,
+    pub provider: String,
+    pub surface: String,
+}
+
+impl StreamHookBase {
+    pub fn new(
+        session_id: &str,
+        platform: &str,
+        route: Option<&BillingRoute>,
+        iteration: u32,
+    ) -> Self {
+        let (model, provider) = match route {
+            Some(route) => (
+                route.model.clone(),
+                if route.provider.is_empty() {
+                    route.base_url.clone()
+                } else {
+                    route.provider.clone()
+                },
+            ),
+            None => (String::new(), String::new()),
+        };
+        Self {
+            turn_id: String::new(),
+            iteration,
+            session_id: session_id.to_owned(),
+            model,
+            provider,
+            surface: platform.to_owned(),
+        }
+    }
+
+    fn fields(&self) -> Value {
+        json!({
+            "turn_id": self.turn_id,
+            "iteration": self.iteration,
+            "session_id": self.session_id,
+            "model": self.model,
+            "provider": self.provider,
+            "surface": self.surface,
+        })
+    }
+}
+
+/// Build the `on_stream_start` observer payload.
+pub fn build_stream_start_payload(base: &StreamHookBase) -> Value {
+    base.fields()
+}
+
+/// Build one `on_stream_delta` observer payload (`kind` is `text` or `reasoning`).
+pub fn build_stream_delta_payload(base: &StreamHookBase, delta: &str, kind: &str) -> Value {
+    let mut payload = base.fields();
+    payload["delta"] = json!(bounded_text(delta, MAX_HOOK_STRING_CHARS));
+    payload["kind"] = json!(kind);
+    payload
+}
+
+/// Build the `on_stream_end` observer payload.
+pub fn build_stream_end_payload(
+    base: &StreamHookBase,
+    final_text: &str,
+    finished: bool,
+    error: Option<&str>,
+) -> Value {
+    let mut payload = base.fields();
+    payload["final_text"] = json!(bounded_text(final_text, MAX_HOOK_STRING_CHARS));
+    payload["finished"] = json!(finished);
+    payload["error"] = match error {
+        Some(error) => json!(bounded_text(error, ERROR_MESSAGE_LIMIT)),
+        None => Value::Null,
+    };
+    payload
+}
+
+/// Build the `on_interim_message` observer payload.
+pub fn build_interim_message_payload(
+    base: &StreamHookBase,
+    text: &str,
+    already_streamed: bool,
+) -> Value {
+    let mut payload = base.fields();
+    payload["text"] = json!(bounded_text(text, MAX_HOOK_STRING_CHARS));
+    payload["already_streamed"] = json!(already_streamed);
+    payload
+}
+
+/// Build the `transform_api_error_classification` payload.
+#[allow(clippy::too_many_arguments)]
+pub fn build_error_classification_payload(
+    provider: &str,
+    model: &str,
+    status_code: Option<u16>,
+    error_type: &str,
+    error_code: &str,
+    error_message: &str,
+    error_body: Option<&Value>,
+    approx_tokens: u64,
+    context_length: u64,
+    num_messages: usize,
+) -> Value {
+    json!({
+        "provider": provider,
+        "model": model,
+        "status_code": status_code,
+        "error_type": error_type,
+        "error_code": error_code,
+        "error_message": bounded_text(error_message, MAX_HOOK_STRING_CHARS),
+        "error_body": error_body
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        "error": Value::Null,
+        "approx_tokens": approx_tokens,
+        "context_length": context_length,
+        "num_messages": num_messages,
+    })
+}
+
+/// Valid `FailoverReason` names accepted from a `transform_api_error_classification` result.
+pub const FAILOVER_REASONS: &[&str] = &[
+    "auth",
+    "auth_permanent",
+    "billing",
+    "rate_limit",
+    "upstream_rate_limit",
+    "upstream_blocked",
+    "region_blocked",
+    "overloaded",
+    "server_error",
+    "timeout",
+    "ssl_cert_verification",
+    "context_overflow",
+    "payload_too_large",
+    "image_too_large",
+    "image_corrupt",
+    "model_not_found",
+    "provider_policy_blocked",
+    "data_policy_denied",
+    "content_policy_blocked",
+    "guardrail_blocked",
+    "model_entitlement",
+    "incomplete_response",
+    "format_error",
+    "role_alternation",
+    "invalid_encrypted_content",
+    "multimodal_tool_content_unsupported",
+    "reasoning_mandatory",
+    "reasoning_configuration",
+    "thinking_signature",
+    "long_context_tier",
+    "oauth_long_context_beta_forbidden",
+    "llama_cpp_grammar_pattern",
+    "unknown",
+];
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(object) => !object.is_empty(),
+    }
+}
+
+/// Upstream `get_plugin_error_classification` result selection: run-all-then-pick-first over
+/// `transform_api_error_classification` callback results. A result must be an object carrying
+/// a valid `FailoverReason` name; the first valid one wins and its boolean hint overrides,
+/// bounded `message` and `error_context` object are copied. Returns `None` when no callback
+/// produced a valid classification.
+pub fn error_classification_override(results: &[Value]) -> Option<Value> {
+    let (result, reason) = results.iter().find_map(|result| {
+        let object = result.as_object()?;
+        let reason = object
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|reason| reason.trim().to_ascii_lowercase())?;
+        FAILOVER_REASONS
+            .contains(&reason.as_str())
+            .then_some((object, reason))
+    })?;
+    let mut winner = serde_json::Map::new();
+    winner.insert("reason".to_owned(), json!(reason));
+    for key in [
+        "retryable",
+        "should_compress",
+        "should_rotate_credential",
+        "should_fallback",
+    ] {
+        if let Some(value) = result.get(key) {
+            winner.insert(key.to_owned(), json!(truthy(value)));
+        }
+    }
+    if let Some(message) = result
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        winner.insert(
+            "message".to_owned(),
+            json!(message.chars().take(500).collect::<String>()),
+        );
+    }
+    if let Some(context) = result.get("error_context").and_then(Value::as_object) {
+        winner.insert("error_context".to_owned(), Value::Object(context.clone()));
+    }
+    Some(Value::Object(winner))
+}
+
 /// Upstream `post_compaction` observer payload (`agent/compaction_events.py`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_post_compaction_payload(
@@ -449,6 +669,84 @@ mod tests {
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.contains("truncated 10 chars"), "{message}");
         assert_eq!(error["error"]["type"], "adapter_error");
+    }
+
+    #[test]
+    fn stream_payloads_carry_identity_and_are_bounded() {
+        let route = BillingRoute {
+            provider: "demo".to_owned(),
+            model: "demo-model".to_owned(),
+            base_url: "https://example.invalid/v1".to_owned(),
+        };
+        let base = StreamHookBase::new("sess-1", "cli", Some(&route), 3);
+        let start = build_stream_start_payload(&base);
+        assert_eq!(start["session_id"], "sess-1");
+        assert_eq!(start["model"], "demo-model");
+        assert_eq!(start["provider"], "demo");
+        assert_eq!(start["surface"], "cli");
+        assert_eq!(start["iteration"], 3);
+
+        let delta =
+            build_stream_delta_payload(&base, &"x".repeat(MAX_HOOK_STRING_CHARS + 5), "text");
+        assert_eq!(delta["kind"], "text");
+        assert!(
+            delta["delta"]
+                .as_str()
+                .unwrap()
+                .contains("truncated 5 chars")
+        );
+
+        let end = build_stream_end_payload(
+            &base,
+            "done",
+            false,
+            Some(&"y".repeat(ERROR_MESSAGE_LIMIT + 2)),
+        );
+        assert_eq!(end["finished"], false);
+        assert_eq!(end["final_text"], "done");
+        assert!(end["error"].as_str().unwrap().contains("truncated 2 chars"));
+
+        let interim = build_interim_message_payload(&base, "thinking", true);
+        assert_eq!(interim["text"], "thinking");
+        assert_eq!(interim["already_streamed"], true);
+    }
+
+    #[test]
+    fn error_classification_override_picks_first_valid_and_sanitizes() {
+        let results = vec![
+            json!({"reason": "not-a-reason", "message": "ignored"}),
+            json!({
+                "reason": " Rate_Limit ",
+                "retryable": false,
+                "should_fallback": true,
+                "should_compress": 0,
+                "message": "  slow down  ",
+                "error_context": {"billing_unverified": false},
+            }),
+            json!({"reason": "billing", "message": "loses"}),
+        ];
+        let winner = error_classification_override(&results).unwrap();
+        assert_eq!(winner["reason"], "rate_limit");
+        assert_eq!(winner["retryable"], false);
+        assert_eq!(winner["should_fallback"], true);
+        assert_eq!(winner["should_compress"], false);
+        assert_eq!(winner["message"], "slow down");
+        assert_eq!(winner["error_context"]["billing_unverified"], false);
+        assert!(error_classification_override(&[json!({"reason": "bogus"})]).is_none());
+        let payload = build_error_classification_payload(
+            "demo",
+            "m",
+            Some(429),
+            "RateLimit",
+            "rate_limit",
+            "slow",
+            Some(&json!({"error": {"code": "x"}})),
+            10,
+            100,
+            3,
+        );
+        assert_eq!(payload["status_code"], 429);
+        assert_eq!(payload["error_body"]["error"]["code"], "x");
     }
 
     #[test]

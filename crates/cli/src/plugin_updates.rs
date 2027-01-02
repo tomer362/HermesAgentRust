@@ -799,7 +799,7 @@ fn print_plan(plan: &UpdatePlan) {
     }
 }
 
-pub(crate) fn update_all(root: &Path, yes: bool, yes_deps: bool) -> Result<bool> {
+pub(crate) fn update_all(root: &Path, yes: bool, yes_deps: bool, yes_node: bool) -> Result<bool> {
     println!("Checking installed plugins for updates...");
     let checked = plugin_cadence::snapshot_installs(root);
     let results = run_checks(root);
@@ -838,7 +838,9 @@ pub(crate) fn update_all(root: &Path, yes: bool, yes_deps: bool) -> Result<bool>
     let mut outcomes: Vec<(String, &'static str, String)> = Vec::new();
     for row in &plan.movable {
         println!("\n\u{2500}\u{2500} {}", row.name);
-        match plugin_install::update_named_with_deps(root, &row.name, false, tty, yes_deps) {
+        match plugin_install::update_named_with_deps(
+            root, &row.name, false, tty, yes_deps, yes_node,
+        ) {
             Ok(true) => {
                 let current = row.current.as_deref().unwrap_or("");
                 let latest = row.latest.as_deref().unwrap_or("");

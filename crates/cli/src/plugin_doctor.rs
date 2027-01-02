@@ -369,6 +369,7 @@ fn check_manifest_v2(
             pyproject: None,
             pyproject_installs: false,
             external: valid_python_runtime(manifest),
+            package_name: None,
         };
         let plugin_name = manifest.get("name").and_then(Value::as_str);
         let admission =
