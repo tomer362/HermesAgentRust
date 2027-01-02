@@ -930,6 +930,11 @@ pub fn run_sources(
     now_unix: f64,
     only: Option<&str>,
 ) -> (ApplyReport, BTreeMap<String, String>) {
+    // A home a plugin runs elsewhere writes its own config.yaml and `.env`: the host resolves
+    // none of its `secrets:` sources, so no helper command or remote source starts for it.
+    if crate::profiles_run_elsewhere::home_runs_elsewhere(root) {
+        return (ApplyReport::default(), BTreeMap::new());
+    }
     let mut secrets_cfg = secrets_section_for_profile(root);
     if let Some(only) = only
         && let Some(object) = secrets_cfg.as_object_mut()
@@ -958,6 +963,12 @@ pub fn hydrate_with_registry(
     now_unix: f64,
     only: Option<&str>,
 ) -> Hydration {
+    if crate::profiles_run_elsewhere::home_runs_elsewhere(root) {
+        // Drop any earlier snapshot so a host scope built after the marker appears holds nothing
+        // from this home (upstream `_hydrate_profile_secret_sources` returns `{}`).
+        let _ = revoke_profile_secret_sources(root);
+        return Hydration::default();
+    }
     let (report, values) = run_sources(root, registry, now_unix, only);
     let mut grouped: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (name, applied) in &report.provenance {
@@ -1199,6 +1210,9 @@ pub fn resolve_external_reference(
     registry: &SecretSourceRegistry,
     now_unix: f64,
 ) -> Result<String, String> {
+    if let Some(entry) = crate::profiles_run_elsewhere::run_elsewhere_for_home(root) {
+        return Err(entry.message());
+    }
     let trimmed = reference.trim();
     let inner = trimmed
         .strip_prefix("${")
@@ -2003,5 +2017,73 @@ mod tests {
             crate::vault::clear_secret_values_for(&dir.canonicalize().unwrap().to_string_lossy());
         }
         crate::vault::clear_secret_values_for(&removed_scope);
+    }
+
+    #[test]
+    fn marked_home_resolves_no_secret_sources_and_revokes_prior_values() {
+        struct CountingRunner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl CommandRunner for CountingRunner {
+            fn run(
+                &self,
+                _request: &super::command::CommandRequest,
+            ) -> super::command::CommandOutput {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                super::command::CommandOutput {
+                    status: 0,
+                    stdout: b"PROBE_KEY=value\n".to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    stdout_capped: false,
+                    stderr_capped: false,
+                    spawn_error: None,
+                }
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("config.yaml"),
+            "secrets:\n  command:\n    enabled: true\n    command: helper\n",
+        )
+        .unwrap();
+        publish_applied_values(
+            root,
+            BTreeMap::from([("PROBE_STALE".to_owned(), "old".to_owned())]),
+        );
+        crate::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            root,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let mut registry = SecretSourceRegistry::new();
+        registry
+            .register(Arc::new(CommandSource::with_runner(Arc::new(
+                CountingRunner(calls.clone()),
+            ))))
+            .unwrap();
+        let hydration = hydrate_with_registry(root, &registry, 100.0, None);
+        assert!(hydration.values.is_empty());
+        assert!(hydration.report.sources.is_empty());
+        assert_eq!(lookup_applied_secret(root, "PROBE_STALE"), None);
+        let error =
+            resolve_external_reference(root, "${command:PROBE_KEY}", &registry, 100.0).unwrap_err();
+        assert!(error.contains("runs elsewhere"), "{error}");
+        let (report, values) = run_sources(root, &registry, 100.0, None);
+        assert!(report.sources.is_empty());
+        assert!(values.is_empty());
+
+        crate::profiles_run_elsewhere::clear_profile_run_elsewhere(
+            root,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let hydration = hydrate_with_registry(root, &registry, 100.0, None);
+        assert!(!hydration.report.sources.is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

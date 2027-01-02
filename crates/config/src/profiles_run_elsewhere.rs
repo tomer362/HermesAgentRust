@@ -69,6 +69,40 @@ impl RunElsewhere {
             self.profile
         )
     }
+
+    /// One line for backend listings: a backend of this home is not one to move to the gateway.
+    pub fn backend_note(&self) -> String {
+        if self.folder_error.is_some() {
+            return format!(
+                "Hermes cannot read {}, so it cannot tell whether a plugin runs profile '{}' elsewhere: it does not move this backend to the gateway on this host.",
+                self.path.parent().unwrap_or(&self.path).display(),
+                self.profile
+            );
+        }
+        let owner = match &self.plugin {
+            Some(plugin) => format!("the '{plugin}' plugin runs"),
+            None => "a plugin runs".to_owned(),
+        };
+        format!(
+            "Profile '{}' runs elsewhere ({owner} its backend): Hermes does not move this backend to the gateway on this host.",
+            self.profile
+        )
+    }
+}
+
+/// The state root that owns the marker folder for `home` (the profile directory's parent
+/// `profiles/` grandparent, otherwise the home itself, matching upstream's `root` parameter).
+pub fn state_root_for_home(home: &Path) -> PathBuf {
+    let Some(parent) = home.parent() else {
+        return home.to_path_buf();
+    };
+    if parent.file_name().and_then(|name| name.to_str()) == Some("profiles")
+        && let Some(root) = parent.parent()
+        && !root.as_os_str().is_empty()
+    {
+        return root.to_path_buf();
+    }
+    home.to_path_buf()
 }
 
 pub fn run_elsewhere_dir(root: &Path) -> PathBuf {
@@ -253,9 +287,44 @@ pub fn run_elsewhere_refusal(home: &Path) -> Option<String> {
     run_elsewhere_for_home(home).map(|entry| entry.message())
 }
 
+/// `require_home_runs_here` upstream: fail when a plugin runs the profile at `home` elsewhere.
+pub fn require_home_runs_here(home: &Path) -> Result<(), RunElsewhere> {
+    match run_elsewhere_for_home(home) {
+        Some(entry) => Err(entry),
+        None => Ok(()),
+    }
+}
+
+/// `keys_note_for_this_home` upstream: the `.env` keys note for `home`, or `None` when it runs here.
+pub fn keys_note_for_home(home: &Path) -> Option<String> {
+    run_elsewhere_for_home(home).map(|entry| entry.keys_note())
+}
+
 /// `run_elsewhere_for_home(home).is_some()`: host features that start profile commands ask this.
 pub fn home_runs_elsewhere(home: &Path) -> bool {
     run_elsewhere_for_home(home).is_some()
+}
+
+/// `profile_exists_here` upstream: whether this host may start work for `profile`: the profile
+/// exists under `state_root` and no plugin runs its home elsewhere.
+pub fn profile_exists_here(state_root: &Path, profile: &str) -> bool {
+    let Ok(profiles) = crate::profiles::Profiles::at(state_root.to_path_buf()) else {
+        return false;
+    };
+    profiles
+        .show_details(profile)
+        .is_ok_and(|details| !home_runs_elsewhere(&details.path))
+}
+
+/// Whether the existing profile `profile` under `state_root` is marked run elsewhere. Unknown
+/// names are `false` so callers keep their own missing-profile handling.
+pub fn profile_runs_elsewhere(state_root: &Path, profile: &str) -> bool {
+    let Ok(profiles) = crate::profiles::Profiles::at(state_root.to_path_buf()) else {
+        return false;
+    };
+    profiles
+        .show_details(profile)
+        .is_ok_and(|details| home_runs_elsewhere(&details.path))
 }
 
 /// Why this host must not run `profile` (a canonical profile id) under `root`, or `None`.
@@ -534,6 +603,58 @@ mod tests {
             ("ops".to_owned(), ops.clone()),
         ];
         assert!(without_profiles_run_elsewhere(homes).is_empty());
+    }
+
+    #[test]
+    fn backend_and_keys_notes_and_profile_exists_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ops = profile(root, "ops");
+        profile(root, "dev");
+
+        let named = mark_profile_run_elsewhere(root, "ops", "sandbox-plugin").unwrap();
+        assert_eq!(
+            named.backend_note(),
+            "Profile 'ops' runs elsewhere (the 'sandbox-plugin' plugin runs its backend): Hermes does not move this backend to the gateway on this host."
+        );
+        assert_eq!(
+            keys_note_for_home(&ops).as_deref(),
+            Some(named.keys_note().as_str())
+        );
+        assert_eq!(keys_note_for_home(&root.join("profiles/dev")), None);
+        assert!(require_home_runs_here(&ops).is_err());
+        assert!(require_home_runs_here(&root.join("profiles/dev")).is_ok());
+        assert!(!profile_exists_here(root, "ops"));
+        assert!(profile_exists_here(root, "dev"));
+        assert!(!profile_exists_here(root, "missing"));
+
+        let path = named.path.clone();
+        fs::write(&path, "{not json").unwrap();
+        let unread = run_elsewhere_for_home(&ops).unwrap();
+        assert!(unread.plugin.is_none());
+        assert_eq!(
+            unread.backend_note(),
+            "Profile 'ops' runs elsewhere (a plugin runs its backend): Hermes does not move this backend to the gateway on this host."
+        );
+        assert!(!profile_exists_here(root, "ops"));
+
+        fs::remove_file(&path).unwrap();
+        let folder = root.join(RUN_ELSEWHERE_DIRNAME);
+        fs::remove_dir(&folder).unwrap();
+        fs::write(&folder, "not a folder").unwrap();
+        let cannot_tell = run_elsewhere_for_home(&ops).unwrap();
+        assert!(cannot_tell.folder_error.is_some());
+        assert_eq!(
+            cannot_tell.backend_note(),
+            format!(
+                "Hermes cannot read {}, so it cannot tell whether a plugin runs profile 'ops' elsewhere: it does not move this backend to the gateway on this host.",
+                folder.display()
+            )
+        );
+        assert!(!profile_exists_here(root, "ops"));
+        assert!(!profile_exists_here(root, "dev"));
+        assert_eq!(state_root_for_home(&ops), root);
+        assert_eq!(state_root_for_home(root), root);
     }
 
     #[test]

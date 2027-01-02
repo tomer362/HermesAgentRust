@@ -346,8 +346,23 @@ pub fn preprocess_skill_content(
     if config.inline_shell {
         let community = skill_dir.is_some_and(|dir| is_community_hub_skill(profile, dir));
         if !community {
-            rendered =
-                expand_inline_shell(&rendered, skill_dir, config.inline_shell_timeout, runner);
+            if let Some(entry) =
+                hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(profile)
+            {
+                let refusal = format!("[inline-shell error: {}]", entry.message());
+                rendered = inline_shell_re()
+                    .replace_all(&rendered, |caps: &regex::Captures<'_>| {
+                        if caps[1].trim().is_empty() {
+                            String::new()
+                        } else {
+                            refusal.clone()
+                        }
+                    })
+                    .into_owned();
+            } else {
+                rendered =
+                    expand_inline_shell(&rendered, skill_dir, config.inline_shell_timeout, runner);
+            }
         }
     }
     rendered
@@ -547,5 +562,43 @@ mod tests {
             ),
             snippet
         );
+    }
+
+    #[test]
+    fn marked_profile_skips_inline_skill_shell_with_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            root,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let runner: Arc<InlineShellRunner> = Arc::new(|_cmd, _cwd, _timeout| {
+            panic!("inline skill shell started for a marked profile")
+        });
+        let config = PreprocessConfig {
+            template_vars: false,
+            inline_shell: true,
+            inline_shell_timeout: 5,
+        };
+        let rendered = preprocess_skill_content(
+            "before !`echo hi` after",
+            root,
+            None,
+            None,
+            &config,
+            Some(runner),
+        );
+        assert!(rendered.contains("runs elsewhere"), "{rendered}");
+        assert!(rendered.contains("sandbox-plugin"), "{rendered}");
+        assert!(!rendered.contains("echo hi"), "{rendered}");
+
+        hermes_config::profiles_run_elsewhere::clear_profile_run_elsewhere(
+            root,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
     }
 }

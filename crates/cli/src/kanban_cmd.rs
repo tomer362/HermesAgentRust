@@ -107,7 +107,7 @@ fn runner_for(program: Option<&Path>, root: &Path) -> std::sync::Arc<dyn KanbanW
     }
 }
 
-fn dispatch_settings(options: &TickOptions) -> DispatchSettings {
+fn dispatch_settings(root: &Path, options: &TickOptions) -> DispatchSettings {
     DispatchSettings {
         board: options.board.clone(),
         claim_ttl_seconds: options.claim_ttl_seconds.max(1),
@@ -123,6 +123,7 @@ fn dispatch_settings(options: &TickOptions) -> DispatchSettings {
         enforce_max_runtime: true,
         extend_live_worker_claims: true,
         respawn_guard: true,
+        profile_root: Some(root.to_path_buf()),
         ..DispatchSettings::default()
     }
 }
@@ -131,7 +132,7 @@ pub async fn run_tick(root: &Path, options: &TickOptions) -> Result<DispatchRepo
     let store = KanbanStore::open(root).context("open Kanban store")?;
     let now = parse_now(options.now.as_deref())?;
     let runner = runner_for(options.worker_program.as_deref(), root);
-    let settings = dispatch_settings(options);
+    let settings = dispatch_settings(root, options);
     dispatch_tick_with_probe(&store, runner.as_ref(), &settings, now, &SystemProcessProbe)
         .await
         .map_err(|error| anyhow::anyhow!(error))
@@ -149,7 +150,7 @@ pub async fn run_daemon(
     );
     let store = KanbanStore::open(root).context("open Kanban store")?;
     let runner = runner_for(options.worker_program.as_deref(), root);
-    let settings = dispatch_settings(options);
+    let settings = dispatch_settings(root, options);
     let step = i64::try_from(interval_seconds.max(1)).unwrap_or(i64::MAX);
     let base_now = options
         .now
@@ -200,6 +201,9 @@ pub fn print_report(report: &DispatchReport) {
     }
     for task_id in &report.skipped_unassigned {
         println!("skipped_unassigned {task_id}");
+    }
+    for task_id in &report.skipped_run_elsewhere {
+        println!("skipped_run_elsewhere {task_id}");
     }
     for task_id in &report.crashed {
         println!("crashed {task_id}");

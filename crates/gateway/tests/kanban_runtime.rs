@@ -1229,3 +1229,47 @@ async fn notifier_redacts_review_reasons_prefilters_media_and_discovers_prose_ar
         fs::canonicalize(&allowed).unwrap().to_string_lossy()
     );
 }
+
+#[tokio::test]
+async fn dispatcher_skips_cards_assigned_to_a_profile_marked_run_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("profiles/coder");
+    let worker = root.join("profiles/worker");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&worker).unwrap();
+    fs::write(profile.join("config.yaml"), "model:\n  default: fixture\n").unwrap();
+    fs::write(worker.join("config.yaml"), "model:\n  default: fixture\n").unwrap();
+    hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+        root,
+        "worker",
+        "sandbox-plugin",
+    )
+    .unwrap();
+    let store = KanbanStore::open_at(&profile.join("kanban.db")).unwrap();
+    let actor = KanbanActor::operator("operator");
+    let marked = store
+        .create_task("default", &actor, task("marked profile", "worker"))
+        .unwrap()
+        .task;
+    let dev = root.join("profiles/dev");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(dev.join("config.yaml"), "model:\n  default: fixture\n").unwrap();
+    let allowed = store
+        .create_task("default", &actor, task("runs here", "dev"))
+        .unwrap()
+        .task;
+    let runner = FakeRunner::new(4243);
+    let settings = DispatchSettings {
+        profile_root: Some(profile.clone()),
+        ..DispatchSettings::default()
+    };
+    let report = dispatch_tick(&store, &runner, &settings, 1000)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_run_elsewhere, vec![marked.id.clone()]);
+    assert_eq!(report.spawned.len(), 1, "{report:?}");
+    assert_eq!(report.spawned[0].0, allowed.id);
+    assert_eq!(runner.calls().len(), 1);
+    assert_eq!(runner.calls()[0].task.assignee, "dev");
+}

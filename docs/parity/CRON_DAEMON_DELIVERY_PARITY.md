@@ -367,3 +367,102 @@ Upstream sources re-read for this extension: `cron/store_health.py`, `cron/occur
   batch splitting (512) and defense-in-depth per-string redaction. See
   `docs/parity/AGENT_OBSERVABILITY_PARITY.md` for details/tests/gaps (install-id persistence,
   live background counts and SDK protobuf/gzip/retry details remain open).
+
+## Follow-up extension: profiles_run_elsewhere refusal surfaces, env/secret withholding and plugin marker API
+
+Upstream sources re-read for this extension: `hermes_cli/profiles_run_elsewhere.py`,
+`hermes_cli/env_loader.py`, `agent/secret_scope.py`, `hermes_cli/config_show.py`,
+`hermes_cli/status.py`, `hermes_cli/hooks.py`, `agent/shell_hooks.py`,
+`hermes_cli/mcp_config.py`, `tools/context.py`, `hermes_cli/kanban_db_dispatch.py`,
+`hermes_cli/send_cmd.py`, `hermes_cli/_secrets_common.py`, `cli.py`,
+`gateway/run_inbound_hooks.py`, `tui_gateway/server.py` and
+`tests/hermes_cli/test_{profiles_run_elsewhere,marked_home_env_values,marked_home_host_commands,marked_home_quick_commands}.py`.
+
+- **Marker API completeness and annotations** (`crates/config/src/profiles_run_elsewhere.rs`,
+  `crates/cli/src/profile_cmd.rs`, `crates/gateway/src/api_server/dashboard/profiles_admin.rs`,
+  `crates/cli/src/status_cmd.rs`, `crates/cli/src/config_cmd.rs`):
+  - `RunElsewhere::backend_note`, `keys_note_for_home`, `require_home_runs_here`,
+    `state_root_for_home`, `profile_exists_here` and `profile_runs_elsewhere` join the marker
+    helpers. Unknown profile names stay `false` for `profile_runs_elsewhere` so callers keep their
+    missing-profile handling.
+  - `hermes profile list` appends `[runs elsewhere]` and `hermes profile show` prints the marker
+    message; dashboard `GET /api/profiles` rows include `runs_elsewhere`,
+    `runs_elsewhere_plugin` and `runs_elsewhere_note`. `hermes status` and `hermes config show`
+    print the upstream `.env`-keys note.
+- **Env-file and secret-scope withholding**
+  (`crates/config/src/credentials.rs`, `crates/config/src/secret_scope.rs`,
+  `crates/config/src/secret_sources/mod.rs`, `crates/config/src/redaction.rs`,
+  `crates/cli/src/config_cmd.rs`, `crates/cli/src/doctor_cmd.rs`):
+  - `ProfileEnv::load` / `load_profile_only` treat a marked home's `.env` and `.op.env` as absent
+    without opening them; the project `.env`, process environment and managed `.env` layers still
+    apply with upstream precedence. Writers (`set_env_value`/`remove_env_value`) still write the
+    home's `.env`.
+  - `hydrate_with_registry` / `run_sources` skip all configured `secrets:` sources for a marked
+    home and revoke any earlier applied snapshot; `resolve_external_reference` refuses with the
+    marker message; `ProfileSecretScope` ignores the home's dotenv and applied external values
+    while keeping the administrator-managed overlay; `RedactionPolicy::for_profile_cached`
+    bypasses its cache for a marked home so its `.env` cannot set the redaction policy.
+  - Direct `.env` value readers in `config_cmd`/`doctor_cmd` return no value for a marked home.
+- **Host command-start refusals**
+  (`crates/cli/src/main.rs`, `crates/cli/src/acp_cmd.rs`, `crates/cli/src/secrets_cmd.rs`,
+  `crates/cli/src/mcp_cmd.rs`, `crates/cli/src/cron_script.rs`,
+  `crates/tools/src/plugins/shell_hooks.rs`, `crates/tools/src/mcp/{config,client,manage}.rs`,
+  `crates/tools/src/skills_preprocessing.rs`, `crates/rpc/src/server.rs`,
+  `crates/gateway/src/kanban_dispatch.rs`, `crates/gateway/src/serve.rs`,
+  `crates/cli/src/kanban_cmd.rs`):
+  - `chat`, `send` and the ACP server path (after informational `--version`/`--check`/`--setup`)
+    print the refusal and exit 1 before banners, discovery or credential reads; `secrets` source
+    verbs and `secrets sync` refuse before starting helper binaries. `hermes gateway run` keeps
+    its exit 78 refusal.
+  - `ShellHookHooks::invoke` checks the marker at every event and `run_once_in` refuses before
+    spawning; `hooks test` / `hooks doctor` use it. MCP config loading returns no servers for a
+    marked home, `parse_entry_config`/`probe_configured_server` and `McpClient::connect` refuse
+    before any stdio/HTTP transport, and `mcp add/test/configure/install/login/reauth` refuse
+    before prompts, token changes or saves. `cron_script::run_script` refuses before resolving or
+    starting a script; inline skill shell snippets render the refusal instead of spawning; RPC
+    `command.dispatch` refuses `exec` quick commands while keeping aliases.
+  - Kanban dispatch skips cards assigned to a marked profile (`skipped_run_elsewhere`), including
+    a marked `default_assignee`, when `DispatchSettings::profile_root` is set (CLI tick/daemon and
+    the gateway watcher); `LocalCommandWorkerRunner` refuses as a final guard.
+- **Plugin marker API** (`crates/tools/src/plugins/host.rs`,
+  `crates/tools/src/plugins/worker_entry.py`, `crates/tools/src/plugins/mod.rs`):
+  - Host request methods `mark_profile_run_elsewhere` / `clear_profile_run_elsewhere` derive the
+    state root from the plugin host's profile home, delegate to the config marker functions and
+    map validation/ownership errors to plugin `ValueError`s. The external Python worker exposes
+    `ctx.mark_profile_run_elsewhere(profile)` and `ctx.clear_profile_run_elsewhere(profile)`.
+
+## Tests
+
+- New deterministic coverage:
+  - `crates/config/src/profiles_run_elsewhere.rs`: backend/keys notes, require/keys helpers,
+    `profile_exists_here`/`profile_runs_elsewhere` and unreadable-folder fail-closed behavior.
+  - `crates/config/src/credentials.rs`, `secret_scope.rs`, `secret_sources/mod.rs`,
+    `redaction.rs`: marked-home withholding of `.env`/`.op.env`, process-env fallback, writer
+    independence, scope/applied-source revocation with an injectable counting command runner, and
+    redaction policy cache bypass.
+  - `crates/cli/tests/profiles_run_elsewhere.rs`: chat/send/acp/secrets refusals and ACP version
+    flag, config/status notes and profile list/show annotations, hooks/MCP refusal without
+    starting commands or changing config.
+  - `crates/cli/src/cron_script.rs`, `crates/tools/src/skills_preprocessing.rs`,
+    `crates/tools/tests/mcp_client.rs`, `crates/tools/tests/plugins_facades.rs`,
+    `crates/rpc/tests/tui_completion_config.rs`, `crates/gateway/tests/kanban_runtime.rs`:
+    marked-profile script capture refusal, inline-shell runner-not-called refusal, MCP connect
+    refusal with no transport, plugin host ctx mark/clear round-trip and validation, quick-command
+    exec error with alias preserved, and Kanban marked-assignee skip with an unmarked sibling.
+
+## Remaining gaps / parity notes
+
+- Still not wired for `profiles_run_elsewhere`: deferred dashboard/TUI agent builds and MCP
+  discovery before construction, `hermes gateway ensure` runtime discovery, web-app/profile
+  access gates beyond the existing dashboard 409 scope, `.container-mode` startup handoff,
+  profile-dotenv bootstrap of command sources for `secrets resolve` references, speech/vault/
+  browser/key-command executable starts, and quick commands started by non-RPC gateway/CLI
+  surfaces (the RPC/TUI backend path is gated).
+- Cron store health tracking still does not consult `dispatch_blocked` before the CLI due scan
+  dispatch or record due-job skip keys on failed dispatch writes; `recheck_idle` and the store
+  transition listener are not wired into the tick loop. Detached workers remain queue-only
+  (no external job execution/handoff adoption/progress heartbeat), ledger retry failure rows
+  still log text alongside `TickReport::delivery_retries`, and the broader warning-suppression
+  runtime diagnostics gates, Windows managed-store PYTHONPATH/site overlay, secret-scope
+  template hydration beyond profile dotenv + config key-name overlay, hot-serve/profile
+  reservation set and desktop ticker backend command remain open as described above.

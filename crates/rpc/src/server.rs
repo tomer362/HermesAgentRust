@@ -3820,6 +3820,11 @@ impl RpcServer {
                 })
             }
             "exec" => {
+                if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(
+                    &self.inner.profile_root,
+                ) {
+                    return Some(Err(RpcError::new(4018, entry.message())));
+                }
                 let command = entry
                     .get("command")
                     .and_then(Value::as_str)

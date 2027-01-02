@@ -72,7 +72,10 @@ impl ProfileEnv {
     pub fn load_profile_only(profile_root: &Path) -> Self {
         let user_path = profile_root.join(ENV_FILE);
         let mut layers = Vec::new();
-        if let Some(assignments) = read_env_file(&user_path, "profile .env") {
+        // A profile a plugin runs elsewhere owns its home; no host reader opens its `.env`.
+        if !crate::profiles_run_elsewhere::home_runs_elsewhere(profile_root)
+            && let Some(assignments) = read_env_file(&user_path, "profile .env")
+        {
             layers.push(Layer {
                 assignments,
                 override_layer: true,
@@ -127,19 +130,25 @@ impl ProfileEnv {
         process_op_token: bool,
     ) -> Self {
         let mut layers = Vec::new();
+        let elsewhere = crate::profiles_run_elsewhere::home_runs_elsewhere(profile_root);
         let user_path = profile_root.join(ENV_FILE);
-        let has_user_env =
-            fs::symlink_metadata(&user_path).is_ok_and(|metadata| metadata.file_type().is_file());
-        if let Some(assignments) = read_env_file(&user_path, "profile .env") {
+        let has_user_env = !elsewhere
+            && fs::symlink_metadata(&user_path)
+                .is_ok_and(|metadata| metadata.file_type().is_file());
+        if !elsewhere && let Some(assignments) = read_env_file(&user_path, "profile .env") {
             layers.push(Layer {
                 assignments,
                 override_layer: true,
             });
         }
         // `.op.env` comes AFTER `.env` so `.env` wins; override=False lets a shell/systemd
-        // `OP_SERVICE_ACCOUNT_TOKEN` win and only fills gaps.
+        // `OP_SERVICE_ACCOUNT_TOKEN` win and only fills gaps. A marked home's `.op.env` counts as
+        // absent too (upstream `load_hermes_dotenv`).
         let op_path = profile_root.join(OP_ENV_FILE);
-        if !process_op_token && let Some(assignments) = read_env_file(&op_path, "profile .op.env") {
+        if !elsewhere
+            && !process_op_token
+            && let Some(assignments) = read_env_file(&op_path, "profile .op.env")
+        {
             layers.push(Layer {
                 assignments,
                 override_layer: false,
@@ -927,5 +936,70 @@ mod expand_tests {
         );
         assert_eq!(out["n"], 3);
         assert_eq!(expand_env_refs(&json!("日本${SET}語"), lookup), "日本v語");
+    }
+
+    #[test]
+    fn marked_home_withholds_profile_env_but_process_env_still_answers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let home = root.join("profiles/ops");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.yaml"), "{}\n").unwrap();
+        fs::write(
+            home.join(".env"),
+            "MARKED_KEY=from-home\nMARKED_OTHER=second\n",
+        )
+        .unwrap();
+        fs::write(home.join(".op.env"), "MARKED_OP=from-op\n").unwrap();
+
+        let resolved = |env: &ProfileEnv| env.resolved_assignments(|_| None);
+        let loaded = ProfileEnv::load(&home);
+        assert_eq!(
+            resolved(&loaded).get("MARKED_KEY").map(String::as_str),
+            Some("from-home")
+        );
+        assert_eq!(
+            resolved(&ProfileEnv::load_profile_only(&home))
+                .get("MARKED_KEY")
+                .map(String::as_str),
+            Some("from-home")
+        );
+        assert_eq!(
+            resolved(&ProfileEnv::load_profile_only(&home)).get("MARKED_OP"),
+            None
+        );
+
+        crate::profiles_run_elsewhere::mark_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        let loaded = ProfileEnv::load(&home);
+        assert!(resolved(&loaded).is_empty());
+        assert!(resolved(&ProfileEnv::load_profile_only(&home)).is_empty());
+        assert!(loaded.resolve("MARKED_KEY", |_| None).is_none());
+        // The process environment is the host's own and still answers.
+        assert_eq!(
+            loaded
+                .resolve("MARKED_KEY", |name| (name == "MARKED_KEY")
+                    .then(|| "from-process".to_owned()))
+                .as_deref(),
+            Some("from-process")
+        );
+
+        crate::profiles_run_elsewhere::clear_profile_run_elsewhere(root, "ops", "sandbox-plugin")
+            .unwrap();
+        assert_eq!(
+            resolved(&ProfileEnv::load(&home))
+                .get("MARKED_KEY")
+                .map(String::as_str),
+            Some("from-home")
+        );
+
+        // An unreadable marker folder fails closed for every home.
+        let _ = fs::remove_dir_all(root.join(crate::profiles_run_elsewhere::RUN_ELSEWHERE_DIRNAME));
+        fs::write(
+            root.join(crate::profiles_run_elsewhere::RUN_ELSEWHERE_DIRNAME),
+            "not a folder",
+        )
+        .unwrap();
+        assert!(resolved(&ProfileEnv::load(&home)).is_empty());
     }
 }

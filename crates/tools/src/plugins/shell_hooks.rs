@@ -853,6 +853,22 @@ pub async fn run_once(hook: &ShellHookSpec, payload: &Value) -> ShellHookRun {
     run
 }
 
+/// `run_once` for a profile home: refuses without starting any process when a plugin runs the
+/// profile elsewhere (upstream `agent.shell_hooks.run_once` through the host-feature gate).
+pub async fn run_once_in(
+    profile_root: &Path,
+    hook: &ShellHookSpec,
+    payload: &Value,
+) -> ShellHookRun {
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(profile_root)
+    {
+        let mut run = ShellHookRun::failed(entry.message());
+        run.parsed = evaluate(hook, &run);
+        return run;
+    }
+    run_once(hook, payload).await
+}
+
 struct ShellHookState {
     profile_root: PathBuf,
     profile_label: String,
@@ -1074,6 +1090,10 @@ impl ShellHookHooks {
 
     pub async fn invoke(&self, name: &str, payload: Value) -> Vec<Value> {
         self.resync_if_due(Instant::now());
+        // Asked at every event: a running process that predates the marker fires nothing.
+        if hermes_config::profiles_run_elsewhere::home_runs_elsewhere(&self.inner.profile_root) {
+            return Vec::new();
+        }
         let hooks = self.current_hooks();
         let tool_name = payload
             .get("tool_name")
@@ -1094,7 +1114,7 @@ impl ShellHookHooks {
         let wire = wire_payload_with_profile(name, &payload, &self.inner.profile_label);
         let mut results = Vec::new();
         for hook in &selected {
-            let run = run_once(hook, &wire).await;
+            let run = run_once_in(&self.inner.profile_root, hook, &wire).await;
             if let Some(directive) = run.parsed {
                 results.push(directive);
             }
@@ -1393,5 +1413,47 @@ mod tests {
             .await;
         assert!(results.is_empty(), "{results:?}");
         assert!(!hooks.has_hook("pre_tool_call"));
+    }
+
+    #[tokio::test]
+    async fn marked_profile_runtime_shell_hooks_refuse_without_spawning() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = json!({
+            "hooks": {
+                "on_session_start": [{"command": "definitely-not-a-real-hook-command"}]
+            }
+        });
+        let hooks = ShellHookHooks::from_config(temp.path(), &config, true).expect("auto-accepted");
+        let hook = hooks.specs()[0].clone();
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            temp.path(),
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let result = run_once_in(temp.path(), &hook, &json!({"session_id": "s"})).await;
+        let error = result.error.expect("refusal error");
+        assert!(error.contains("runs elsewhere"), "{error}");
+        assert!(error.contains("sandbox-plugin"), "{error}");
+        assert!(
+            hooks
+                .invoke("on_session_start", json!({"session_id": "s"}))
+                .await
+                .is_empty()
+        );
+        hermes_config::profiles_run_elsewhere::clear_profile_run_elsewhere(
+            temp.path(),
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let result = run_once_in(temp.path(), &hook, &json!({"session_id": "s"})).await;
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.contains("runs elsewhere")),
+            "{result:?}"
+        );
     }
 }

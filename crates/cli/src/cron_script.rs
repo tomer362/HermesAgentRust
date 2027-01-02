@@ -1124,6 +1124,9 @@ pub async fn run_script(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> (bool, String) {
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(root) {
+        return (false, entry.message());
+    }
     let path = match resolve_script_path(root, script) {
         Ok(path) => path,
         Err(error) => return (false, error),
@@ -1712,5 +1715,38 @@ mod tests {
             output,
             format!("Script timed out after 1s: {}", path.display())
         );
+    }
+
+    #[tokio::test]
+    async fn marked_profile_cron_script_refuses_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        let marker = root.join("script-ran");
+        std::fs::write(
+            root.join("scripts/probe.sh"),
+            format!("echo ran > {}\n", marker.display()),
+        )
+        .unwrap();
+        hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+            root,
+            "default",
+            "sandbox-plugin",
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (ok, output) = run_script(
+            root,
+            "probe.sh",
+            None,
+            None,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await;
+        assert!(!ok);
+        assert!(output.contains("runs elsewhere"), "{output}");
+        assert!(output.contains("sandbox-plugin"), "{output}");
+        assert!(!marker.exists());
     }
 }

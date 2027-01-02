@@ -47,6 +47,12 @@ pub async fn run(profile_root: PathBuf, options: AcpOptions) -> Result<()> {
             "hermes acp --setup-browser is not supported by this port yet: browser_exec Chromium setup is not ported."
         );
     }
+    if let Some(entry) =
+        hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&profile_root)
+    {
+        eprintln!("{}", entry.message());
+        std::process::exit(1);
+    }
 
     hermes_config::security_posture::log_startup_security_warnings_for_profile(
         &profile_root,

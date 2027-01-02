@@ -286,6 +286,11 @@ pub fn load_servers(profile: &Path) -> BTreeMap<String, ServerConfig> {
 /// Fail-closed `load_servers`: returns the safe error when a `${vault:NAME}` / `${secret:NAME}`
 /// reference is missing, locked or undecryptable.
 pub fn try_load_servers(profile: &Path) -> Result<BTreeMap<String, ServerConfig>, String> {
+    // A profile a plugin runs elsewhere writes its own `mcp_servers`; the host starts none of
+    // its commands (upstream `tools.context.RUNS_PROFILE_COMMANDS`).
+    if hermes_config::profiles_run_elsewhere::home_runs_elsewhere(profile) {
+        return Ok(BTreeMap::new());
+    }
     // Apply configured external secret sources (Bitwarden/1Password/command) into the profile
     // overlay first so `${VAR}` references in MCP fields resolve against injected values.
     hermes_config::secret_sources::hydrate_profile_secret_sources(profile);

@@ -133,15 +133,21 @@ pub fn list(profiles: &Profiles, explicit: Option<&str>) -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "\u{2014}".to_owned())
         };
-        let distribution = match read_distribution(&dir) {
+        let distribution: String = match read_distribution(&dir) {
             (Some(dist), version, _) => format!("{dist}@{}", version.as_deref().unwrap_or("?"))
                 .chars()
                 .take(30)
                 .collect(),
             _ => "\u{2014}".to_owned(),
         };
+        let annotation =
+            if hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&dir).is_some() {
+                " [runs elsewhere]"
+            } else {
+                ""
+            };
         println!(
-            "{}{label:<15} {model:<28} {gateway:<12} {alias:<12} {distribution}",
+            "{}{label:<15} {model:<28} {gateway:<12} {alias:<12} {distribution}{annotation}",
             if active { " \u{25c6}" } else { "  " }
         );
     }
@@ -485,6 +491,9 @@ pub fn show(profiles: &Profiles, name: &str) {
     let meta = read_meta(&dir.path);
     println!("\nProfile: {}", format_label(&canon, &meta.display_name));
     println!("Path:    {}", dir.path.display());
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&dir.path) {
+        println!("Runs elsewhere: {}", entry.message());
+    }
     if let Some(model) = model {
         match provider {
             Some(provider) => println!("Model:   {model} ({provider})"),

@@ -614,6 +614,57 @@ impl HostRequestHandler for HostRequestAdapter {
                 host.set_plugin_config(plugin_key, key, value).await?;
                 Ok(Value::Null)
             }
+            "mark_profile_run_elsewhere" => {
+                let plugin = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let profile = params
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let state_root =
+                    hermes_config::profiles_run_elsewhere::state_root_for_home(&profile_root);
+                hermes_config::profiles_run_elsewhere::mark_profile_run_elsewhere(
+                    &state_root,
+                    profile,
+                    plugin,
+                )
+                .map(|entry| {
+                    json!({
+                        "profile": entry.profile,
+                        "plugin": entry.plugin,
+                        "since": entry.since,
+                        "path": entry.path.display().to_string(),
+                    })
+                })
+                .map_err(|message| WorkerError::Remote {
+                    type_name: "ValueError".to_owned(),
+                    message,
+                })
+            }
+            "clear_profile_run_elsewhere" => {
+                let plugin = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let profile = params
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let state_root =
+                    hermes_config::profiles_run_elsewhere::state_root_for_home(&profile_root);
+                hermes_config::profiles_run_elsewhere::clear_profile_run_elsewhere(
+                    &state_root,
+                    profile,
+                    plugin,
+                )
+                .map(|removed| json!(removed))
+                .map_err(|message| WorkerError::Remote {
+                    type_name: "ValueError".to_owned(),
+                    message,
+                })
+            }
             "llm_complete" => host.handle_llm_request(params).await,
             "register_redaction_patterns" => {
                 let plugin_key = params

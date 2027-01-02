@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use hermes_config::document as doc;
 use hermes_tools::plugins::shell_hooks::{
     ALLOWLIST_FILENAME, ShellHookSpec as Hook, VALID_HOOKS, find_approval, is_tool_event,
-    load_allowlist, matcher_matches, parse_shell_hooks, run_once, script_is_executable,
+    load_allowlist, matcher_matches, parse_shell_hooks, run_once_in, script_is_executable,
     script_mtime, wire_payload,
 };
 use hermes_tools::profile_config::read_config;
@@ -370,7 +370,7 @@ async fn doctor_one(hook: &Hook, approvals: &[Value], root: &Path) -> usize {
             Value::Null => json!({"extra": {}}),
             other => other,
         };
-        let result = run_once(hook, &wire_payload(&hook.event, &kwargs, root)).await;
+        let result = run_once_in(root, hook, &wire_payload(&hook.event, &kwargs, root)).await;
         if result.timed_out {
             problems += 1;
             println!(
@@ -658,7 +658,7 @@ pub async fn test(
         println!("Firing {} hook(s) for event '{event}':\n", specs.len());
         for hook in specs {
             println!("  \u{2192} {}", hook.command);
-            let result = run_once(&hook, &payload).await;
+            let result = run_once_in(root, &hook, &payload).await;
             if let Some(error) = &result.error {
                 println!("      \u{2717} error: {error}");
             } else if result.timed_out {

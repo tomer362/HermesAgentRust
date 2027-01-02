@@ -179,6 +179,11 @@ impl KanbanWorkerRunner for LocalCommandWorkerRunner {
         let profile = profiles
             .show_details(&request.task.assignee)
             .map_err(|error| format!("assignee profile: {error:#}"))?;
+        if let Some(entry) =
+            hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(&profile.path)
+        {
+            return Err(entry.message());
+        }
         let config = hermes_config::profiles::read_config(&profile.path)
             .map_err(|error| format!("read assignee config: {error:#}"))?;
         let toolsets = worker_toolsets(&config)?;
@@ -276,6 +281,9 @@ pub struct DispatchSettings {
     pub memory_sample: Option<MemorySample>,
     /// Per-home claim allowlist (`kanban.dispatch_profiles`); `Some(empty)` claims nothing.
     pub dispatch_profiles: Option<Vec<String>>,
+    /// Dispatching profile's home; when set, cards assigned to a profile marked run elsewhere are
+    /// skipped (`profile_exists_here` / `run_elsewhere_for_home`).
+    pub profile_root: Option<PathBuf>,
 }
 
 impl Default for DispatchSettings {
@@ -301,6 +309,7 @@ impl Default for DispatchSettings {
             memory_guard: false,
             memory_sample: None,
             dispatch_profiles: None,
+            profile_root: None,
         }
     }
 }
@@ -324,6 +333,7 @@ pub struct DispatchReport {
     pub rate_limited: Vec<String>,
     pub protocol_violations: Vec<String>,
     pub skipped_profile_not_allowed: Vec<String>,
+    pub skipped_run_elsewhere: Vec<String>,
     pub memory_pressure: Option<String>,
     pub skipped_locked: bool,
 }
@@ -887,6 +897,17 @@ pub async fn dispatch_tick_with_probe(
                 report.skipped_unassigned.push(task.id);
                 continue;
             };
+            if let Some(profile_root) = settings.profile_root.as_deref() {
+                let state_root =
+                    hermes_config::profiles_run_elsewhere::state_root_for_home(profile_root);
+                if hermes_config::profiles_run_elsewhere::profile_runs_elsewhere(
+                    &state_root,
+                    default_assignee,
+                ) {
+                    report.skipped_run_elsewhere.push(task.id);
+                    continue;
+                }
+            }
             if !settings.dry_run
                 && !store
                     .assign_default_assignee(board, &task.id, default_assignee, now)
@@ -896,6 +917,17 @@ pub async fn dispatch_tick_with_probe(
                 continue;
             }
             task.assignee = default_assignee.to_owned();
+        }
+        if let Some(profile_root) = settings.profile_root.as_deref() {
+            let state_root =
+                hermes_config::profiles_run_elsewhere::state_root_for_home(profile_root);
+            if hermes_config::profiles_run_elsewhere::profile_runs_elsewhere(
+                &state_root,
+                task.assignee.trim(),
+            ) {
+                report.skipped_run_elsewhere.push(task.id.clone());
+                continue;
+            }
         }
         if let Some(allowed) = settings.dispatch_profiles.as_ref()
             && !allowed

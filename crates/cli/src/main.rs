@@ -3015,6 +3015,15 @@ fn main() -> Result<()> {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// Print the run-elsewhere refusal and exit 1 for commands that run a profile turn before any
+/// banner, agent construction or credential read (upstream `exit_if_profile_runs_elsewhere`).
+fn refuse_if_profile_runs_elsewhere(home: &std::path::Path) {
+    if let Some(entry) = hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(home) {
+        eprintln!("{}", entry.message());
+        std::process::exit(1);
+    }
+}
+
 async fn run() -> Result<()> {
     hermes_gateway::code_skew::record_boot_fingerprint();
     hermes_config::profile_config::install_profile_config_migrator(
@@ -3061,6 +3070,7 @@ async fn run() -> Result<()> {
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            refuse_if_profile_runs_elsewhere(&root);
             if let Some(notice) = hermes_tools::terminal::startup_availability_notice(&root) {
                 eprintln!("{notice}");
             }
@@ -6414,6 +6424,7 @@ async fn run() -> Result<()> {
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            refuse_if_profile_runs_elsewhere(&root);
             let code = send_cmd::run(
                 &root,
                 send_cmd::SendOptions {
