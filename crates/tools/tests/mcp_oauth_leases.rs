@@ -280,4 +280,35 @@ async fn file_leases_block_other_registries_reclaim_corrupt_or_expired_and_stay_
         leases.acquire(home.path(), "filed", "x", now, 0.0),
         Err(FlowLeaseError::Storage(_))
     ));
+
+    // Lease GC sweep removes expired and corrupt lease files while keeping active ones.
+    let sweep_dir = FileOAuthFlowLeaseStore::dir(home.path());
+    std::fs::create_dir_all(&sweep_dir).unwrap();
+    let expired_path = FileOAuthFlowLeaseStore::path(home.path(), "expired");
+    std::fs::write(
+        &expired_path,
+        serde_json::to_vec(&json!({
+            "owner": "old",
+            "server_name": "expired",
+            "pid": 1,
+            "created_at": 1.0,
+            "expires_at": 2.0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let corrupt_path = FileOAuthFlowLeaseStore::path(home.path(), "corrupt");
+    std::fs::write(&corrupt_path, b"not-json").unwrap();
+    let active_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    leases
+        .acquire(home.path(), "active", "live", active_now, 600.0)
+        .unwrap();
+    assert_eq!(leases.sweep(home.path(), active_now).unwrap(), 2);
+    assert!(!expired_path.exists());
+    assert!(!corrupt_path.exists());
+    assert!(FileOAuthFlowLeaseStore::path(home.path(), "active").exists());
+    leases.release(home.path(), "active", "live").unwrap();
 }

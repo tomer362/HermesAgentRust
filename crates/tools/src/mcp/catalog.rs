@@ -14,12 +14,13 @@ use serde_json::{Map, Value, json};
 
 pub const CATALOG_ENV: &str = "HERMES_OPTIONAL_MCPS";
 const MANIFEST_VERSION: u64 = 1;
-const MANIFEST_OAUTH_KEYS: [&str; 5] = [
+const MANIFEST_OAUTH_KEYS: [&str; 6] = [
     "client_id",
     "client_secret",
     "redirect_host",
     "redirect_port",
     "scope",
+    "flow",
 ];
 
 /// A known CLI preset that fills in transport details when none were given explicitly.
@@ -629,6 +630,12 @@ fn parse_auth(
         if !valid {
             return Err(CatalogError::new(format!(
                 "{}: auth.oauth allows string/int values for {MANIFEST_OAUTH_KEYS:?} only",
+                path.display()
+            )));
+        }
+        if key == "flow" && !matches!(value.as_str(), Some("browser" | "device")) {
+            return Err(CatalogError::new(format!(
+                "{}: auth.oauth.flow must be 'browser' or 'device'",
                 path.display()
             )));
         }

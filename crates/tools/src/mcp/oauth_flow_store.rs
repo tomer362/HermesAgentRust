@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::oauth::safe_filename;
 
@@ -25,11 +26,13 @@ const MAX_FLOW_ID_CHARS: usize = 128;
 const MAX_SERVER_NAME_CHARS: usize = 256;
 const MAX_AUTH_URL_CHARS: usize = 8192;
 const MAX_ERROR_CHARS: usize = 2048;
+const MAX_FLOW_TOOLS: usize = 256;
+const MAX_FLOW_TOOLS_CHARS: usize = 128 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One persisted flow snapshot. `status` is one of `pending`, `approved`, `error`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OAuthFlowRecord {
     pub flow_id: String,
     pub server_name: String,
@@ -41,6 +44,12 @@ pub struct OAuthFlowRecord {
     pub created_at: f64,
     #[serde(default)]
     pub updated_at: f64,
+    /// Discovered tool rows for an approved flow (bounded, never credential bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    /// Sanitized post-login discovery error for an approved flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_error: Option<String>,
 }
 
 impl OAuthFlowRecord {
@@ -77,6 +86,23 @@ impl OAuthFlowRecord {
             && message.chars().count() > MAX_ERROR_CHARS
         {
             return Err("error_message is too long".to_owned());
+        }
+        if self.tools.len() > MAX_FLOW_TOOLS {
+            return Err("tools exceeds the flow snapshot bound".to_owned());
+        }
+        if !self.tools.is_empty() {
+            let encoded = serde_json::to_string(&self.tools).map_err(|error| error.to_string())?;
+            if encoded.chars().count() > MAX_FLOW_TOOLS_CHARS {
+                return Err("tools exceeds the flow snapshot size bound".to_owned());
+            }
+            if self.tools.iter().any(|tool| !tool.is_object()) {
+                return Err("tools rows must be objects".to_owned());
+            }
+        }
+        if let Some(message) = self.discovery_error.as_deref()
+            && message.chars().count() > MAX_ERROR_CHARS
+        {
+            return Err("discovery_error is too long".to_owned());
         }
         if !self.created_at.is_finite() || self.created_at < 0.0 {
             return Err("created_at must be a finite timestamp".to_owned());
@@ -327,6 +353,8 @@ mod tests {
             error_message: None,
             created_at: 100.0,
             updated_at: 100.0,
+            tools: Vec::new(),
+            discovery_error: None,
         }
     }
 
@@ -347,6 +375,16 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = record("flow-1", "pending");
         bad.created_at = f64::NAN;
+        assert!(bad.validate().is_err());
+        let mut bad = record("flow-1", "approved");
+        bad.tools = vec![json!({"name": "echo"})];
+        bad.discovery_error = Some("HTTP 401 unauthorized".to_owned());
+        assert!(bad.validate().is_ok());
+        let mut bad = record("flow-1", "approved");
+        bad.tools = vec![json!("not-an-object")];
+        assert!(bad.validate().is_err());
+        let mut bad = record("flow-1", "approved");
+        bad.discovery_error = Some("x".repeat(MAX_ERROR_CHARS + 1));
         assert!(bad.validate().is_err());
     }
 

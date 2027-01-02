@@ -1477,6 +1477,16 @@ impl McpSupervisor {
     /// Build a supervisor with an injectable snapshot hub: pass [`super::snapshot_hub::global_snapshot_hub`]
     /// for a process-wide push registry.
     pub fn with_timers_and_hub(timers: Arc<dyn SupervisorTimers>, hub: Arc<SnapshotHub>) -> Self {
+        Self::with_timers_hub_and_ownership(timers, hub, Arc::new(OwnershipLedger::new()))
+    }
+
+    /// Build a supervisor with an injectable ownership ledger (for example a durable
+    /// [`OwnershipLedger::with_store`]).
+    pub fn with_timers_hub_and_ownership(
+        timers: Arc<dyn SupervisorTimers>,
+        hub: Arc<SnapshotHub>,
+        ownership: Arc<OwnershipLedger>,
+    ) -> Self {
         Self {
             inner: Arc::new(SupervisorInner {
                 servers: Mutex::new(BTreeMap::new()),
@@ -1487,9 +1497,21 @@ impl McpSupervisor {
                 connect_state: Mutex::default(),
                 hub,
                 owner_profile: Mutex::new(None),
-                ownership: Arc::new(OwnershipLedger::new()),
+                ownership,
             }),
         }
+    }
+
+    /// Build a supervisor whose ownership/adoption ledger persists to each owner profile's
+    /// `cache/mcp_ownership.json` and hydrates on restart.
+    pub fn with_durable_ownership(hub: Arc<SnapshotHub>) -> Self {
+        Self::with_timers_hub_and_ownership(
+            Arc::new(SystemSupervisorTimers),
+            hub,
+            Arc::new(OwnershipLedger::with_store(Arc::new(
+                super::ownership::FileOwnershipStore::new(),
+            ))),
+        )
     }
 
     /// Build a supervisor over an injectable snapshot hub with real timers.

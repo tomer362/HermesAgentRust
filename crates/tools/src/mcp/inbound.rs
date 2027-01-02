@@ -145,9 +145,13 @@ impl InboundDispatcher {
         {
             handler.on_elicitation_complete(&elicitation_id);
         }
-        let _ = self.notifications.send(McpNotification {
+        let notification = McpNotification {
             method: method.to_owned(),
             params,
-        });
+        };
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_notification(&notification);
+        }
+        let _ = self.notifications.send(notification);
     }
 }

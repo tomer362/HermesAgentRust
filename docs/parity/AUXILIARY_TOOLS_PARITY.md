@@ -230,14 +230,14 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   `McpConnectorRuntime`/`RealMcpConnector` (`crates/tools/src/mcp/connector.rs`): local catalog
   installs (`HERMES_OPTIONAL_MCPS`/checkout manifests or an injected catalog root) enforce declared
   env specs and the `.env`-only secret boundary, forward card `targets[].env`, preserve prior
-  tools filters and probe before saving; OAuth entries start a background PKCE flow with a
-  deferred commit handler; `authorize` reuses cached tokens with a discovery probe or returns an
-  `initiated` row with `connect_url` (no-card note); `enable` probes tools and invalidates the
-  session connection so the next turn reconnects. Remaining MCP gaps: git-bootstrap
-  (`optional-mcps/` clone) installs, device-flow selection in card authorize, the full async
-  live-operation / `connection.respond` retry loop and streaming card watcher (the card stays one
-  bounded round-trip), and the desktop card for MCP actions is a single bounded approval
-  round-trip.
+  tools filters and probe before saving; OAuth entries start a background PKCE or device flow
+  (depending on manifest/config `oauth.flow`) with a deferred commit handler; `authorize` reuses
+  cached tokens with a discovery probe or returns an `initiated` row with `connect_url` (no-card
+  note), selecting RFC 8628 device authorization when `oauth.flow: device`; `enable` probes tools
+  and invalidates the session connection so the next turn reconnects. Remaining MCP gaps:
+  git-bootstrap (`optional-mcps/` clone) installs, the full async live-operation /
+  `connection.respond` retry loop and streaming card watcher (the card stays one bounded
+  round-trip), and the desktop card for MCP actions is a single bounded approval round-trip.
   than `session_metadata.model_config` (no tool-facing `model_config` writer exists in the
   Rust session store yet); session id defaults to `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID`
   or `default` unless set through `Tools::scope_process_registry`. The `observe_tool_result` hook

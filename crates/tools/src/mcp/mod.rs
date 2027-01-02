@@ -16,6 +16,7 @@ pub mod audit;
 pub mod blob_cache;
 pub mod cache;
 pub mod catalog;
+pub mod cimd;
 pub mod client;
 pub mod config;
 pub mod connector;
@@ -35,12 +36,15 @@ pub mod oauth_flow_store;
 pub mod oauth_lease;
 pub mod oauth_session;
 pub mod ownership;
+pub mod port_lease;
 pub mod protocol;
 pub mod registry;
+pub mod response_cache;
 pub mod sampling;
 pub mod schema;
 pub mod security;
 pub mod session;
+pub mod snapshot_delivery;
 pub mod snapshot_hub;
 pub mod supervisor;
 pub mod transport;
@@ -64,6 +68,11 @@ pub use catalog::{
     find_preset, get_entry, get_entry_in, inline_env_value, list_catalog, list_catalog_in,
     parse_manifest,
 };
+pub use cimd::{
+    CIMD_CLIENT_NAME, CIMD_CLIENT_URI, CIMD_HOSTING_PATH, CIMD_LOGO_URI, CIMD_REDIRECT_HOSTS,
+    CimdDocument, CimdDocumentPublisher, CimdHostResponse, CimdPublishReceipt, FileCimdPublisher,
+    MemoryCimdPublisher, cimd_redirect_uris, serve_cimd_document,
+};
 pub use client::{
     ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
     MAX_LIST_PAGES, McpClient, McpError, McpNotification, PROTOCOL_VERSION, PromptArgument,
@@ -76,9 +85,10 @@ pub use config::{
     parse_servers_with_profile, render_text, try_load_servers,
 };
 pub use connector::{
-    BackgroundConnectorFlows, ConnectorFlowStarter, ConnectorOutcome, ConnectorProbe,
-    ConnectorProbeResult, McpConnectorRuntime, RealMcpConnector, SystemConnectorProbe,
-    connector_flow_registry, discovering_approval,
+    BackgroundConnectorFlows, BackgroundDeviceFlows, ConnectorDeviceFlowStarter,
+    ConnectorFlowStarter, ConnectorOutcome, ConnectorProbe, ConnectorProbeResult, DeviceFlowStart,
+    McpConnectorRuntime, RealMcpConnector, SystemConnectorProbe, connector_flow_registry,
+    discovering_approval,
 };
 pub use content::{
     CallToolResult, MCP_MEDIA_MAX_B64_CHARS, MCP_MEDIA_MAX_BYTES, ValidatedMedia, base_media_mime,
@@ -120,9 +130,10 @@ pub use interactive_session::{
 pub use lazy::{LazyMcpServer, LazyTools, lazy_tools_from_cache};
 pub use manage::{
     MCP_CONFIG_ERROR, MCP_REQUEST_ERROR, MCP_SERVER_CONFLICT, MCP_SERVER_NOT_FOUND, ManageError,
-    ProbeReport, add_server, configured_servers, entry_enabled, parse_entry_config,
-    probe_configured_server, probe_server_async, remove_server, replace_servers, set_api_key,
-    set_enabled, status_for_profile, summarize_server,
+    ProbeFailure, ProbeReport, add_server, configured_servers, entry_enabled, parse_entry_config,
+    probe_configured_server, probe_configured_server_detailed, probe_server_async,
+    probe_server_detailed, remove_server, replace_servers, set_api_key, set_enabled,
+    status_for_profile, summarize_server,
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
@@ -144,9 +155,17 @@ pub use oauth_lease::{
 pub use oauth_session::{
     CallbackDeliveryError, DiscoveringFlowApproval, FLOW_TTL_SECS, FlowApprovalHandler,
     FlowApprovalOutcome, FlowStart, FlowStatus, MAX_PENDING_FLOWS, OAuthFlowRegistry,
-    validate_client_redirect_uri, validate_dashboard_redirect_uri,
+    RollbackDiscoveringFlowApproval, validate_client_redirect_uri, validate_dashboard_redirect_uri,
 };
-pub use ownership::{ConnectionOwnership, OwnershipChange, OwnershipError, OwnershipLedger};
+pub use ownership::{
+    ConnectionOwnership, FileOwnershipStore, MemoryOwnershipStore, OwnershipChange, OwnershipError,
+    OwnershipLedger, OwnershipStore,
+};
+pub use port_lease::{
+    FilePinnedPortLeaseStore, MemoryPinnedPortLeaseStore, PORT_LEASE_DIR, PinnedPortGuard,
+    PinnedPortLease, PinnedPortLeaseStore, PortLeaseError, acquire_first_free_port,
+    new_port_lease_owner,
+};
 pub use protocol::{
     FrameTransport, InMemoryServer, InMemoryTransport, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION,
     ProtocolMode, STATELESS_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
@@ -154,6 +173,11 @@ pub use protocol::{
     result_protocol_version,
 };
 pub use registry::{AdoptionGuard, McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
+pub use response_cache::{
+    DEFAULT_RESPONSE_CACHE_TTL_SECS, FileResponseCache, MAX_RESPONSE_CACHE_ENTRIES,
+    McpResponseCache, MemoryResponseCache, RESPONSE_CACHE_FILENAME, RESPONSE_CACHE_LOCK_FILENAME,
+    ResponseCacheEntry, ResponseCacheKind,
+};
 pub use sampling::{
     AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,
     SamplingBackendRequest, SamplingCallContext, SamplingConfig, SamplingLogLevel, SamplingMetrics,
@@ -168,6 +192,13 @@ pub use session::{
     McpSelection, SessionServerStatus, SessionTools, cached_session_statuses,
     invalidate_server_connection, server_name, session_tools, session_tools_with_context,
     session_tools_with_context_and_servers, shutdown_sessions,
+};
+pub use snapshot_delivery::{
+    DEFAULT_DELIVERY_BASE_BACKOFF, DEFAULT_DELIVERY_MAX_ATTEMPTS, DEFAULT_DELIVERY_MAX_BACKOFF,
+    MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_HISTORY, SnapshotDeliveryConfig, SnapshotDeliveryOutcome,
+    SnapshotDeliveryRecord, SnapshotDeliveryRequest, SnapshotDeliveryResponse,
+    SnapshotDeliverySink, SnapshotHttpTransport, SnapshotRetrySleeper, SystemSnapshotRetrySleeper,
+    WebhookSnapshotSink, snapshot_delivery_payload, subscribe_snapshot_delivery,
 };
 pub use snapshot_hub::{
     SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,

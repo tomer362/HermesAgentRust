@@ -515,6 +515,8 @@ async fn durable_flow_records_survive_restart_and_pending_records_fail_closed() 
                 error_message: None,
                 created_at: now_secs(),
                 updated_at: now_secs(),
+                tools: Vec::new(),
+                discovery_error: None,
             },
         )
         .unwrap();
@@ -645,6 +647,7 @@ async fn approval_handler_tools_and_discovery_error_are_polled_and_snapshotted()
         outcome: FlowApprovalOutcome {
             tools: tools.clone(),
             discovery_error: None,
+            rollback: false,
         },
     }));
     let started = registry
@@ -687,6 +690,7 @@ async fn approval_handler_tools_and_discovery_error_are_polled_and_snapshotted()
         outcome: FlowApprovalOutcome {
             tools: Vec::new(),
             discovery_error: Some("HTTP 401 unauthorized".to_owned()),
+            rollback: false,
         },
     }));
     let started = failing
@@ -814,4 +818,127 @@ async fn default_file_flow_store_is_private_and_tolerates_corruption() {
             .contains("cancelled"),
         "{polled}"
     );
+}
+
+#[tokio::test]
+async fn rollback_approval_restores_prior_tokens_and_fails_flow_closed() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let storage = TokenStorage::new("rollback", Some(home.path()));
+    storage
+        .save_tokens(&hermes_tools::mcp::OAuthToken {
+            access_token: "prior-token".to_owned(),
+            token_type: Some("Bearer".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let store = MemoryOAuthFlowStore::new();
+    let registry = OAuthFlowRegistry::with_store(Arc::new(store.clone())).with_approval_handler(
+        Arc::new(FixedApproval {
+            outcome: FlowApprovalOutcome {
+                tools: Vec::new(),
+                discovery_error: Some("server did not initialize".to_owned()),
+                rollback: true,
+            },
+        }),
+    );
+    let started = registry
+        .start_flow(
+            home.path(),
+            "rollback",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43233/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    assert_eq!(
+        registry.deliver_callback_flow(
+            home.path(),
+            "rollback",
+            &started.session_id,
+            Some("rollback-code"),
+            Some(&state),
+            None,
+            None,
+        )["ok"],
+        json!(true)
+    );
+    let terminal = registry
+        .wait_flow_terminal(home.path(), "rollback", &started.session_id)
+        .await;
+    assert_eq!(terminal["status"], json!("error"), "{terminal}");
+    assert_eq!(terminal["error_message"], "server did not initialize");
+    // The pre-flow token snapshot was restored (not the new `access-rollback-code` grant).
+    let token = storage.load_tokens().unwrap();
+    assert_eq!(token.access_token, "prior-token");
+    assert_eq!(
+        store
+            .record(home.path(), &started.session_id)
+            .unwrap()
+            .status,
+        "error"
+    );
+    assert!(
+        registry
+            .active_flow_lease(home.path(), "rollback")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn agreed_tools_and_discovery_error_survive_restart_hydration() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let tools = vec![json!({"name": "echo", "description": "Echo"})];
+    let store = MemoryOAuthFlowStore::new();
+    let registry = OAuthFlowRegistry::with_store(Arc::new(store.clone())).with_approval_handler(
+        Arc::new(FixedApproval {
+            outcome: FlowApprovalOutcome {
+                tools: tools.clone(),
+                discovery_error: Some("discovery degraded".to_owned()),
+                rollback: false,
+            },
+        }),
+    );
+    let started = registry
+        .start_flow(
+            home.path(),
+            "hydrated",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43234/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    registry.deliver_callback_flow(
+        home.path(),
+        "hydrated",
+        &started.session_id,
+        Some("hydrated-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    let terminal = registry
+        .wait_flow_terminal(home.path(), "hydrated", &started.session_id)
+        .await;
+    assert_eq!(terminal["status"], json!("approved"), "{terminal}");
+    assert_eq!(terminal["tools"], json!(tools));
+    assert_eq!(terminal["discovery_error"], "discovery degraded");
+
+    // A fresh registry hydrates the terminal snapshot including its discovered tools.
+    let restarted = OAuthFlowRegistry::with_store(Arc::new(store));
+    let polled = restarted.poll_flow(home.path(), "hydrated", &started.session_id);
+    assert_eq!(polled["status"], json!("approved"));
+    assert_eq!(polled["tools"], json!(tools));
+    assert_eq!(polled["discovery_error"], "discovery degraded");
+    assert_eq!(polled["tokens_present"], json!(true));
+    let snapshot = restarted
+        .snapshot_flow_by_id(home.path(), &started.session_id)
+        .unwrap();
+    assert_eq!(snapshot["tools"], json!(tools));
+    assert_eq!(snapshot["discovery_error"], "discovery degraded");
 }
