@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CMAP_TOKENS: usize = 200_000;
 const MAX_CMAP_ENTRIES: usize = 100_000;
+const MAX_USECMAP_DEPTH: usize = 4;
 
 fn is_whitespace(byte: u8) -> bool {
     matches!(byte, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
@@ -41,7 +42,58 @@ fn decode_hex(bytes: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 pub(super) struct CMap {
     map: BTreeMap<Vec<u8>, String>,
+    cid: BTreeMap<Vec<u8>, u32>,
     lengths: Vec<usize>,
+    /// Built-in identity encoding (`Identity-H`/`Identity-V`) width in bytes (`usecmap` base).
+    identity_width: Option<usize>,
+}
+
+impl CMap {
+    pub(super) fn merge_base(&mut self, base: &CMap) {
+        for (code, text) in &base.map {
+            self.map.entry(code.clone()).or_insert_with(|| text.clone());
+        }
+        for (code, cid) in &base.cid {
+            self.cid.entry(code.clone()).or_insert(*cid);
+        }
+        if self.identity_width.is_none() {
+            self.identity_width = base.identity_width;
+        }
+        for length in &base.lengths {
+            if !self.lengths.contains(length) {
+                self.lengths.push(*length);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl CMap {
+    /// CID for one code read from this CMap ('cidchar'/'cidrange' mappings or an identity base).
+    pub(super) fn cid_for(&self, code: &[u8]) -> Option<u32> {
+        for length in &self.lengths {
+            if *length == code.len()
+                && let Some(cid) = self.cid.get(code)
+            {
+                return Some(*cid);
+            }
+        }
+        self.identity_width
+            .filter(|width| *width == code.len())
+            .map(|_| bytes_to_u32(code))
+    }
+
+    pub(super) fn code_lengths(&self) -> &[usize] {
+        &self.lengths
+    }
+
+    pub(super) fn unicode_mappings(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(super) fn cid_mappings(&self) -> usize {
+        self.cid.len()
+    }
 }
 
 #[derive(Clone)]
@@ -80,13 +132,95 @@ fn decode_utf16be(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(super) fn parse_cmap(data: &[u8]) -> CMap {
+/// Parse a CMap stream, resolving `usecmap` references through *resolve_named* (built-in
+/// `Identity-H`/`Identity-V` and any named CMap streams supplied by the document). Base maps are
+/// merged first so entries in this CMap override the base; recursion is depth/cycle bounded.
+pub(super) fn parse_cmap_with_named(
+    data: &[u8],
+    resolve_named: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> CMap {
+    let mut seen = BTreeSet::new();
+    parse_cmap_recursive(data, resolve_named, 0, &mut seen)
+}
+
+fn parse_cmap_recursive(
+    data: &[u8],
+    resolve_named: &dyn Fn(&str) -> Option<Vec<u8>>,
+    depth: usize,
+    seen: &mut BTreeSet<String>,
+) -> CMap {
     let text = String::from_utf8_lossy(data);
     let tokens = tokenize_cmap(&text);
     let mut cmap = CMap::default();
     let mut index = 0usize;
     while index < tokens.len() {
+        if tokens[index] == "usecmap" {
+            if index > 0
+                && let Some(name) = tokens[index - 1].strip_prefix('/')
+                && depth < MAX_USECMAP_DEPTH
+                && seen.insert(name.to_owned())
+            {
+                if matches!(name, "Identity-H" | "Identity-V") {
+                    cmap.identity_width.get_or_insert(2);
+                    if !cmap.lengths.contains(&2) {
+                        cmap.lengths.push(2);
+                    }
+                } else if let Some(base_bytes) = resolve_named(name) {
+                    let base = parse_cmap_recursive(&base_bytes, resolve_named, depth + 1, seen);
+                    cmap.merge_base(&base);
+                }
+            }
+            index += 1;
+            continue;
+        }
         match tokens[index].as_str() {
+            "begincidchar" => {
+                index += 1;
+                while index < tokens.len() && tokens[index] != "endcidchar" {
+                    let code = parse_hex_token(&tokens[index]);
+                    index += 1;
+                    if index >= tokens.len() || tokens[index] == "endcidchar" {
+                        break;
+                    }
+                    let cid = tokens[index].parse::<u32>().ok();
+                    index += 1;
+                    if let (Some(code), Some(cid)) = (code, cid)
+                        && cmap.cid.len() < MAX_CMAP_ENTRIES
+                    {
+                        cmap.cid.insert(code, cid);
+                    }
+                }
+            }
+            "begincidrange" => {
+                index += 1;
+                while index < tokens.len() && tokens[index] != "endcidrange" {
+                    let start = parse_hex_token(&tokens[index]);
+                    index += 1;
+                    let end = tokens.get(index).and_then(|token| parse_hex_token(token));
+                    index += 1;
+                    let cid_start = tokens
+                        .get(index)
+                        .and_then(|token| token.parse::<u32>().ok());
+                    index += 1;
+                    let (Some(start), Some(end), Some(cid_start)) = (start, end, cid_start) else {
+                        continue;
+                    };
+                    let start_code = bytes_to_u32(&start);
+                    let end_code = bytes_to_u32(&end);
+                    if end_code >= start_code && end_code - start_code <= 65_535 {
+                        let width = start.len().max(1);
+                        for offset in 0..=end_code - start_code {
+                            if cmap.cid.len() >= MAX_CMAP_ENTRIES {
+                                break;
+                            }
+                            cmap.cid.insert(
+                                u32_to_bytes(start_code + offset, width),
+                                cid_start.saturating_add(offset),
+                            );
+                        }
+                    }
+                }
+            }
             "beginbfchar" => {
                 index += 1;
                 while index < tokens.len() && tokens[index] != "endbfchar" {
@@ -175,6 +309,10 @@ pub(super) fn parse_cmap(data: &[u8]) -> CMap {
         index += 1;
     }
     let mut lengths: BTreeSet<usize> = cmap.map.keys().map(Vec::len).collect();
+    lengths.extend(cmap.cid.keys().map(Vec::len));
+    if let Some(width) = cmap.identity_width {
+        lengths.insert(width);
+    }
     for length in cmap.lengths.drain(..) {
         if (1..=4).contains(&length) {
             lengths.insert(length);
@@ -371,9 +509,10 @@ mod tests {
 
     #[test]
     fn parses_multibyte_bfrange_arrays_and_falls_back_cleanly() {
-        let cmap = parse_cmap(
+        let cmap = parse_cmap_with_named(
             b"begincmap\n2 begincodespacerange <0000> <ffff> endcodespacerange\n\
               1 beginbfrange <0041> <0042> [<4e00> <4e8c>] endbfrange\nendcmap\n",
+            &|_| None,
         );
         assert_eq!(
             decode_text(&[0, 0x41, 0, 0x42], Some(&cmap), true),
@@ -383,5 +522,50 @@ mod tests {
             decode_text(&[0, 0x99], Some(&cmap), true).chars().count(),
             1
         );
+    }
+
+    #[test]
+    fn usecmap_merges_named_base_cmap_and_local_entries_override() {
+        let base = b"begincmap\n1 begincodespacerange <00> <ff> endcodespacerange\n\
+            2 beginbfchar <41> <0041> <42> <0042> endbfchar\nendcmap\n";
+        let current =
+            b"begincmap\n/Base usecmap\n1 beginbfchar <42> <0058> <43> <0043> endbfchar\nendcmap\n";
+        let cmap = parse_cmap_with_named(current, &|name| (name == "Base").then(|| base.to_vec()));
+        assert_eq!(decode_text(&[0x41, 0x42, 0x43], Some(&cmap), false), "AXC");
+        assert_eq!(cmap.code_lengths(), &[1]);
+    }
+
+    #[test]
+    fn named_identity_usecmap_and_cid_char_range_mappings_are_parsed() {
+        let identity =
+            parse_cmap_with_named(b"begincmap\n/Identity-H usecmap\nendcmap\n", &|_| None);
+        assert_eq!(identity.code_lengths(), &[2]);
+        assert_eq!(identity.cid_for(&[0x12, 0x34]), Some(0x1234));
+        assert_eq!(identity.cid_for(&[0x12]), None);
+
+        let cid_map = parse_cmap_with_named(
+            b"begincmap\n2 begincidchar <41> 5 <42> 6 endcidchar\n1 begincidrange <0100> <0102> 10 endcidrange\nendcmap\n",
+            &|_| None,
+        );
+        assert_eq!(cid_map.cid_for(&[0x41]), Some(5));
+        assert_eq!(cid_map.cid_for(&[0x42]), Some(6));
+        assert_eq!(cid_map.cid_for(&[1, 0]), Some(10));
+        assert_eq!(cid_map.cid_for(&[1, 2]), Some(12));
+        assert_eq!(cid_map.cid_mappings(), 5);
+    }
+
+    #[test]
+    fn usecmap_cycles_and_depth_are_bounded() {
+        let cmap = parse_cmap_with_named(
+            b"begincmap\n/Self usecmap\n1 beginbfchar <41> <0041> endbfchar\nendcmap\n",
+            &|name| {
+                (name == "Self").then(|| {
+                    b"begincmap\n/Self usecmap\n1 beginbfchar <42> <0042> endbfchar\nendcmap\n"
+                        .to_vec()
+                })
+            },
+        );
+        assert!(cmap.unicode_mappings() >= 1);
+        assert!(cmap.unicode_mappings() <= 2);
     }
 }
