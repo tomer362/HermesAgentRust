@@ -457,7 +457,8 @@ def register(ctx):
         metadata={"pl": {"endonym": "Polski", "rtl": False}},
     )
     # A path outside the plugin tree is rejected by the host with a warning.
-    ctx.register_locale("pl", "/etc/hosts", surface="core")
+    outside = base.parent.parent / "outside.txt"
+    ctx.register_locale("pl", str(outside), surface="core")
 "#,
     );
     let plugin_dir = temp.path().join("plugins/localized");
@@ -469,6 +470,11 @@ def register(ctx):
     .unwrap();
     fs::write(plugin_dir.join("locales/pl.tui.yaml"), "tui_title: Tytuł\n").unwrap();
     fs::write(plugin_dir.join("locales/xx.yaml"), "- not\n- a mapping\n").unwrap();
+    fs::write(
+        temp.path().join("outside.txt"),
+        "greeting: outside the plugin tree\n",
+    )
+    .unwrap();
 
     let host = load_host(temp.path(), &config).await;
     assert_eq!(host.loaded_plugins().await, ["localized"]);
