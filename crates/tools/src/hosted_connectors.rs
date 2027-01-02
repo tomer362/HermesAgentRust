@@ -18,7 +18,7 @@
 //! provider so tests exercise the full wire contract without network I/O.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ pub struct PortalHttpResponse {
 }
 
 impl PortalHttpResponse {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         let lower = name.to_ascii_lowercase();
         self.headers
             .iter()
@@ -59,7 +59,7 @@ impl PortalHttpResponse {
             .map(|(_, value)| value.as_str())
     }
 
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 }
@@ -111,13 +111,17 @@ impl PortalTransport for ReqwestPortalTransport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PortalError {
-    message: String,
-    code: String,
-    status: Option<u16>,
+pub(crate) struct PortalError {
+    pub(crate) message: String,
+    pub(crate) code: String,
+    pub(crate) status: Option<u16>,
 }
 
-fn parse_error(status: u16, body: &Value, headers: &BTreeMap<String, String>) -> PortalError {
+pub(crate) fn parse_error(
+    status: u16,
+    body: &Value,
+    headers: &BTreeMap<String, String>,
+) -> PortalError {
     let mut code = format!("HTTP_{status}");
     let mut message = String::new();
     if let Some(object) = body.as_object() {
@@ -158,11 +162,11 @@ fn parse_error(status: u16, body: &Value, headers: &BTreeMap<String, String>) ->
     }
 }
 
-fn response_error(response: &PortalHttpResponse) -> PortalError {
+pub(crate) fn response_error(response: &PortalHttpResponse) -> PortalError {
     parse_error(response.status, &response.body, &response.headers)
 }
 
-fn response_request_id(response: &PortalHttpResponse) -> Option<String> {
+pub(crate) fn response_request_id(response: &PortalHttpResponse) -> Option<String> {
     response
         .header("x-request-id")
         .map(str::trim)
@@ -170,7 +174,7 @@ fn response_request_id(response: &PortalHttpResponse) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn nonempty(value: Option<&Value>) -> Option<String> {
+pub(crate) fn nonempty(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -178,7 +182,7 @@ fn nonempty(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn read_auth_store(profile: &Path) -> Option<Value> {
+pub(crate) fn read_auth_store(profile: &Path) -> Option<Value> {
     let path = profile.join("auth.json");
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -186,14 +190,14 @@ fn read_auth_store(profile: &Path) -> Option<Value> {
 }
 
 /// The launch profile root when `profile` is a named profile (`<root>/profiles/<name>`).
-fn launch_root(profile: &Path) -> Option<&Path> {
+pub(crate) fn launch_root(profile: &Path) -> Option<&Path> {
     let parent = profile.parent()?;
     (parent.file_name()? == "profiles")
         .then(|| parent.parent())
         .flatten()
 }
 
-fn profile_for_auth(profile: &Path) -> &Path {
+pub(crate) fn profile_for_auth(profile: &Path) -> &Path {
     if profile.join("auth.json").is_file() {
         profile
     } else if let Some(root) = launch_root(profile)
@@ -216,14 +220,75 @@ pub fn nous_token(profile: &Path) -> Option<String> {
     crate::web::managed::nous_state(Some(auth_profile)).token
 }
 
-/// `connectors_available`: connectors enabled in config and a Nous identity bearer present.
-/// Guest identity creation and entitlement probing against the portal are not ported, so a
-/// missing bearer fails closed.
+/// `connectors_available`: connectors enabled in config and a usable Nous identity:
+/// `TOOL_GATEWAY_USER_TOKEN`, a stored guest identity, an explicit `nous.guest: true` profile
+/// awaiting its first guest mint, or a logged-in account whose JWT `managed_tools` claim (or
+/// portal account response) enables managed tools. A bare unconfigured profile still fails closed.
 pub fn connections_available(profile: &Path) -> bool {
-    crate::connections::check_enabled(profile) && nous_token(profile).is_some()
+    connections_available_with(
+        profile,
+        &ReqwestPortalTransport,
+        crate::guest_identity::now_epoch(),
+    )
 }
 
-fn portal_state(profile: &Path) -> Option<Value> {
+/// Injectable form of [`connections_available`] for tests and embedders.
+pub fn connections_available_with(
+    profile: &Path,
+    transport: &dyn PortalTransport,
+    now: f64,
+) -> bool {
+    if !crate::connections::check_enabled(profile) {
+        return false;
+    }
+    if media::profile_env(profile, "TOOL_GATEWAY_USER_TOKEN").is_some() {
+        return true;
+    }
+    if let Some(state) = crate::guest_identity::raw_nous_state(profile) {
+        if crate::guest_identity::is_guest_state(&state) {
+            return true;
+        }
+    } else if guest_pending_opt_in(profile)
+        && crate::guest_identity::guest_identity_pending_with(profile, now)
+    {
+        return true;
+    }
+    let state = crate::web::managed::nous_state(Some(profile_for_auth(profile)));
+    if state.token.is_none() {
+        return false;
+    }
+    crate::guest_identity::managed_tools_rolled_out_with(profile, transport, now)
+}
+
+/// An explicit `nous.guest: true` opts an identity-less profile into guest-pending availability.
+/// A bare unconfigured profile (no `config.yaml`) keeps the port's fail-closed default so default
+/// toolset resolution stays unchanged until a profile is configured.
+fn guest_pending_opt_in(profile: &Path) -> bool {
+    if !crate::guest_identity::guest_allowed(profile) {
+        return false;
+    }
+    let Ok(source) = crate::profile_config::read_config(profile) else {
+        return false;
+    };
+    let Ok(config) = hermes_config::document::parse_document(&source) else {
+        return false;
+    };
+    hermes_config::document::get_path(&config, "nous.guest")
+        .ok()
+        .flatten()
+        .is_some_and(|value| match value {
+            Value::Bool(flag) => *flag,
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            Value::String(text) => !matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "" | "false" | "0" | "no" | "off"
+            ),
+            Value::Null => false,
+            _ => true,
+        })
+}
+
+pub(crate) fn portal_state(profile: &Path) -> Option<Value> {
     read_auth_store(profile_for_auth(profile)).and_then(|store| {
         store
             .get("providers")
@@ -232,7 +297,7 @@ fn portal_state(profile: &Path) -> Option<Value> {
     })
 }
 
-fn resolve_gateway_origin(profile: &Path) -> String {
+pub(crate) fn resolve_gateway_origin(profile: &Path) -> String {
     // Per-profile override via the profile environment, else the process override.
     if let Some(explicit) = media::profile_env(profile, "CONNECTOR_GATEWAY_URL") {
         return explicit.trim_end_matches('/').to_owned();
@@ -240,7 +305,7 @@ fn resolve_gateway_origin(profile: &Path) -> String {
     crate::web::managed::gateway_url("connector")
 }
 
-fn resolve_portal_origin(profile: &Path) -> String {
+pub(crate) fn resolve_portal_origin(profile: &Path) -> String {
     let env = |name: &str| media::profile_env(profile, name);
     let state = portal_state(profile);
     crate::web::entitlement::portal_base_url(&env, state.as_ref())
@@ -267,7 +332,7 @@ fn list_items(body: &Value) -> Result<(Vec<Value>, Option<String>), String> {
 
 /// Normalize a gateway `ConnectorConnectionResult` object to the snake_case row shape the
 /// model-facing tool consumes (`ConnectorClient.connections().model_dump()`).
-fn normalize_connection_result(row: &Value) -> Option<Value> {
+pub(crate) fn normalize_connection_result(row: &Value) -> Option<Value> {
     let object = row.as_object()?;
     let pick = |names: &[&str]| -> Option<Value> {
         names
@@ -299,7 +364,7 @@ fn normalize_connection_result(row: &Value) -> Option<Value> {
 }
 
 /// Normalize a gateway account row to camelCase portal wire fields used by callers.
-fn normalize_account_row(row: &Value) -> Option<Value> {
+pub(crate) fn normalize_account_row(row: &Value) -> Option<Value> {
     let object = row.as_object()?;
     let pick = |names: &[&str]| -> Option<Value> {
         names
@@ -371,6 +436,7 @@ pub struct PortalHostedConnectors {
     portal_origin: String,
     token_provider: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     transport: Arc<dyn PortalTransport>,
+    profile: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for PortalHostedConnectors {
@@ -393,6 +459,7 @@ impl PortalHostedConnectors {
             portal_origin: resolve_portal_origin(profile),
             token_provider: Arc::new(move || nous_token(&owned)),
             transport: Arc::new(ReqwestPortalTransport),
+            profile: Some(profile.to_path_buf()),
         }
     }
 
@@ -408,6 +475,7 @@ impl PortalHostedConnectors {
             portal_origin: portal_origin.into().trim_end_matches('/').to_owned(),
             token_provider: Arc::new(token_provider),
             transport,
+            profile: None,
         }
     }
 
@@ -417,6 +485,7 @@ impl PortalHostedConnectors {
             portal_origin: self.portal_origin.clone(),
             token_provider: Arc::clone(&self.token_provider),
             transport,
+            profile: self.profile.clone(),
         }
     }
 
@@ -426,6 +495,7 @@ impl PortalHostedConnectors {
             portal_origin: self.portal_origin.clone(),
             token_provider: Arc::new(move || token.clone()),
             transport: Arc::clone(&self.transport),
+            profile: self.profile.clone(),
         }
     }
 
@@ -763,6 +833,27 @@ impl PortalHostedConnectors {
 impl HostedConnectors for PortalHostedConnectors {
     fn available(&self) -> bool {
         self.token().is_some() && !self.gateway_origin.is_empty() && !self.portal_origin.is_empty()
+    }
+
+    fn ensure_identity(&self) -> Option<String> {
+        if self.token().is_some() {
+            return None;
+        }
+        let profile = self.profile.as_ref()?;
+        let now = crate::guest_identity::now_epoch();
+        if !crate::guest_identity::guest_identity_pending_with(profile, now)
+            && crate::guest_identity::raw_nous_state(profile).is_none()
+        {
+            return None;
+        }
+        match crate::guest_identity::ensure_guest_identity_with(
+            profile,
+            self.transport.as_ref(),
+            now,
+        ) {
+            Ok(()) => None,
+            Err(error) => Some(crate::guest_identity::setup_failure_copy(&error)),
+        }
     }
 
     fn list_connectors(&self) -> Result<Vec<Value>, String> {

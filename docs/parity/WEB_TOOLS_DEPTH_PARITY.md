@@ -112,6 +112,12 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
 - `crates/tools/src/web/backend_tests.rs`: Exa/Parallel injected SDK-missing wording, bounded
   transient 5xx retry with 401 no-retry, xAI pool round-robin rotation, failed-refresh rotation
   to the next healthy xAI OAuth pool row with dead-row persistence.
+- `crates/tools/src/web/entitlement.rs`: pool OAuth row selection/priority/expiry and portal probe
+  via an injected store, inference-key-only snapshot fail-closed, guest-disabled provider fallback
+  to a pool OAuth row.
+- `crates/gateway/src/api_server/dashboard/slice4_tests.rs` + `crates/gateway/src/buzz/tests.rs`:
+  connect-time DNS rebinding rejection before connect and `allow_private` control dialing the
+  vetted loopback answer while preserving `Host` for `/api/media/proxy` and Buzz attachments.
 - `crates/config/src/web.rs`: `extract_char_limit`/`extract_timeout` parsing/clamping/defaults and
   netmask-form CIDR parsing.
 
@@ -158,11 +164,36 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
   their own API client. `/api/media/proxy` remains host-allowlisted with its injectable fetcher
   seam.
 
+### Depth slice 3: entitlement pool fallback and pinned host-allowlisted media
+
+- **Nous entitlement pool/inference-key fallback** (`web/managed.rs`, `web/entitlement.rs`):
+  `managed::nous_account_snapshot[_from]` mirrors `get_nous_portal_account_info`'s source
+  fallback. When `providers.nous` has no usable account token (missing or a guest hidden by
+  `nous.guest: false`), the newest `credential_pool.nous` row is selected by latest
+  `agent_key_expires_at`, then latest `expires_at`, then lowest priority. A portal-OAuth row
+  (`auth_type` starting with `oauth` or a nonblank `refresh_token`) supplies its `access_token`
+  and `portal_base_url` for the local JWT snapshot or cached portal probe; an inference-key-only
+  row yields an explicit `source: "inference_key"` snapshot (`logged_in: false`,
+  `inference_credential_present: true`, `error: "portal_oauth_missing"`) that fails closed with no
+  probe. The store value is injectable via `nous_account_snapshot_from` and the portal env/client
+  via `resolve_snapshot_entitlement`.
+- **Connect-time DNS pinning for dashboard `/api/media/proxy` and Buzz attachments**
+  (`web/safety.rs`, `gateway/media.rs`, dashboard `managed_files_admin.rs`, `buzz.rs`):
+  `safety::pinned_blocking_client_builder[_with_lookup]` adds the blocking counterpart of the
+  pinned resolver; `gateway::media` exposes shared `download_client_builder`,
+  `blocking_download_client_builder` and `pinned_download_client` helpers used by the shared
+  adapter downloader, the dashboard proxy fetcher and Buzz. The dashboard proxy's default
+  `ReqwestMediaProxyFetcher` now builds its no-redirect client through the pinned gateway builder
+  with an injectable `FetchPolicy`/DNS lookup; the Buzz allowed-host NIP-94 attachment fetch uses
+  `media::pinned_download_client` with the same policy seam (`with_download_policy`) instead of
+  its own unpinned client.
+
 ## Remaining gaps
 
-- Managed entitlement probing reads the `providers.nous` login state (local JWT or portal account
-  endpoint); upstream's `get_nous_portal_account_info` also falls back to `credential_pool.nous`
-  OAuth rows and an inference-key-only snapshot, and caches error snapshots for UI copy.
+- Managed entitlement probing now covers the `credential_pool.nous` OAuth-row and
+  inference-key-only fallbacks; the broader normalized Portal account snapshot cache/TTL identity
+  binding and cached error copy used by UI pickers (`cached_nous_portal_account_info`) remain
+  outside this web slice.
 - Exa/Parallel are REST clients rather than lazy Python SDKs: the SDK-missing path is an injected
   error seam, and only one bounded transient retry is performed instead of the vendors' full SDK
   retry/timeout policy.
@@ -171,7 +202,6 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
   providers are outside this web slice.
 - `WEB_TOOLS_DEBUG` still records call parameters verbatim (matching upstream) and the env
   snapshot is per-process first use rather than literally at module import.
-- The gateway dashboard `/api/media/proxy` uses a host allowlist plus its injectable fetcher but
-  not connect-time DNS pinning; adapter API clients (fixed vendor endpoints) are also unpinned,
-  and the Buzz adapter's allowed-host NIP-94 attachment fetch still uses its own reqwest client
-  rather than the shared pinned media downloader.
+- Host-allowlisted media fetches (dashboard `/api/media/proxy`, Buzz attachments and shared
+  adapter media downloads) now use connect-time DNS pinning; adapter API clients for fixed vendor
+  endpoints (and remote sandbox fetches such as SSH/Modal) remain outside this pinning slice.

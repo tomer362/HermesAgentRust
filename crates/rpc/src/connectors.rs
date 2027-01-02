@@ -187,7 +187,7 @@ pub trait ConnectorRegistry: Send + Sync {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct UnavailableConnectorRegistry;
+pub struct UnavailableConnectorRegistry;
 
 impl ConnectorRegistry for UnavailableConnectorRegistry {}
 

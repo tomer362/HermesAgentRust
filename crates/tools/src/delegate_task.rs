@@ -276,6 +276,71 @@ impl DelegateTask {
     }
 }
 
+/// A built `delegate_task` function definition minus live control and `group`, for a one-shot
+/// session (`agent/oneshot_footprint.py::oneshot_tool_schemas` /
+/// `tools/delegate_task_tool.py::oneshot_delegate_function`). The handler still accepts those
+/// arguments; the schema simply stops advertising controls nobody can reach.
+pub fn oneshot_function(function: &Value) -> Value {
+    let mut out = function.clone();
+    let description = function
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace(
+            "Parallel children are joined and their results return in this tool call by default. Pass background=true to dispatch live background children; action list/steer/stop/continue control them (list/steer/stop) and resume finished children (continue).",
+            "Parallel children are joined and their results return in this tool call.",
+        );
+    if let Some(object) = out.as_object_mut() {
+        object.insert("description".to_owned(), json!(description));
+        if let Some(parameters) = object.get_mut("parameters").and_then(Value::as_object_mut)
+            && let Some(properties) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            for key in ["action", "subagent_id", "message", "background"] {
+                properties.remove(key);
+            }
+            if let Some(tasks) = properties.get_mut("tasks").and_then(Value::as_object_mut)
+                && let Some(items) = tasks.get_mut("items").and_then(Value::as_object_mut)
+            {
+                if let Some(item_properties) =
+                    items.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    item_properties.remove("group");
+                }
+                if let Some(required) = items.get_mut("required").and_then(Value::as_array_mut) {
+                    required.retain(|value| value.as_str() != Some("group"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Swap `delegate_task` for its one-shot schema variant (`oneshot_tool_schemas`).
+pub fn oneshot_tool_schemas(tools: Vec<Value>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            let is_delegate = tool
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                == Some(TOOL);
+            if !is_delegate {
+                return tool;
+            }
+            let mut tool = tool;
+            if let Some(function) = tool.get("function").cloned()
+                && let Some(object) = tool.as_object_mut()
+            {
+                object.insert("function".to_owned(), oneshot_function(&function));
+            }
+            tool
+        })
+        .collect()
+}
+
 /// Validate the tool call shape (legacy single `goal` or `tasks[]`) and coerce per-task
 /// output schemas and images exactly like upstream `delegate_tool_tasks.py`.
 pub fn normalize_tasks(

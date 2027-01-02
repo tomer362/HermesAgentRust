@@ -141,12 +141,16 @@ preserving existing text transport behavior.
 - Discord: bot-loop guard outer bound beyond the tag window; full approval requester-binding/
   retirement lifecycle beyond the shared gateway approval registry binding
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
+- Discord: bot-loop guard outer bound beyond the tag window; full approval requester-binding/
+  retirement lifecycle beyond the shared gateway approval registry binding
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
   upload + ffmpeg transcode seam are ported); Discord model-picker usage-window plan metadata
   beyond `model_labels`/`plan_line` and `approvals.discord_prompt_timeout` UI timers are not ported
   (the shared approval registry timeout still retires cards); expensive-model confirmation now
-  ships through the injectable `ModelWarningCallback` seam. The profile `config.yaml` live gate
-  watcher and per-channel prompt resolution are implemented in the depth slice 6 section below.
-- Slack: saved `slack_tokens.json` metadata (`team_id`, `team_name`, bot user/name) now fills sparse
+  ships through the injectable `ModelWarningCallback` seam. The no-thread/free-response
+  auto-thread gates (depth slice 5) and the profile `config.yaml` live gate watcher and
+  per-channel prompt resolution (depth slice 6 below) are implemented.
+- Slack: saved `slack_tokens.json` metadata (`team_id`, `team_name`, bot user/name) fills sparse
   `auth.test` identity fields (depth slice 6); voice clips are classified and cached as audio (no
   separate native Slack voice-note upload API).
 - Shared media: HEIC/AVIF/TIFF/SVG transcoding requires an external ffmpeg/rasterizer
@@ -388,15 +392,15 @@ tests.
   captions; Email loopback multi-image single multipart message.
 
 ## Remaining gaps
-- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, and picker reaction redaction for
-  choice pickers (model pickers redact) remain unported. Opt-in catch-up replay windows
-  (`catch_up_window_seconds`, persisted sync checkpoint, startup grace/exemption replay and
-  rate-limit preservation) and picker opener/approver/admin authority fields are implemented in
-  depth slice 6 below.
+- Matrix: Olm/Megolm E2EE, encrypted media, and cross-signing/key verification remain unported.
+  Opt-in catch-up replay windows (`catch_up_window_seconds`, persisted sync checkpoint, startup
+  grace/exemption replay and rate-limit preservation) and picker opener/approver/admin authority
+  fields are implemented in depth slice 6 below; choice-picker reaction redaction matches model
+  pickers (depth slice 5).
 - Discord: full approval requester-binding beyond shared registry and voice-channel playback
   remain unported. The profile `config.yaml` live gate watcher (channel/mention/bot gates and
-  allowlists) and per-channel prompt resolution are implemented in depth slice 6 below; no-thread
-  channel config remains minimal (`auto_thread` only on this base).
+  allowlists) and per-channel prompt resolution are implemented in depth slice 6 below; the
+  `no_thread_channels`/free-response auto-thread gates ship in depth slice 5.
 - Slack: native Slack voice-note upload remains unported; native task-card fallback text remains
   gateway-owned. Saved token metadata beyond token/team identity now feeds sparse `auth.test`
   identity fields (depth slice 6).
@@ -511,13 +515,13 @@ approvals or tests. Shared central edits are narrow (`MessageEvent.channel_promp
 ## Remaining gaps
 - Matrix: Olm/Megolm E2EE, encrypted media and cross-signing/key verification remain unported;
   catch-up has no E2EE decrypted-backlog phase (no delayed decrypt tasks) and only resumes
-  plaintext timelines. Choice-picker reaction redaction on expiry/resolution is not on this base;
+  plaintext timelines. Choice-picker reaction redaction matches model pickers (depth slice 5);
   Matrix channel prompts are not wired (upstream Matrix does not expose `channel_prompts`).
 - Discord: voice-channel playback/libopus loading, full approval prompt-timeout UI timers and
   model-picker plan metadata remain gaps; live config watching is Discord-only (Slack/Telegram
   still resolve channel prompts/allowlists from connect-time config; router-level message authz
-  remains gateway-startup settings). `no_thread_channels`/free-response auto-thread gates are not
-  on this base.
+  remains gateway-startup settings). The `no_thread_channels`/free-response auto-thread gates ship
+  in depth slice 5.
 - Slack: native Slack voice-note upload is not ported (voice clips still upload as ordinary
   external files and inbound clips cache as audio); saved metadata only fills sparse auth
   identities, no extra workspace routing fields are interpreted.

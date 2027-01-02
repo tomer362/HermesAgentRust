@@ -1,11 +1,13 @@
 //! Email platform adapter, ported from upstream `plugins/platforms/email/adapter.py`.
 //!
 //! Polls an IMAP mailbox for unseen messages (headers first, authorization before fetching the
-//! MIME body), authenticates the From domain from the topmost `Authentication-Results` header
-//! (DMARC / aligned SPF / aligned DKIM, pinned to `authserv_id`), extracts plain/HTML bodies and
-//! attachments into the profile media cache, and replies over SMTP with threading headers and
-//! attachments validated against [`MediaPolicy`]. TLS modes are implicit TLS, STARTTLS and plain
-//! (for loopback test servers).
+//! MIME body, RFC 2971 IMAP ID when advertised), authenticates the From domain from the topmost
+//! `Authentication-Results` header (DMARC / aligned SPF / aligned DKIM, pinned to `authserv_id`),
+//! extracts plain/HTML bodies and attachments (including rendered `message/rfc822` attached
+//! messages) into the profile media cache, and replies over SMTP with threading headers,
+//! charset-transcoded bodies (UTF-8 or GB18030), attachments validated against [`MediaPolicy`],
+//! IPv4-only fallback and reconnect backoff/attention tracking. TLS modes are implicit TLS,
+//! STARTTLS and plain (for loopback test servers).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -29,6 +31,7 @@ use crate::authz::{AuthzNames, allow_set};
 use crate::chunking::chunk_markdown_message_with;
 use crate::codec::{base64_decode, base64_encode};
 use crate::media::{self, MediaKind, MediaPolicy};
+use crate::pairing::PairingStore;
 use crate::platform::{
     ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
     PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
@@ -39,6 +42,9 @@ pub const MAX_MESSAGE_LENGTH: usize = 50_000;
 pub const DEFAULT_IMAP_PORT: u16 = 993;
 pub const DEFAULT_SMTP_PORT: u16 = 587;
 pub const DEFAULT_POLL_INTERVAL: u64 = 15;
+pub const DEFAULT_RECONNECT_INITIAL_SECONDS: u64 = 30;
+pub const DEFAULT_RECONNECT_MAX_SECONDS: u64 = 300;
+pub const DEFAULT_RECONNECT_ATTENTION_AFTER_SECONDS: u64 = 7200;
 const MAX_FROM_LEN: usize = 2048;
 const MAX_PREAUTH_HEADER_BYTES: usize = 64 * 1024;
 const MAX_IMAP_LINE_BYTES: usize = 1024 * 1024;
@@ -144,6 +150,79 @@ fn extra_bool(
     env(env_name).map_or(default, |text| parse_truthy(&text))
 }
 
+/// Outbound body/header charset policy (`platforms.email.outbound_charset` / `EMAIL_OUTBOUND_CHARSET`).
+/// `Auto` keeps ASCII/UTF-8 mail byte-identical and transcodes CJK bodies to GB18030 when every
+/// character is representable (covers gb2312/gbk mail clients); `Gb18030` forces the transcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundCharset {
+    Auto,
+    Utf8,
+    Gb18030,
+}
+
+impl OutboundCharset {
+    pub fn parse(raw: &str, default: Self) -> Self {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "auto" => Self::Auto,
+            "utf8" | "utf" => Self::Utf8,
+            "gb18030" | "gbk" | "gb2312" => Self::Gb18030,
+            _ => default,
+        }
+    }
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0x20000..=0x2FA1F
+                | 0x3000..=0x30FF
+                | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+/// Encode outbound body bytes for the chosen charset. Returns `(charset_label, bytes)`; a body
+/// that cannot be represented in GB18030 falls back to UTF-8 instead of emitting `?` corruption.
+fn encode_outbound_body(body: &str, charset: OutboundCharset) -> (&'static str, Vec<u8>) {
+    let chosen = match charset {
+        OutboundCharset::Utf8 => OutboundCharset::Utf8,
+        OutboundCharset::Gb18030 => OutboundCharset::Gb18030,
+        OutboundCharset::Auto => {
+            if has_cjk(body) {
+                OutboundCharset::Gb18030
+            } else {
+                OutboundCharset::Utf8
+            }
+        }
+    };
+    if chosen == OutboundCharset::Gb18030 {
+        let (encoded, _, had_errors) = encoding_rs::GB18030.encode(body);
+        if !had_errors {
+            return ("gb18030", encoded.into_owned());
+        }
+    }
+    ("utf-8", body.as_bytes().to_vec())
+}
+
+/// Encode a non-ASCII header value as an RFC 2047 B-encoded word in the outbound charset.
+fn encode_header_with_charset(value: &str, charset: OutboundCharset) -> String {
+    if value.is_ascii() {
+        return clean_header(value);
+    }
+    let cleaned = clean_header(value);
+    let (label, bytes) = encode_outbound_body(&cleaned, charset);
+    format!("=?{label}?B?{}?=", base64_encode(&bytes))
+}
+
 #[derive(Debug, Clone)]
 pub struct EmailConfig {
     pub address: String,
@@ -162,6 +241,14 @@ pub struct EmailConfig {
     pub authserv_id: String,
     pub max_message_length: usize,
     pub profile: Option<PathBuf>,
+    pub outbound_charset: OutboundCharset,
+    /// `platforms.email.unauthorized_dm_behavior` is `pair`/`decline`: unknown authenticated
+    /// senders pass through to the router so it can answer with a pairing code instead of being
+    /// dropped before an event exists.
+    pub answers_unknown_senders: bool,
+    pub reconnect_initial_secs: u64,
+    pub reconnect_max_secs: u64,
+    pub reconnect_attention_after_secs: u64,
 }
 
 impl Default for EmailConfig {
@@ -183,6 +270,11 @@ impl Default for EmailConfig {
             authserv_id: String::new(),
             max_message_length: MAX_MESSAGE_LENGTH,
             profile: None,
+            outbound_charset: OutboundCharset::Auto,
+            answers_unknown_senders: false,
+            reconnect_initial_secs: DEFAULT_RECONNECT_INITIAL_SECONDS,
+            reconnect_max_secs: DEFAULT_RECONNECT_MAX_SECONDS,
+            reconnect_attention_after_secs: DEFAULT_RECONNECT_ATTENTION_AFTER_SECONDS,
         }
     }
 }
@@ -219,6 +311,22 @@ impl EmailConfig {
             .get("profile_root")
             .and_then(Value::as_str)
             .map(PathBuf::from);
+        let parse_secs = |key: &str, env_name: &str, default: u64| -> u64 {
+            extra_text(extra, key, env_name, env)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let answers_unknown_senders = extra
+            .get("unauthorized_dm_behavior")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| env("EMAIL_UNAUTHORIZED_DM_BEHAVIOR"))
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "pair" | "decline"
+                )
+            });
         Self {
             address: extra_text(extra, "address", "EMAIL_ADDRESS", env).unwrap_or_default(),
             password: extra_text(extra, "password", "EMAIL_PASSWORD", env).unwrap_or_default(),
@@ -273,6 +381,29 @@ impl EmailConfig {
             .unwrap_or(defaults.max_message_length)
             .max(1),
             profile,
+            outbound_charset: OutboundCharset::parse(
+                &extra_text(extra, "outbound_charset", "EMAIL_OUTBOUND_CHARSET", env)
+                    .unwrap_or_default(),
+                defaults.outbound_charset,
+            ),
+            answers_unknown_senders,
+            reconnect_initial_secs: parse_secs(
+                "reconnect_initial_secs",
+                "EMAIL_RECONNECT_INITIAL_SECS",
+                defaults.reconnect_initial_secs,
+            )
+            .max(1),
+            reconnect_max_secs: parse_secs(
+                "reconnect_max_secs",
+                "EMAIL_RECONNECT_MAX_SECS",
+                defaults.reconnect_max_secs,
+            )
+            .max(1),
+            reconnect_attention_after_secs: parse_secs(
+                "reconnect_attention_after_secs",
+                "EMAIL_RECONNECT_ATTENTION_AFTER_SECS",
+                defaults.reconnect_attention_after_secs,
+            ),
         }
     }
 
@@ -380,10 +511,12 @@ struct LineStream {
 }
 
 impl LineStream {
-    async fn connect(host: &str, port: u16, security: MailSecurity, verify: bool) -> Result<Self> {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .with_context(|| format!("connect to {host}:{port}"))?;
+    async fn from_tcp(
+        tcp: TcpStream,
+        host: &str,
+        security: MailSecurity,
+        verify: bool,
+    ) -> Result<Self> {
         let connection = if security == MailSecurity::Tls {
             let connector = tls_connector(host, verify)?;
             let name = ServerName::try_from(host.to_owned()).context("server name")?;
@@ -400,6 +533,40 @@ impl LineStream {
             connection,
             buffer: Vec::new(),
         })
+    }
+
+    async fn connect(host: &str, port: u16, security: MailSecurity, verify: bool) -> Result<Self> {
+        let tcp = TcpStream::connect((host, port))
+            .await
+            .with_context(|| format!("connect to {host}:{port}"))?;
+        Self::from_tcp(tcp, host, security, verify).await
+    }
+
+    /// IPv4-only connection path (`AF_INET` addresses only), used as the SMTP fallback when the
+    /// default dual-stack connect times out on an unreachable IPv6 address. Does not mutate any
+    /// process-global resolver settings.
+    async fn connect_ipv4(
+        host: &str,
+        port: u16,
+        security: MailSecurity,
+        verify: bool,
+    ) -> Result<Self> {
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("resolve {host}:{port}"))?
+            .filter(std::net::SocketAddr::is_ipv4)
+            .collect();
+        let mut last_error: Option<std::io::Error> = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(tcp) => return Self::from_tcp(tcp, host, security, verify).await,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(error).with_context(|| format!("IPv4 connect to {host}:{port}")),
+            None => bail!("no IPv4 address found for {host}:{port}"),
+        }
     }
 
     async fn upgrade_tls(mut self, host: &str, verify: bool) -> Result<Self> {
@@ -1166,10 +1333,16 @@ fn boundary_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
+fn is_attached_message_mime(mime: &str) -> bool {
+    matches!(mime, "message/rfc822" | "message/global")
+}
+
 fn is_attachment_part(headers: &BTreeMap<String, Vec<String>>, mime: &str) -> bool {
     let disposition = header_first(headers, "content-disposition").to_ascii_lowercase();
     let is_inline_text = mime == "text/plain" || mime == "text/html";
-    disposition.contains("attachment") || (disposition.contains("inline") && !is_inline_text)
+    is_attached_message_mime(mime)
+        || disposition.contains("attachment")
+        || (disposition.contains("inline") && !is_inline_text)
 }
 
 fn collect_text_parts(
@@ -1274,6 +1447,92 @@ fn attachment_filename(headers: &BTreeMap<String, Vec<String>>) -> Option<String
         .filter(|name| !name.is_empty())
 }
 
+/// Cache root for extracted attachments: the explicit profile when one is configured, else the
+/// active profile root (so profile-less EmailPlatform instances still cache instead of dropping).
+fn attachment_cache_profile(profile: Option<&Path>) -> Option<PathBuf> {
+    profile
+        .map(Path::to_path_buf)
+        .or_else(hermes_config::credentials::active_root)
+}
+
+fn attached_message_filename(subject: &str) -> String {
+    let cleaned: String = subject
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = cleaned.chars().take(60).collect();
+    let trimmed = trimmed.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attached-message.txt".to_owned()
+    } else {
+        format!("{trimmed}.txt")
+    }
+}
+
+/// Render an attached `message/rfc822` entity (headers + decoded text body) as a readable
+/// document, then walk the nested message for its own attachments.
+fn cache_attached_message(
+    headers: &BTreeMap<String, Vec<String>>,
+    body: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    skip: bool,
+    profile: Option<&Path>,
+    attachments: &mut Vec<ParsedAttachment>,
+) {
+    let payload = decode_transfer_body(headers, body);
+    if payload.is_empty() {
+        return;
+    }
+    let Some(profile) = attachment_cache_profile(profile) else {
+        return;
+    };
+    let (nested_headers_raw, nested_body_raw) = split_headers_body(&payload);
+    let nested_headers = parse_headers(nested_headers_raw);
+    let nested_from = decode_header_value(header_first(&nested_headers, "from"));
+    let nested_subject = decode_header_value(header_first(&nested_headers, "subject"));
+    let nested_date = header_first(&nested_headers, "date").to_owned();
+    let nested_body = extract_text_from_entity(&nested_headers, nested_body_raw);
+    let rendered = format!(
+        "[Attached message]\nFrom: {}\nSubject: {}\nDate: {}\n\n{}",
+        clean_header(&nested_from),
+        clean_header(&nested_subject),
+        clean_header(&nested_date),
+        nested_body
+    );
+    let filename =
+        attachment_filename(headers).unwrap_or_else(|| attached_message_filename(&nested_subject));
+    if let Ok(path) =
+        media::cache_media_bytes(&profile, MediaKind::Document, ".txt", rendered.as_bytes())
+    {
+        attachments.push(ParsedAttachment {
+            path: path.to_string_lossy().into_owned(),
+            filename,
+            kind: MessageType::Document,
+            media_type: "message/rfc822".to_owned(),
+        });
+    }
+    if !skip && depth < 16 && *budget > 0 {
+        walk_attachments(
+            &nested_headers,
+            nested_body_raw,
+            depth + 1,
+            budget,
+            skip,
+            Some(&profile),
+            attachments,
+        );
+    }
+}
+
 fn walk_attachments(
     headers: &BTreeMap<String, Vec<String>>,
     body: &[u8],
@@ -1311,6 +1570,10 @@ fn walk_attachments(
     if !is_attachment_part(headers, &mime) {
         return;
     }
+    if is_attached_message_mime(&mime) {
+        cache_attached_message(headers, body, depth, budget, skip, profile, attachments);
+        return;
+    }
     let payload = decode_transfer_body(headers, body);
     if payload.is_empty() {
         return;
@@ -1326,7 +1589,7 @@ fn walk_attachments(
         extension.as_str(),
         ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp"
     );
-    let Some(profile) = profile else {
+    let Some(profile) = attachment_cache_profile(profile) else {
         return;
     };
     let kind = if image {
@@ -1334,7 +1597,7 @@ fn walk_attachments(
     } else {
         MediaKind::Document
     };
-    let Ok(path) = media::cache_media_bytes(profile, kind, &extension, &payload) else {
+    let Ok(path) = media::cache_media_bytes(&profile, kind, &extension, &payload) else {
         return;
     };
     attachments.push(ParsedAttachment {
@@ -1786,11 +2049,39 @@ impl ImapClient {
         if !ok {
             bail!("IMAP login failed");
         }
+        // RFC 2971 ID: only when the server advertises the ID capability (servers without it may
+        // answer an untagged BYE and close the connection). Failures are swallowed so servers
+        // that reject ID still reach SELECT.
+        let capabilities = client.capability().await.unwrap_or_default();
+        if capabilities
+            .iter()
+            .any(|capability| capability.eq_ignore_ascii_case("ID"))
+        {
+            let version = env!("CARGO_PKG_VERSION");
+            let payload = format!(
+                "(\"name\" \"hermes-agent\" \"version\" \"{version}\" \"vendor\" \"NousResearch\" \"support-email\" \"noreply@nousresearch.com\")"
+            );
+            let _ = client.command("ID", &[payload]).await;
+        }
         let (ok, _) = client.command("SELECT", &["INBOX".to_owned()]).await?;
         if !ok {
             bail!("IMAP SELECT INBOX failed");
         }
         Ok(client)
+    }
+
+    async fn capability(&mut self) -> Result<Vec<String>> {
+        let (ok, lines) = self.command("CAPABILITY", &[]).await?;
+        if !ok {
+            bail!("IMAP CAPABILITY failed");
+        }
+        let mut capabilities = Vec::new();
+        for line in lines {
+            if let Some(rest) = line.strip_prefix("* CAPABILITY") {
+                capabilities.extend(rest.split_whitespace().map(str::to_owned));
+            }
+        }
+        Ok(capabilities)
     }
 
     fn next_tag(&mut self) -> String {
@@ -1933,13 +2224,42 @@ struct SmtpClient {
 
 impl SmtpClient {
     async fn connect(config: &EmailConfig) -> Result<Self> {
-        let mut stream = LineStream::connect(
-            &config.smtp_host,
-            config.smtp_port,
-            config.smtp_security,
-            config.smtp_tls_verify,
-        )
-        .await?;
+        Self::connect_smtp_with(config, || async {
+            LineStream::connect(
+                &config.smtp_host,
+                config.smtp_port,
+                config.smtp_security,
+                config.smtp_tls_verify,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// SMTP connect with an injectable primary transport attempt and an IPv4-only fallback
+    /// (upstream `_connect_smtp`: an unreachable IPv6 address must not wedge sends forever).
+    async fn connect_smtp_with<F, Fut>(config: &EmailConfig, primary: F) -> Result<Self>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<LineStream>>,
+    {
+        let mut stream = match primary().await {
+            Ok(stream) => stream,
+            Err(primary_error) => match LineStream::connect_ipv4(
+                &config.smtp_host,
+                config.smtp_port,
+                config.smtp_security,
+                config.smtp_tls_verify,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(fallback_error) => {
+                    return Err(primary_error
+                        .context(format!("IPv4 SMTP fallback failed: {fallback_error:#}")));
+                }
+            },
+        };
         let (code, greeting) = smtp_read_response(&mut stream).await?;
         if code != 220 {
             bail!("SMTP greeting rejected ({code}): {greeting}");
@@ -2028,14 +2348,6 @@ fn clean_header(value: &str) -> String {
     value.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-fn rfc2047_if_needed(value: &str) -> String {
-    if value.is_ascii() {
-        clean_header(value)
-    } else {
-        format!("=?utf-8?B?{}?=", base64_encode(value.as_bytes()))
-    }
-}
-
 fn rfc2231_filename_param(filename: &str) -> String {
     let cleaned = clean_header(filename).replace('"', "'");
     if cleaned.is_ascii() {
@@ -2052,8 +2364,8 @@ fn rfc2231_filename_param(filename: &str) -> String {
     format!("filename*=utf-8''{encoded}")
 }
 
-fn wrap_base64(text: &str) -> String {
-    let encoded = base64_encode(text.as_bytes());
+fn wrap_base64_bytes(bytes: &[u8]) -> String {
+    let encoded = base64_encode(bytes);
     encoded
         .as_bytes()
         .chunks(76)
@@ -2063,7 +2375,7 @@ fn wrap_base64(text: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_message(
+fn build_message_with_charset(
     from: &str,
     to: &str,
     subject: &str,
@@ -2072,11 +2384,17 @@ fn build_message(
     date: &str,
     in_reply_to: Option<&str>,
     attachments: &[(String, Vec<u8>)],
+    charset: OutboundCharset,
 ) -> String {
+    let (charset_label, encoded_body) = encode_outbound_body(body, charset);
+    let wrapped_body = wrap_base64_bytes(&encoded_body);
     let mut message = String::new();
     message.push_str(&format!("From: {from}\r\n"));
     message.push_str(&format!("To: {to}\r\n"));
-    message.push_str(&format!("Subject: {}\r\n", rfc2047_if_needed(subject)));
+    message.push_str(&format!(
+        "Subject: {}\r\n",
+        encode_header_with_charset(subject, charset)
+    ));
     message.push_str(&format!("Date: {date}\r\n"));
     message.push_str(&format!("Message-ID: {message_id}\r\n"));
     if let Some(reply) = in_reply_to.filter(|value| !value.trim().is_empty()) {
@@ -2085,9 +2403,11 @@ fn build_message(
     }
     message.push_str("MIME-Version: 1.0\r\n");
     if attachments.is_empty() {
-        message.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        message.push_str(&format!(
+            "Content-Type: text/plain; charset={charset_label}\r\n"
+        ));
         message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        message.push_str(&wrap_base64(body));
+        message.push_str(&wrapped_body);
         return message;
     }
     let boundary = format!("hermes-{}", uuid::Uuid::new_v4().simple());
@@ -2095,9 +2415,11 @@ fn build_message(
         "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     ));
     message.push_str(&format!("--{boundary}\r\n"));
-    message.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    message.push_str(&format!(
+        "Content-Type: text/plain; charset={charset_label}\r\n"
+    ));
     message.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-    message.push_str(&wrap_base64(body));
+    message.push_str(&wrapped_body);
     message.push_str("\r\n");
     for (filename, bytes) in attachments {
         message.push_str(&format!("--{boundary}\r\n"));
@@ -2136,6 +2458,86 @@ pub type EmailFatalErrorHandler =
 static SEEN_UID_SNAPSHOTS: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Result of one reconnect failure: the delay before the next retry, the attempt number and
+/// whether this failure first crossed the continuous-outage attention threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectStep {
+    pub delay_secs: u64,
+    pub attempt: u32,
+    pub needs_attention: bool,
+}
+
+/// Exponential reconnect backoff (30 s, 60 s, 120 s, ... capped at 300 s by default) with a
+/// fake-clock-testable continuous-outage attention escalation (upstream `_reconnect_backoff`,
+/// `_reconnect_needs_attention`).
+#[derive(Debug, Clone)]
+pub struct ReconnectWatcher {
+    initial_secs: u64,
+    max_secs: u64,
+    attention_after_secs: u64,
+    attempt: u32,
+    queued_at: Option<f64>,
+    attention_emitted: bool,
+}
+
+impl ReconnectWatcher {
+    pub fn new(initial_secs: u64, max_secs: u64, attention_after_secs: u64) -> Self {
+        let initial_secs = initial_secs.max(1);
+        Self {
+            initial_secs,
+            max_secs: max_secs.max(initial_secs),
+            attention_after_secs,
+            attempt: 0,
+            queued_at: None,
+            attention_emitted: false,
+        }
+    }
+
+    pub fn from_config(config: &EmailConfig) -> Self {
+        Self::new(
+            config.reconnect_initial_secs,
+            config.reconnect_max_secs,
+            config.reconnect_attention_after_secs,
+        )
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn backoff_secs(&self, attempt: u32) -> u64 {
+        let shift = attempt.saturating_sub(1).min(30);
+        let delay = self
+            .initial_secs
+            .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX));
+        delay.min(self.max_secs)
+    }
+
+    /// Record a failed attempt at `now` (seconds, injectable) and return the next retry step.
+    pub fn record_failure(&mut self, now: f64) -> ReconnectStep {
+        self.attempt = self.attempt.saturating_add(1);
+        let queued_at = *self.queued_at.get_or_insert(now);
+        let needs_attention = self.attention_after_secs > 0
+            && !self.attention_emitted
+            && now - queued_at >= self.attention_after_secs as f64;
+        if needs_attention {
+            self.attention_emitted = true;
+        }
+        ReconnectStep {
+            delay_secs: self.backoff_secs(self.attempt),
+            attempt: self.attempt,
+            needs_attention,
+        }
+    }
+
+    /// Reset the attempt counter and continuous-outage timer after a successful poll/connect.
+    pub fn record_success(&mut self) {
+        self.attempt = 0;
+        self.queued_at = None;
+        self.attention_emitted = false;
+    }
+}
+
 struct Inner {
     config: EmailConfig,
     media_policy: Mutex<Option<MediaPolicy>>,
@@ -2146,6 +2548,7 @@ struct Inner {
     connected: Mutex<bool>,
     fatal_error: Mutex<Option<(String, String, bool)>>,
     fatal_handler: Mutex<Option<EmailFatalErrorHandler>>,
+    pairing: Mutex<Option<PairingStore>>,
 }
 
 pub struct EmailPlatform {
@@ -2165,8 +2568,41 @@ impl EmailPlatform {
                 connected: Mutex::new(false),
                 fatal_error: Mutex::new(None),
                 fatal_handler: Mutex::new(None),
+                pairing: Mutex::new(None),
             }),
         }
+    }
+
+    /// Inject the profile pairing store used to admit approved senders (entry wiring opens it
+    /// from `profile_root`; embedders/tests can supply their own).
+    #[must_use]
+    pub fn with_pairing_store(self, store: PairingStore) -> Self {
+        *self
+            .inner
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+        self
+    }
+
+    fn pairing_store(&self) -> Option<PairingStore> {
+        if let Some(store) = self
+            .inner
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Some(store);
+        }
+        let root = self.inner.config.profile.as_ref()?;
+        let store = PairingStore::open(root, None).ok()?;
+        *self
+            .inner
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
+        Some(store)
     }
 
     /// Install a fatal-error notification callback (called on connect failures and mid-poll IMAP
@@ -2548,8 +2984,14 @@ impl EmailPlatform {
             .is_some_and(|(local, _)| listed.contains(&ascii_lower(local)))
         {
             return false;
+        } else if self
+            .pairing_store()
+            .is_some_and(|store| store.is_approved("email", sender))
+        {
+            true
         } else {
-            allowed_raw.trim().is_empty() && self.allow_all_senders()
+            (allowed_raw.trim().is_empty() && self.allow_all_senders())
+                || self.inner.config.answers_unknown_senders
         };
         if !granted {
             return false;
@@ -2618,7 +3060,7 @@ impl EmailPlatform {
             self.message_id_domain()
         );
         let date = chrono::Utc::now().to_rfc2822();
-        let message = build_message(
+        let message = build_message_with_charset(
             &self.inner.config.address,
             to,
             &subject,
@@ -2627,6 +3069,7 @@ impl EmailPlatform {
             &date,
             original.as_deref(),
             attachments,
+            self.inner.config.outbound_charset,
         );
         (message_id, message)
     }
@@ -2808,14 +3251,37 @@ impl Platform for EmailPlatform {
             .stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
+        let mut watcher = ReconnectWatcher::from_config(&self.inner.config);
         loop {
-            if let Err(error) = self.poll_once(&inbound).await {
-                eprintln!("[Email] Poll error: {error:#}");
-            }
+            let wait = match self.poll_once(&inbound).await {
+                Ok(_) => {
+                    watcher.record_success();
+                    Duration::from_secs(self.inner.config.poll_interval_secs)
+                }
+                Err(error) => {
+                    eprintln!("[Email] Poll error: {error:#}");
+                    let step = watcher.record_failure(now_epoch());
+                    if step.needs_attention {
+                        self.notify_fatal(FatalErrorInfo {
+                            code: "email_reconnect_needs_attention".to_owned(),
+                            detail: format!(
+                                "Email mailbox {} has been failing to reconnect for {}s (attempt {}); retrying every {}s",
+                                self.inner.config.address,
+                                self.inner.config.reconnect_attention_after_secs,
+                                step.attempt,
+                                step.delay_secs
+                            ),
+                            retryable: true,
+                        })
+                        .await;
+                    }
+                    Duration::from_secs(step.delay_secs)
+                }
+            };
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 () = stop.cancelled() => break,
-                () = tokio::time::sleep(Duration::from_secs(self.inner.config.poll_interval_secs)) => {}
+                () = tokio::time::sleep(wait) => {}
             }
         }
         Ok(())
@@ -3013,6 +3479,9 @@ pub fn entry() -> PlatformEntry {
             let mut platform = EmailPlatform::new(parsed);
             if let Some(root) = config.extra.get("profile_root").and_then(Value::as_str) {
                 let root = PathBuf::from(root);
+                if let Ok(store) = PairingStore::open(&root, None) {
+                    platform = platform.with_pairing_store(store);
+                }
                 platform = platform
                     .with_media_policy(MediaPolicy::from_profile(&root))
                     .with_profile(root);

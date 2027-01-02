@@ -920,28 +920,47 @@ pub async fn validate_fetch_url(url: &str, policy: &FetchPolicy) -> Result<(), S
     Ok(())
 }
 
-/// Build the connect-time DNS-pinned, no-auto-redirect client used for media downloads. DNS
-/// answers are validated inside the resolver (the only place rebinding can be stopped);
-/// Host/SNI stay the original hostname.
-fn build_download_client(policy: &FetchPolicy) -> Result<reqwest::Client, String> {
-    let builder = match policy.dns_lookup.as_ref() {
+/// The connect-time DNS-pinned async client builder for `policy`: DNS answers are validated
+/// inside the resolver (the only place rebinding can be stopped); Host/SNI stay the original
+/// hostname.
+pub fn download_client_builder(policy: &FetchPolicy) -> reqwest::ClientBuilder {
+    match policy.dns_lookup.as_ref() {
         Some(lookup) => safety::pinned_client_builder_with_lookup(
             policy.allow_private,
             &policy.fake_ip_ranges,
             Arc::clone(lookup),
         ),
         None => safety::pinned_client_builder(policy.allow_private, &policy.fake_ip_ranges),
-    };
-    let builder = crate::proxy::apply_proxy(
-        builder,
+    }
+}
+
+/// Blocking counterpart of [`download_client_builder`] for synchronous host-allowlisted fetch
+/// seams (dashboard media proxy, Buzz attachment downloads). Keeps the same connect-time DNS
+/// pinning and Host/SNI preservation.
+pub fn blocking_download_client_builder(policy: &FetchPolicy) -> reqwest::blocking::ClientBuilder {
+    match policy.dns_lookup.as_ref() {
+        Some(lookup) => safety::pinned_blocking_client_builder_with_lookup(
+            policy.allow_private,
+            &policy.fake_ip_ranges,
+            Arc::clone(lookup),
+        ),
+        None => {
+            safety::pinned_blocking_client_builder(policy.allow_private, &policy.fake_ip_ranges)
+        }
+    }
+}
+
+/// Build the shared connect-time DNS-pinned, no-auto-redirect client used for media downloads.
+pub fn pinned_download_client(policy: &FetchPolicy) -> Result<reqwest::Client, String> {
+    crate::proxy::apply_proxy(
+        download_client_builder(policy),
         policy.proxy_platform_env.unwrap_or(""),
         policy.configured_proxy.as_deref(),
     )
     .redirect(reqwest::redirect::Policy::none())
-    .timeout(Duration::from_secs(30));
-    builder
-        .build()
-        .map_err(|error| format!("failed to build pinned media download client: {error}"))
+    .timeout(Duration::from_secs(30))
+    .build()
+    .map_err(|error| format!("failed to build pinned media download client: {error}"))
 }
 
 fn reqwest_error_text(error: &reqwest::Error) -> String {
@@ -990,7 +1009,7 @@ pub async fn fetch_media_with_headers(
 ) -> Result<FetchedMedia, String> {
     let _ = client;
     validate_fetch_url(url, policy).await?;
-    let pinned = build_download_client(policy)?;
+    let pinned = pinned_download_client(policy)?;
     let mut last_error = String::new();
     for attempt in 0..3u64 {
         match fetch_once(&pinned, url, headers, policy).await {

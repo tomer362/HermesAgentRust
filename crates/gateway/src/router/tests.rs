@@ -1633,19 +1633,53 @@ async fn rollback_rewind_helper_removes_newest_turn_after_restore() {
         .await
         .unwrap();
     drop(session);
-    let removed = rewind_after_rollback(root, id.as_str(), Some((0.0, true)))
-        .await
-        .unwrap();
+    let removed = rewind_when_session_lock_is_free(root, id.as_str(), Some((0.0, true))).await;
     assert_eq!(removed, 2);
-    let session = hermes_sqlite::SqliteSession::open(root.to_path_buf(), id.clone(), true)
-        .await
-        .unwrap();
+    let session = open_rewound_session(root, id.clone()).await;
     let remaining = session.load().await.unwrap();
     assert_eq!(remaining.len(), 2);
     drop(session);
     // A checkpoint taken after the newest turn started keeps the newer turn.
-    let removed = rewind_after_rollback(root, id.as_str(), Some((f64::MAX, true)))
-        .await
-        .unwrap();
+    let removed = rewind_when_session_lock_is_free(root, id.as_str(), Some((f64::MAX, true))).await;
     assert_eq!(removed, 0);
+}
+
+/// Another parallel test can `fork` while the session lease file descriptor is open; the child
+/// briefly inherits the descriptor until `exec` closes it (CLOEXEC), keeping the `flock` lease
+/// alive for a few milliseconds after this test drops its handle. Retry transient lock contention.
+async fn rewind_when_session_lock_is_free(
+    root: &Path,
+    session_id: &str,
+    taken: Option<(f64, bool)>,
+) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(removed) = rewind_after_rollback(root, session_id, taken).await {
+            return removed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rewind did not acquire the session lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn open_rewound_session(
+    root: &Path,
+    id: hermes_contracts::SessionId,
+) -> hermes_sqlite::SqliteSession {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match hermes_sqlite::SqliteSession::open(root.to_path_buf(), id.clone(), true).await {
+            Ok(session) => return session,
+            Err(error)
+                if error.to_string() == "session is in use"
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("open rewound session: {error}"),
+        }
+    }
 }

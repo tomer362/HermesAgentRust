@@ -1985,3 +1985,184 @@ async fn bare_webhook_profile_route_uses_routed_profile_and_durable_admission_cl
     let body = response_body(response).await;
     assert_eq!(body["status"], "duplicate");
 }
+
+#[tokio::test]
+async fn parked_profile_routes_refuse_retryably_before_recording_deliveries() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    std::fs::write(
+        base.join("config.yaml"),
+        "gateway:\n  profile_routes:\n    - platform: webhook\n      profile: ops\n      user_id: webhook:deploy\n",
+    )
+    .unwrap();
+    let ops = base.join("profiles").join("ops");
+    std::fs::create_dir_all(&ops).unwrap();
+    std::fs::write(ops.join("gateway.parked"), "").unwrap();
+    let routes = json!({
+        "deploy": {"secret": INSECURE_NO_AUTH, "prompt": "Deploy {service}"},
+        "explicit": {"secret": INSECURE_NO_AUTH, "profile": "ops", "prompt": "Explicit {service}"}
+    });
+    let platform = WebhookPlatform::new(webhook_config(
+        routes.clone(),
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    *inner.inbound.lock().unwrap() = Some(tx);
+
+    // Bare route resolved through profile_routes to the parked profile answers retryable 503.
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "parked-1".parse().unwrap());
+    let response = handle_webhook(
+        inner.clone(),
+        None,
+        "deploy".into(),
+        headers.clone(),
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "30");
+    let body = response_body(response).await;
+    assert_eq!(
+        body["error"],
+        json!("The routed profile is not being served right now; retry this delivery")
+    );
+
+    // Explicit /p/<profile>/ prefix on a parked profile names the profile in the 503.
+    let response = handle_webhook(
+        inner.clone(),
+        Some("ops".to_owned()),
+        "explicit".into(),
+        headers.clone(),
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "30");
+    let body = response_body(response).await;
+    assert_eq!(
+        body["error"],
+        json!("Profile ops is not being served; retry this delivery")
+    );
+
+    // Nothing was recorded for the refused deliveries: after unparking the same delivery id is
+    // accepted (not answered as a duplicate) in the routed profile's ledger.
+    let ledger = hermes_sqlite::SqliteWebhookLedger::open(&ops);
+    assert!(ledger.receipt("ops|deploy|parked-1").unwrap().is_none());
+    assert_eq!(ledger.live_count(now_epoch(), 3600.0).unwrap(), 0);
+    std::fs::remove_file(ops.join("gateway.parked")).unwrap();
+    let response = handle_webhook(
+        inner.clone(),
+        None,
+        "deploy".into(),
+        headers,
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt = ledger
+        .receipt("ops|deploy|parked-1")
+        .unwrap()
+        .expect("admitted after unpark");
+    assert_eq!(receipt.status, "admitted");
+}
+
+#[tokio::test]
+async fn admitted_delivery_receipt_finalizes_with_matching_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let routes = json!({
+        "deploy": {"secret": INSECURE_NO_AUTH, "deliver": "log", "prompt": "Deploy {service}"}
+    });
+    let platform = WebhookPlatform::new(webhook_config(
+        routes,
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let inner = Arc::clone(&platform.inner);
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    *inner.inbound.lock().unwrap() = Some(tx);
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "finish-1".parse().unwrap());
+    let response = handle_webhook(
+        inner.clone(),
+        None,
+        "deploy".into(),
+        headers,
+        Bytes::from_static(br#"{"service":"api"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let ledger = hermes_sqlite::SqliteWebhookLedger::open(base);
+    let receipt = ledger.receipt("default|deploy|finish-1").unwrap().unwrap();
+    assert_eq!(receipt.status, "admitted");
+    assert_eq!(receipt.generation, 1);
+
+    // A newer generation of the same delivery id refuses the stale finalization.
+    assert!(
+        !ledger
+            .finalize_receipt("default|deploy|finish-1", 9, "settled", now_epoch())
+            .unwrap()
+    );
+    // Delivering the response settles the matching run receipt.
+    let chat_id = session_chat_id("default", "deploy", "finish-1");
+    let sent = Platform::send(&platform, &chat_id, "done", None, None).await;
+    assert!(sent.success, "{:?}", sent.error);
+    let receipt = ledger.receipt("default|deploy|finish-1").unwrap().unwrap();
+    assert_eq!(receipt.status, "settled");
+
+    // A receipt left non-terminal past the stale window is recovered on adapter startup: the
+    // delivery id is released and the provider retry claims a new generation.
+    assert_eq!(
+        ledger
+            .claim_admission(
+                "default|deploy|stale-1",
+                "deploy",
+                None,
+                "stale-1",
+                100.0,
+                3600.0
+            )
+            .unwrap(),
+        hermes_sqlite::WebhookAdmissionClaim::Claimed
+    );
+    let recovered = ledger
+        .recover_stale_receipts(
+            now_epoch(),
+            RECEIPT_RECOVERY_STALE_SECONDS,
+            IDEMPOTENCY_TTL_SECONDS,
+        )
+        .unwrap();
+    assert_eq!(recovered, vec!["default|deploy|stale-1".to_owned()]);
+    let _recreated = WebhookPlatform::new(webhook_config(
+        json!({"deploy": {"secret": INSECURE_NO_AUTH, "deliver": "log"}}),
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let receipt = ledger.receipt("default|deploy|stale-1").unwrap().unwrap();
+    assert_eq!(receipt.status, "admission_failed");
+    assert_eq!(receipt.generation, 1);
+    assert_eq!(
+        ledger
+            .claim_admission(
+                "default|deploy|stale-1",
+                "deploy",
+                None,
+                "stale-1",
+                now_epoch(),
+                3600.0
+            )
+            .unwrap(),
+        hermes_sqlite::WebhookAdmissionClaim::Claimed
+    );
+    assert_eq!(
+        ledger
+            .receipt("default|deploy|stale-1")
+            .unwrap()
+            .unwrap()
+            .generation,
+        2
+    );
+}

@@ -1493,6 +1493,10 @@ async fn reaction_choice_picker_reports_callback_errors_and_expires_lazily() {
     )
     .await;
     assert!(platform.picker_prompts.lock().unwrap().is_empty());
+    assert!(
+        fake.calls_matching("PUT", "/redact/").len() >= 2,
+        "choice picker controls are redacted after resolution"
+    );
     let failed = fake
         .calls_matching("PUT", "/send/m.room.message/")
         .into_iter()
@@ -1564,6 +1568,10 @@ async fn reaction_choice_picker_reports_callback_errors_and_expires_lazily() {
     .await;
     assert!(expiring.picker_prompts.lock().unwrap().is_empty());
     assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        fake.calls_matching("PUT", "/redact/").len() >= 4,
+        "expired choice picker controls are redacted"
+    );
 }
 
 #[tokio::test]

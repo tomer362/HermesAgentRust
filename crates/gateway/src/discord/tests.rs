@@ -2004,6 +2004,68 @@ async fn auto_thread_creation_uses_mention_message_and_supports_rename() {
 }
 
 #[tokio::test]
+async fn no_thread_channels_and_free_response_auto_thread_gate_auto_threading() {
+    let env = |name: &str| match name {
+        "DISCORD_NO_THREAD_CHANNELS" => Some("900,901".to_owned()),
+        "DISCORD_FREE_RESPONSE_AUTO_THREAD" => Some("true".to_owned()),
+        _ => None,
+    };
+    let parsed = DiscordConfig::from_extra(&BTreeMap::new(), &env);
+    assert_eq!(parsed.no_thread_channels, vec!["900", "901"]);
+    assert!(parsed.free_response_auto_thread);
+    let extra = BTreeMap::from([
+        ("no_thread_channels".to_owned(), json!("500")),
+        ("free_response_channels".to_owned(), json!(["501", "502"])),
+        ("auto_thread".to_owned(), json!(true)),
+    ]);
+    let config = DiscordConfig::from_extra(&extra, &|_| None);
+    assert_eq!(config.no_thread_channels, vec!["500"]);
+    assert!(!config.free_response_auto_thread);
+
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base).with_config(config);
+    let mention = "<@1100> investigate";
+    let message = |id: &str, channel: &str| {
+        json!({
+            "id": id, "channel_id": channel, "content": mention, "type": 0,
+            "author": {"id": "200", "username": "ann", "bot": false},
+            "guild_id": "1200", "timestamp": "2024-01-01T00:00:00+00:00",
+        })
+    };
+
+    // A no-thread channel keeps the inline group reply.
+    let no_thread = message("80", "500");
+    let mut event = platform.event_from_payload(&no_thread).unwrap();
+    platform.maybe_auto_thread(&no_thread, &mut event).await;
+    assert_eq!(event.source.chat_type, ChatType::Group);
+    assert!(fake.calls("POST", "/threads").is_empty());
+
+    // Free-response channels do not auto-thread unless opted in.
+    let free = message("81", "501");
+    let mut event = platform.event_from_payload(&free).unwrap();
+    platform.maybe_auto_thread(&free, &mut event).await;
+    assert_eq!(event.source.chat_type, ChatType::Group);
+    assert!(fake.calls("POST", "/threads").is_empty());
+
+    // Other channels still auto-thread.
+    let inline = message("82", "503");
+    let mut event = platform.event_from_payload(&inline).unwrap();
+    platform.maybe_auto_thread(&inline, &mut event).await;
+    assert_eq!(event.source.chat_type, ChatType::Thread);
+    assert_eq!(fake.calls("POST", "/threads").len(), 1);
+
+    // Opting free-response channels in lets them auto-thread too.
+    let mut opted = extra.clone();
+    opted.insert("free_response_auto_thread".into(), json!(true));
+    let platform =
+        platform_with_bot(&base).with_config(DiscordConfig::from_extra(&opted, &|_| None));
+    let free = message("83", "502");
+    let mut event = platform.event_from_payload(&free).unwrap();
+    platform.maybe_auto_thread(&free, &mut event).await;
+    assert_eq!(event.source.chat_type, ChatType::Thread);
+}
+
+#[tokio::test]
 async fn command_registry_sync_mutates_only_changed_commands() {
     let (fake, base) = api_server().await;
     let platform = platform_with_bot(&base);

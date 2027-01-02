@@ -101,6 +101,9 @@ fn config(api_base: &str) -> TwilioConfig {
         webhook_url: "https://example.test/webhooks/twilio".to_owned(),
         insecure_no_signature: false,
         api_base: api_base.to_owned(),
+        proxy_url: None,
+        status_callback_url: String::new(),
+        shared_listener: false,
     }
 }
 
@@ -521,4 +524,248 @@ async fn sms_delivery_ledger_integration_and_registry() {
         assert!(registry.is_registered(name), "{name}");
     }
     assert_eq!(registry.get("sms").unwrap().authz, authz_names());
+    assert!(registry.standalone_sender("sms").is_some());
+}
+
+#[test]
+fn config_parses_proxy_status_callback_shared_listener_and_profile_scope() {
+    let mut extra = BTreeMap::new();
+    extra.insert("account_sid".into(), json!("ACextra"));
+    let env = |name: &str| match name {
+        "TWILIO_AUTH_TOKEN" => Some("token".to_owned()),
+        "TWILIO_PHONE_NUMBER" => Some("+15551234567".to_owned()),
+        "SMS_PROXY" => Some("http://proxy.example:8080".to_owned()),
+        "SMS_STATUS_CALLBACK_URL" => Some("https://example.test/status".to_owned()),
+        "SMS_SHARED_LISTENER" => Some("true".to_owned()),
+        _ => None,
+    };
+    let parsed = TwilioConfig::from_extra(&extra, &env);
+    assert_eq!(
+        parsed.proxy_url.as_deref(),
+        Some("http://proxy.example:8080")
+    );
+    assert_eq!(parsed.status_callback_url, "https://example.test/status");
+    assert!(parsed.shared_listener);
+    assert_eq!(
+        parsed.message_form("+15550002222", "hi there"),
+        "From=%2B15551234567&To=%2B15550002222&Body=hi+there&StatusCallback=https%3A%2F%2Fexample.test%2Fstatus"
+    );
+
+    // A secondary profile's own dotenv wins over the launch environment fallback.
+    let directory = tempfile::tempdir().unwrap();
+    let secondary = directory.path().join("profiles").join("work");
+    std::fs::create_dir_all(&secondary).unwrap();
+    std::fs::write(
+        secondary.join(".env"),
+        "TWILIO_ACCOUNT_SID=AC-work\nTWILIO_AUTH_TOKEN=work-token\nTWILIO_PHONE_NUMBER=+15559990000\n",
+    )
+    .unwrap();
+    let mut profile_config = PlatformConfig::default();
+    profile_config
+        .extra
+        .insert("profile_root".into(), json!(secondary));
+    let scoped = TwilioConfig::from_platform_config(&profile_config);
+    assert_eq!(scoped.account_sid, "AC-work");
+    assert_eq!(scoped.auth_token, "work-token");
+    assert_eq!(scoped.from_number, "+15559990000");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_callbacks_are_sent_outbound_and_recorded_inbound() {
+    let (fake, base) = start_fake_twilio().await;
+    let mut cfg = config(&base);
+    cfg.status_callback_url = "https://example.test/status".to_owned();
+    let platform = Arc::new(SmsPlatform::new(cfg).unwrap());
+    assert!(platform.connect().await.unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn({
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let _ = platform.listen(tx, shutdown).await;
+        }
+    });
+    wait_server(&platform).await;
+    let addr = platform.bound_addr().unwrap();
+    let signed_url = platform.config().webhook_url.clone();
+
+    // Outbound sends include StatusCallback in the Twilio form.
+    let sent = platform.send("+15559876543", "hello", None, None).await;
+    assert!(sent.success);
+    let calls = fake.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[0].form.get("StatusCallback").map(String::as_str),
+        Some("https://example.test/status")
+    );
+
+    // Inbound status callback: signed, recorded, no agent turn dispatched.
+    let params = [
+        ("MessageSid", "SMcb1"),
+        ("MessageStatus", "delivered"),
+        ("AccountSid", "AC123"),
+        ("To", "+15550001111"),
+        ("From", "+15559876543"),
+    ];
+    let signature = sign("token", &signed_url, &params);
+    let response = post_form(
+        &format!("http://{addr}/webhooks/twilio"),
+        &params,
+        Some(&signature),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recorded = platform.status_callback("SMcb1").unwrap();
+    assert_eq!(recorded.status, "delivered");
+    assert_eq!(recorded.to.as_deref(), Some("+15550001111"));
+    assert_eq!(recorded.account_sid.as_deref(), Some("AC123"));
+    assert!(recorded.error_code.is_none());
+    assert!(
+        rx.try_recv().is_err(),
+        "status callback must not dispatch a turn"
+    );
+
+    // Failed callback records the error code; a later callback updates the same SID.
+    let failed_params = [
+        ("MessageSid", "SMcb1"),
+        ("MessageStatus", "failed"),
+        ("ErrorCode", "30003"),
+        ("AccountSid", "AC123"),
+    ];
+    let failed_sig = sign("token", &signed_url, &failed_params);
+    let response = post_form(
+        &format!("http://{addr}/webhooks/twilio"),
+        &failed_params,
+        Some(&failed_sig),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recorded = platform.status_callback("SMcb1").unwrap();
+    assert_eq!(recorded.status, "failed");
+    assert_eq!(recorded.error_code.as_deref(), Some("30003"));
+
+    // Wrong signature is rejected before recording.
+    let forged = post_form(
+        &format!("http://{addr}/webhooks/twilio"),
+        &[("MessageSid", "SMcb2"), ("MessageStatus", "sent")],
+        Some("bad"),
+    )
+    .await;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    assert!(platform.status_callback("SMcb2").is_none());
+
+    // Another account's callback is acknowledged without recording.
+    let other_account = [
+        ("MessageSid", "SMcb3"),
+        ("MessageStatus", "sent"),
+        ("AccountSid", "AC999"),
+    ];
+    let other_sig = sign("token", &signed_url, &other_account);
+    let response = post_form(
+        &format!("http://{addr}/webhooks/twilio"),
+        &other_account,
+        Some(&other_sig),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(platform.status_callback("SMcb3").is_none());
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_listener_mode_serves_router_without_binding() {
+    let (_fake, base) = start_fake_twilio().await;
+    let mut cfg = config(&base);
+    cfg.shared_listener = true;
+    let platform = Arc::new(SmsPlatform::new(cfg).unwrap());
+    assert!(platform.connect().await.unwrap());
+    assert!(platform.bound_addr().is_none());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let app = platform.webhook_router(tx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let signed_url = platform.config().webhook_url.clone();
+    let params = [
+        ("From", "+15551234567"),
+        ("To", "+15550001111"),
+        ("Body", "shared listener hello"),
+        ("MessageSid", "SMshared1"),
+    ];
+    let signature = sign("token", &signed_url, &params);
+    let response = post_form(
+        &format!("http://{addr}/p/work/webhooks/twilio"),
+        &params,
+        Some(&signature),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.text, "shared listener hello");
+    assert_eq!(event.source.chat_id, "+15551234567");
+
+    // No pre-bound listener in shared mode is a clear error rather than a hidden bind.
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let error = platform
+        .listen(tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("shared-listener"), "{error:#}");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_sender_sends_with_scoped_or_inline_config() {
+    let (fake, base) = start_fake_twilio().await;
+    let sender = SmsStandaloneSender;
+    let mut extra = BTreeMap::new();
+    extra.insert("account_sid".into(), json!("AC123"));
+    extra.insert("auth_token".into(), json!("token"));
+    extra.insert("from_number".into(), json!("+15550001111"));
+    extra.insert("api_base".into(), json!(base));
+    let request = StandaloneSendRequest {
+        config: PlatformConfig {
+            extra,
+            ..PlatformConfig::default()
+        },
+        profile_root: None,
+        chat_id: "+15559876543".to_owned(),
+        message: "**standalone** hello".to_owned(),
+        ..StandaloneSendRequest::default()
+    };
+    let result = sender.send(&request).await;
+    assert!(result.success, "{:?}", result.error);
+    let calls = fake.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].authorized);
+    assert_eq!(calls[0].form["From"], "+15550001111");
+    assert_eq!(calls[0].form["To"], "+15559876543");
+    assert_eq!(calls[0].form["Body"], "standalone hello");
+
+    // Missing credentials fail closed.
+    let missing = sender
+        .send(&StandaloneSendRequest {
+            config: PlatformConfig::default(),
+            chat_id: "+15559876543".to_owned(),
+            message: "hi".to_owned(),
+            ..StandaloneSendRequest::default()
+        })
+        .await;
+    assert!(!missing.success);
+    assert!(
+        missing
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("SMS not configured"),
+        "{:?}",
+        missing.error
+    );
 }

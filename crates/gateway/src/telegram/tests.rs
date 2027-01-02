@@ -19,6 +19,8 @@ struct Fake {
     pending_updates: Mutex<u64>,
     /// Incrementing message id handed to sent messages (starting at 900).
     next_message_id: Mutex<i64>,
+    /// `message_thread_id` returned by `createForumTopic`.
+    next_topic_id: Mutex<i64>,
 }
 
 impl Default for Fake {
@@ -30,6 +32,7 @@ impl Default for Fake {
             failures: Mutex::default(),
             pending_updates: Mutex::default(),
             next_message_id: Mutex::new(900),
+            next_topic_id: Mutex::new(777),
         }
     }
 }
@@ -133,6 +136,10 @@ async fn api(
             json!({"message_id": id})
         }
         "editMessageText" => json!({"message_id": 900}),
+        "createForumTopic" => {
+            json!({"message_thread_id": *fake.next_topic_id.lock().unwrap()})
+        }
+        "editForumTopic" => json!(true),
         _ => json!(true),
     };
     Json(json!({"ok": true, "result": result}))
@@ -2390,6 +2397,321 @@ async fn command_menu_registers_scopes_prioritizes_forums_and_reports_failures()
             >= 1
     );
     assert!(!telegram.ensure_forum_commands("not-a-chat").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_event_handler_receives_authorized_edits_and_reactions() {
+    let (_fake, base) = server().await;
+    let seen: Arc<Mutex<Vec<(PlatformEvent, SessionSource)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let telegram = Arc::new(
+        platform(&base)
+            .with_allowed_users(["42".to_owned()])
+            .with_platform_event_handler(move |event, source| {
+                captured.lock().unwrap().push((event, source));
+            }),
+    );
+    let (sender, mut receiver) = mpsc::channel(4);
+    let mut albums = AlbumBuffer::new();
+
+    let edited = json!({
+        "update_id": 1,
+        "edited_message": {
+            "message_id": 8,
+            "chat": {"id": -100, "type": "supergroup", "is_forum": true, "title": "Forum"},
+            "from": {"id": 42, "username": "ann"},
+            "message_thread_id": 9,
+            "is_topic_message": true,
+            "edit_date": 1767225600,
+            "text": "changed"
+        }
+    });
+    assert!(
+        telegram
+            .dispatch_update(&edited, &mut albums, 0, &sender)
+            .await
+    );
+    let reaction = json!({
+        "update_id": 2,
+        "message_reaction": {
+            "chat": {"id": 42, "type": "private"},
+            "message_id": 10,
+            "user": {"id": 42, "username": "ann"},
+            "new_reaction": [{"type": "emoji", "emoji": "👍"}]
+        }
+    });
+    assert!(
+        telegram
+            .dispatch_update(&reaction, &mut albums, 0, &sender)
+            .await
+    );
+    // An unauthorized actor's event is acknowledged without invoking the handler.
+    let unauthorized = json!({
+        "update_id": 3,
+        "edited_message": {
+            "message_id": 9,
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 99, "username": "mallory"},
+            "text": "forged"
+        }
+    });
+    assert!(
+        telegram
+            .dispatch_update(&unauthorized, &mut albums, 0, &sender)
+            .await
+    );
+    // Ordinary messages are untouched and never reach the platform-event handler.
+    let normal = json!({
+        "update_id": 4,
+        "message": {
+            "message_id": 11, "text": "hello",
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false, "first_name": "Ann"}
+        }
+    });
+    assert!(
+        telegram
+            .dispatch_update(&normal, &mut albums, 0, &sender)
+            .await
+    );
+    assert_eq!(receiver.recv().await.unwrap().text, "hello");
+
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].0.event_type, "message_edited");
+    assert_eq!(events[0].0.to_value()["payload"]["thread_id"], json!("9"));
+    assert_eq!(events[0].1.chat_id, "-100");
+    assert_eq!(events[1].0.event_type, "reaction");
+    assert_eq!(events[1].0.payload["emojis"][0], json!("👍"));
+    assert_eq!(events[1].1.chat_id, "42");
+
+    // Polling advertises edited_message/message_reaction only when a handler is installed.
+    let (fake_events, base_events) = server().await;
+    let event_platform =
+        Arc::new(platform(&base_events).with_platform_event_handler(|_event, _source| {}));
+    assert!(event_platform.connect().await.unwrap());
+    let (tx, _rx) = mpsc::channel(1);
+    let shutdown = CancellationToken::new();
+    let listener = tokio::spawn({
+        let event_platform = event_platform.clone();
+        let shutdown = shutdown.clone();
+        async move { event_platform.listen(tx, shutdown).await }
+    });
+    let polls = wait_for(|| {
+        let calls = fake_events.calls("getUpdates");
+        (!calls.is_empty()).then_some(calls)
+    })
+    .await;
+    let allowed = polls[0]["allowed_updates"].as_array().unwrap();
+    assert!(allowed.iter().any(|item| item == "edited_message"));
+    assert!(allowed.iter().any(|item| item == "message_reaction"));
+    assert!(!allowed.iter().any(|item| item == "callback_query"));
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    assert!(!fake_events.calls("getUpdates").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_store_authorizes_callback_queries() {
+    let (_fake, base) = server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = crate::pairing::PairingStore::open(directory.path(), None).unwrap();
+    let code = store
+        .generate_code("telegram", "42", "Ann")
+        .unwrap()
+        .unwrap();
+    assert!(store.approve_code("telegram", &code).unwrap().is_some());
+
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert("callbacks".into(), json!(true));
+    let telegram = Arc::new(
+        platform(&base)
+            .with_profile(directory.path())
+            .with_pairing_store(store)
+            .with_config(config),
+    );
+    let query = parse_callback_query(&json!({
+        "callback_query": {
+            "id": "cb1", "data": "ea:once:prompt1",
+            "from": {"id": 42, "username": "ann"},
+            "message": {"message_id": 5, "chat": {"id": 42, "type": "private"}}
+        }
+    }))
+    .unwrap();
+    assert!(telegram.callback_authorized(&query));
+    let stranger = parse_callback_query(&json!({
+        "callback_query": {
+            "id": "cb2", "data": "ea:once:prompt1",
+            "from": {"id": 99, "username": "mallory"},
+            "message": {"message_id": 5, "chat": {"id": 99, "type": "private"}}
+        }
+    }))
+    .unwrap();
+    assert!(!telegram.callback_authorized(&stranger));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dm_topic_lanes_create_persist_reload_rename_and_force_replace() {
+    let (fake, base) = server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert(
+        "dm_topics".into(),
+        json!([{"chat_id": 42, "topics": [{"name": "Debug"}]}]),
+    );
+    let telegram = platform(&base)
+        .with_profile(directory.path())
+        .with_config(config.clone());
+    assert_eq!(telegram.setup_dm_topics().await, vec!["777".to_owned()]);
+    let create = fake.calls("createForumTopic");
+    assert_eq!(create.len(), 1);
+    assert_eq!(create[0]["chat_id"], json!(42));
+    assert_eq!(create[0]["name"], json!("Debug"));
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(dm_topics_path(directory.path())).unwrap())
+            .unwrap();
+    assert_eq!(stored[0]["topics"][0]["thread_id"], json!(777));
+    assert_eq!(stored[0]["topics"][0]["name"], json!("Debug"));
+    // Cached/persisted lane resolves without another API call.
+    assert_eq!(
+        telegram
+            .ensure_dm_topic("42", "Debug", false)
+            .await
+            .as_deref(),
+        Some("777")
+    );
+    assert_eq!(
+        telegram.dm_topic_thread_id("42", "Debug").as_deref(),
+        Some("777")
+    );
+    assert_eq!(fake.calls("createForumTopic").len(), 1);
+
+    // A fresh platform over the same profile merges the persisted thread_id without creating.
+    let reopened = platform(&base)
+        .with_profile(directory.path())
+        .with_config(config.clone());
+    assert_eq!(reopened.setup_dm_topics().await, vec!["777".to_owned()]);
+    assert_eq!(fake.calls("createForumTopic").len(), 1);
+
+    assert!(reopened.rename_dm_topic("42", "777", "Renamed").await);
+    let edit = fake.calls("editForumTopic");
+    assert_eq!(edit.len(), 1);
+    assert_eq!(edit[0]["chat_id"], json!(42));
+    assert_eq!(edit[0]["message_thread_id"], json!(777));
+    assert_eq!(edit[0]["name"], json!("Renamed"));
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(dm_topics_path(directory.path())).unwrap())
+            .unwrap();
+    assert_eq!(stored[0]["topics"][0]["name"], json!("Renamed"));
+    assert_eq!(
+        reopened
+            .ensure_dm_topic("42", "Renamed", false)
+            .await
+            .as_deref(),
+        Some("777")
+    );
+
+    // Force-create replaces the persisted thread id; duplicate/not-forum failures are swallowed.
+    *fake.next_topic_id.lock().unwrap() = 888;
+    assert_eq!(
+        reopened
+            .ensure_dm_topic("42", "Debug", true)
+            .await
+            .as_deref(),
+        Some("888")
+    );
+    assert_eq!(fake.calls("createForumTopic").len(), 2);
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(dm_topics_path(directory.path())).unwrap())
+            .unwrap();
+    let topics = stored[0]["topics"].as_array().unwrap();
+    assert!(
+        topics
+            .iter()
+            .any(|topic| topic["name"] == json!("Debug") && topic["thread_id"] == json!(888)),
+        "{stored}"
+    );
+    assert!(
+        topics
+            .iter()
+            .any(|topic| topic["name"] == json!("Renamed") && topic["thread_id"] == json!(777)),
+        "{stored}"
+    );
+
+    fake.failures.lock().unwrap().push((
+        "createForumTopic".to_owned(),
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: not a forum"}),
+    ));
+    assert_eq!(reopened.ensure_dm_topic("42", "Broken", false).await, None);
+    assert_eq!(
+        reopened
+            .ensure_dm_topic("not-a-chat", "Broken", false)
+            .await,
+        None
+    );
+    assert_eq!(reopened.ensure_dm_topic("42", "   ", false).await, None);
+    assert!(!reopened.rename_dm_topic("42", "bad", "Name").await);
+}
+
+#[test]
+fn cli_command_catalog_projects_into_menu_and_inline_catalog() {
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert(
+        "command_menu".into(),
+        json!({"commands": [{"command": "help", "description": "Configured help"}]}),
+    );
+    let mut merged = menu::merge_menu_candidates(
+        menu::menu_override(vec![
+            ("help".to_owned(), "CLI help".to_owned()),
+            ("plan".to_owned(), "CLI plan".to_owned()),
+            ("model".to_owned(), "CLI model".to_owned()),
+        ]),
+        menu::configured_candidates(&config.extra),
+    );
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].name, "help");
+    assert_eq!(merged[0].description, "Configured help");
+    assert_eq!(merged[1].name, "plan");
+    merged.push(menu::MenuCandidate {
+        name: "dynamic_skill".to_owned(),
+        description: "A skill".to_owned(),
+        source: menu::MenuSource::Dynamic,
+    });
+    let (commands, hidden) = menu::build_menu_commands(
+        &merged,
+        &CommandMenuConfig {
+            max_commands: 10,
+            priority_mode: PriorityMode::Prepend,
+            priority: vec!["dynamic_skill".to_owned()],
+        },
+    );
+    let names: Vec<&str> = commands
+        .iter()
+        .map(|command| command.command.as_str())
+        .collect();
+    assert!(names.contains(&"help"), "{names:?}");
+    assert!(names.contains(&"plan"), "{names:?}");
+    assert!(names.contains(&"model"), "{names:?}");
+    assert_eq!(hidden, 0);
+
+    // Global registry projection round-trips and dedupes names.
+    set_process_command_catalog(vec![
+        ("/plan".to_owned(), " Plan ".to_owned()),
+        ("plan".to_owned(), "duplicate".to_owned()),
+        ("".to_owned(), "empty".to_owned()),
+    ]);
+    let catalog = process_command_catalog();
+    assert_eq!(catalog, vec![("plan".to_owned(), "Plan".to_owned())]);
+    set_process_command_catalog(Vec::<(String, String)>::new());
 }
 
 #[tokio::test]
