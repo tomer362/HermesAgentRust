@@ -288,6 +288,7 @@ pub fn run_elsewhere_refusal(home: &Path) -> Option<String> {
 }
 
 /// `require_home_runs_here` upstream: fail when a plugin runs the profile at `home` elsewhere.
+#[allow(clippy::result_large_err)] // matches the upstream error value type; callers only inspect it on refusal
 pub fn require_home_runs_here(home: &Path) -> Result<(), RunElsewhere> {
     match run_elsewhere_for_home(home) {
         Some(entry) => Err(entry),
