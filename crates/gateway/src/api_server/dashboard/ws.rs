@@ -40,6 +40,7 @@ pub(super) fn is_ws_path(path: &str) -> bool {
             | "/api/console"
             | "/api/pub"
             | "/api/events"
+            | "/api/mcp/snapshots/ws"
             | "/api/host-terminal"
             | "/api/display/ws"
             | "/api/audio/speak-stream"

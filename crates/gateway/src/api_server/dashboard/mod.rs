@@ -78,6 +78,7 @@ mod logs;
 mod managed_files_admin;
 mod mcp_admin;
 mod mcp_oauth;
+mod mcp_snapshots;
 mod memory;
 mod memory_runtime;
 mod messaging_admin;
@@ -274,6 +275,8 @@ pub(super) struct DashboardState {
     oauth_sessions: Mutex<HashMap<String, OAuthSession>>,
     mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry,
     mcp_probe: Mutex<Arc<dyn mcp_admin::McpProbe>>,
+    /// Snapshot hub bound by `/api/mcp/snapshots*` routes (defaults to the process-wide hub).
+    mcp_snapshot_hub: Mutex<Arc<hermes_tools::mcp::SnapshotHub>>,
     oauth_driver: Mutex<Arc<dyn providers_admin::ProviderOAuthFlow>>,
     /// Native/injected memory providers; storage=provider writers and legacy get_config_schema
     /// panels resolve providers through this registry.
@@ -445,6 +448,7 @@ impl DashboardState {
             oauth_sessions: Mutex::default(),
             mcp_oauth_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
             mcp_probe: Mutex::new(Arc::new(mcp_admin::LiveMcpProbe)),
+            mcp_snapshot_hub: Mutex::new(hermes_tools::mcp::global_snapshot_hub()),
             oauth_driver: Mutex::new(Arc::new(providers_admin::DefaultOAuthFlow)),
             memory_registry: Mutex::default(),
             memory_setup_runner: Mutex::new(Arc::new(memory_runtime::DefaultMemorySetupRunner)),
@@ -1164,6 +1168,25 @@ impl DashboardState {
             .mcp_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    pub(super) fn mcp_snapshot_hub(&self) -> Arc<hermes_tools::mcp::SnapshotHub> {
+        self.mcp_snapshot_hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tests/embedders inject the snapshot hub backing `/api/mcp/snapshots*`.
+    #[allow(dead_code)]
+    pub(in crate::api_server::dashboard) fn set_mcp_snapshot_hub(
+        &self,
+        hub: Arc<hermes_tools::mcp::SnapshotHub>,
+    ) {
+        *self
+            .mcp_snapshot_hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hub;
     }
 
     #[cfg(test)]
@@ -3209,6 +3232,12 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/oauth/client-metadata.json",
             get(mcp_oauth::client_metadata_document),
         )
+        .route("/api/mcp/snapshots", get(mcp_snapshots::snapshot_list))
+        .route(
+            "/api/mcp/snapshots/stream",
+            get(mcp_snapshots::snapshot_sse),
+        )
+        .route("/api/mcp/snapshots/ws", get(mcp_snapshots::snapshot_ws))
         .route("/api/model/auxiliary", get(models_admin::get_auxiliary))
         .route(
             "/api/model/moa",
@@ -3762,7 +3791,13 @@ async fn ws_ticket(
         None => None,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "gateway" | "ws" => Some("gateway".to_owned()),
-            "pty" | "console" | "pub" | "events" | "acp" => Some(raw.to_ascii_lowercase()),
+            "pty" | "console" | "pub" | "events" | "acp" | "mcp-snapshots" | "snapshots" => {
+                if raw.eq_ignore_ascii_case("snapshots") {
+                    Some("mcp-snapshots".to_owned())
+                } else {
+                    Some(raw.to_ascii_lowercase())
+                }
+            }
             other => {
                 return json_error(
                     StatusCode::BAD_REQUEST,

@@ -18,6 +18,7 @@ pub mod cache;
 pub mod catalog;
 pub mod catalog_install;
 pub mod cimd;
+pub mod cimd_watch;
 pub mod client;
 pub mod config;
 pub mod connector;
@@ -78,8 +79,11 @@ pub use cimd::{
     CIMD_LOGO_URI, CIMD_PROFILE_DIR, CIMD_REDIRECT_HOSTS, CimdDocument, CimdDocumentPublisher,
     CimdHostResponse, CimdPublishReceipt, FileCimdPublisher, MemoryCimdPublisher,
     cimd_redirect_uris, load_checkout_default_document, load_profile_document, profile_cimd_path,
-    publish_profile_document, publish_profile_document_for_config, resolve_default_document,
-    serve_cimd_document,
+    profile_document_for_config, publish_profile_document, publish_profile_document_for_config,
+    resolve_default_document, serve_cimd_document,
+};
+pub use cimd_watch::{
+    CimdConfigWatch, CimdRebindOutcome, CimdWatchPoll, reconcile_profile_cimd_document,
 };
 pub use client::{
     ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
@@ -211,6 +215,7 @@ pub use snapshot_delivery::{
     SnapshotDeliveryResponse, SnapshotDeliverySink, SnapshotHttpTransport, SnapshotRetrySleeper,
     SnapshotStreamMode, SystemSnapshotRetrySleeper, WebhookSnapshotSink, encode_snapshot_frame,
     snapshot_delivery_payload, subscribe_snapshot_delivery, subscribe_snapshot_frames,
+    subscribe_snapshot_frames_filtered,
 };
 pub use snapshot_hub::{
     SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,

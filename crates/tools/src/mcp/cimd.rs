@@ -319,14 +319,10 @@ pub fn publish_profile_document(
     FileCimdPublisher::new(&path).publish(document)
 }
 
-/// Automatically publish the self-hosted document matching `oauth` into the profile's
-/// `<profile>/oauth/client-metadata.json` when CIMD would be presented for a login. Returns
-/// `Ok(None)` when CIMD is disabled or the config pins a client identity/redirect that CIMD
-/// cannot present.
-pub fn publish_profile_document_for_config(
-    profile_root: &Path,
-    oauth: &OAuthConfig,
-) -> Result<Option<CimdPublishReceipt>, String> {
+/// Build the self-hosted document matching `oauth` for `profile_root`, without writing it.
+/// Returns `Ok(None)` when CIMD is disabled or the config pins a client identity/redirect that
+/// CIMD cannot present.
+pub fn profile_document_for_config(oauth: &OAuthConfig) -> Result<Option<CimdDocument>, String> {
     if oauth.cimd == Some(false) {
         return Ok(None);
     }
@@ -357,7 +353,21 @@ pub fn publish_profile_document_for_config(
         return Ok(None);
     }
     let document = CimdDocument::for_self_hosted(client_id, oauth)?;
-    publish_profile_document(profile_root, &document).map(Some)
+    Ok(Some(document))
+}
+
+/// Automatically publish the self-hosted document matching `oauth` into the profile's
+/// `<profile>/oauth/client-metadata.json` when CIMD would be presented for a login. Returns
+/// `Ok(None)` when CIMD is disabled or the config pins a client identity/redirect that CIMD
+/// cannot present.
+pub fn publish_profile_document_for_config(
+    profile_root: &Path,
+    oauth: &OAuthConfig,
+) -> Result<Option<CimdPublishReceipt>, String> {
+    match profile_document_for_config(oauth)? {
+        Some(document) => publish_profile_document(profile_root, &document).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Result of publishing one document.
