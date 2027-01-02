@@ -1859,6 +1859,94 @@ impl TranscribeAudio {
         (model, language, prompt)
     }
 
+    /// Transcribe one local audio path with default overrides (surfaces outside the tool call).
+    pub async fn transcribe_file(&self, raw_path: &str) -> Result<Value, String> {
+        self.transcribe(raw_path, None, None, None).await
+    }
+
+    /// Transcribe one audio path, falling back to the local STT command when the configured
+    /// provider fails (upstream `transcribe_audio` + `transcribe_audio_local_fallback`).
+    pub async fn transcribe_file_with_local_fallback(
+        &self,
+        raw_path: &str,
+    ) -> Result<String, String> {
+        let fallback = |error: String| async {
+            match self
+                .transcribe_local_command_fallback(Path::new(raw_path))
+                .await
+            {
+                Ok(transcript) => Ok(transcript.trim().to_owned()),
+                Err(_) => Err(error),
+            }
+        };
+        match self.transcribe(raw_path, None, None, None).await {
+            Ok(value) if value.get("success").and_then(Value::as_bool) == Some(true) => Ok(value
+                .get("transcript")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()),
+            Ok(value) => {
+                let error = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Transcription failed")
+                    .to_owned();
+                fallback(error).await
+            }
+            Err(error) => fallback(error).await,
+        }
+    }
+
+    /// Local STT command fallback used after a configured cloud/plugin provider failure
+    /// (upstream `transcribe_audio_local_fallback` without a bundled faster-whisper runtime).
+    async fn transcribe_local_command_fallback(&self, input_path: &Path) -> Result<String, String> {
+        let Some(template) = speech_command::local_stt_command_template(&self.profile) else {
+            return Err("No installed local STT backend is available.".to_owned());
+        };
+        if !input_path.is_file() {
+            return Err("No installed local STT backend is available.".to_owned());
+        }
+        let config = media::media_config(&self.profile).stt;
+        let temp =
+            tempfile::tempdir().map_err(|error| format!("local STT tempdir failed: {error}"))?;
+        let language_raw = {
+            let local = config.local.language.trim();
+            if !local.is_empty() {
+                Some(local)
+            } else {
+                let global = config.language.trim();
+                (!global.is_empty()).then_some(global)
+            }
+        };
+        let language = speech_command::normalize_local_stt_language(language_raw);
+        let model_raw = {
+            let local = config.local.model.trim();
+            (!local.is_empty()).then_some(local)
+        };
+        let model = speech_command::normalize_local_stt_model(model_raw);
+        let prepared = self
+            .audio_processor
+            .prepare_local_audio(
+                self.command_runner.as_ref(),
+                &self.profile,
+                input_path,
+                temp.path(),
+            )
+            .await?;
+        speech_command::transcribe_local_command(
+            self.command_runner.as_ref(),
+            &self.profile,
+            &template,
+            &prepared,
+            temp.path(),
+            &language,
+            &model,
+            &[],
+        )
+        .await
+    }
+
     pub fn available(profile: &Path) -> bool {
         let config = media::media_config(profile).stt;
         config.provider_configured
@@ -2038,6 +2126,31 @@ impl TranscribeAudio {
         if provider == "none" {
             return Err("No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe, configure xAI OAuth or set XAI_API_KEY for xAI Grok STT, set ELEVENLABS_API_KEY for ElevenLabs Scribe, or set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY for the OpenAI Whisper API.".to_owned());
         }
+        // iMessage/CAF voice notes are converted to WAV before any remote/command/plugin upload;
+        // local providers handle CAF natively (upstream `_transcribe_prepared_audio`).
+        let _caf_temp: Option<tempfile::TempDir>;
+        if extension == ".caf" && provider != "local" && provider != "local_command" {
+            let temp = tempfile::tempdir()
+                .map_err(|error| format!("CAF conversion tempdir failed: {error}"))?;
+            let converted = self
+                .audio_processor
+                .caf_to_wav(
+                    self.command_runner.as_ref(),
+                    &self.profile,
+                    &effective_path,
+                    temp.path(),
+                )
+                .await
+                .map_err(|_| speech_audio::CAF_CONVERSION_ERROR.to_owned())?;
+            effective_path = converted;
+            extension = ".wav".to_owned();
+            effective_len = std::fs::metadata(&effective_path)
+                .map(|entry| entry.len())
+                .unwrap_or(effective_len);
+            _caf_temp = Some(temp);
+        } else {
+            _caf_temp = None;
+        }
         let (model_override, language_override, prompt_override) = self
             .apply_pre_transcription_hook(
                 raw_path,
@@ -2084,11 +2197,20 @@ impl TranscribeAudio {
                 (!local.is_empty()).then_some(local)
             });
             let model = speech_command::normalize_local_stt_model(model_raw);
+            let prepared_input = self
+                .audio_processor
+                .prepare_local_audio(
+                    self.command_runner.as_ref(),
+                    &self.profile,
+                    &effective_path,
+                    temp.path(),
+                )
+                .await?;
             let transcript = speech_command::transcribe_local_command(
                 self.command_runner.as_ref(),
                 &self.profile,
                 &template,
-                &effective_path,
+                &prepared_input,
                 temp.path(),
                 &language,
                 &model,
@@ -2991,6 +3113,15 @@ impl TranscribeAudio {
         }
         extract_transcript_bytes(&body, "json")
     }
+}
+
+/// Transcribe one audio path for non-tool surfaces (gateway voice notes): the configured STT
+/// provider, then the local STT command fallback when the configured provider fails. Returns
+/// the trimmed transcript (possibly empty for silence) or the configured provider's failure text.
+pub async fn transcribe_audio_file(profile: &Path, file_path: &str) -> Result<String, String> {
+    TranscribeAudio::new(profile)
+        .transcribe_file_with_local_fallback(file_path)
+        .await
 }
 
 pub(crate) fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {

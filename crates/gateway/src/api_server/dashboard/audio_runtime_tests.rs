@@ -20,8 +20,32 @@ use serde_json::json;
 
 use super::{
     AudioRuntime, DefaultAudioRuntime, DefaultSpeakAudioDecoder, FfmpegSpeakDecodeRunner,
-    SpeakAudioDecodeRunner, SpeakAudioDecoder, SpeakPcm, stt_client_config, tts_client_config,
+    SpeakAudioDecodeRunner, SpeakAudioDecoder, SpeakPcm, resolve_voice_config, stt_client_config,
+    tts_client_config,
 };
+use hermes_tools::media_providers::{MediaProviderRegistry, TtsProvider, TtsRequest};
+
+struct FakePcmPluginTts;
+
+#[async_trait]
+impl TtsProvider for FakePcmPluginTts {
+    fn name(&self) -> &str {
+        "plugintts"
+    }
+    fn streams_pcm(&self) -> bool {
+        true
+    }
+    fn stream_sample_rate(&self) -> Option<u32> {
+        Some(22_050)
+    }
+    async fn synthesize(&self, _request: TtsRequest) -> Result<String, String> {
+        Err("sync path should not run".to_owned())
+    }
+    async fn stream_pcm(&self, request: TtsRequest) -> Result<Vec<Vec<u8>>, String> {
+        assert_eq!(request.format, "pcm");
+        Ok(vec![vec![4, 0], vec![5, 0]])
+    }
+}
 
 struct RecordingHttp {
     requests: Mutex<Vec<HttpStreamingRequest>>,
@@ -328,6 +352,28 @@ async fn default_runtime_streams_openai_and_managed_nous_with_injected_seams() {
 }
 
 #[tokio::test]
+async fn default_runtime_adapts_plugin_pcm_streaming_providers() {
+    let dir = hidden_manifest_dir();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "tts:\n  provider: plugintts\n",
+    )
+    .unwrap();
+    let registry = Arc::new(MediaProviderRegistry::new());
+    registry
+        .register_tts_provider(Arc::new(FakePcmPluginTts))
+        .unwrap();
+    let runtime = DefaultAudioRuntime::default().with_providers(registry);
+    let pcm = runtime
+        .synthesize_sentence(dir.path(), "Plugin sentence.")
+        .await
+        .unwrap();
+    assert_eq!(pcm.bytes, vec![4, 0, 5, 0]);
+    assert_eq!(pcm.sample_rate, 22_050);
+    assert_eq!(pcm.channels, 1);
+}
+
+#[tokio::test]
 async fn default_runtime_falls_back_to_sync_wav_decode_when_streaming_fails() {
     use axum::Router;
     use axum::body::Bytes;
@@ -457,6 +503,83 @@ async fn default_runtime_adapts_live_stt_sessions_with_resampling_and_partials()
     let output = session.finalize().await.unwrap();
     assert_eq!(output.transcript, "hello world");
     assert_eq!(output.provider.as_deref(), Some("openai"));
+}
+
+#[tokio::test]
+async fn voice_config_prelists_deepinfra_live_stt_tts_models_and_resolves_unpinned() {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+
+    let catalog = json!({
+        "data": [
+            {"id": "deepinfra/stt-a", "metadata": {"tags": ["stt"]}},
+            {"id": "deepinfra/stt-b", "metadata": {"tags": ["stt"]}},
+            {"id": "deepinfra/tts-a", "metadata": {"tags": ["tts"]}},
+            {"id": "deepinfra/tts-b", "metadata": {"tags": ["tts"]}},
+            {"id": "deepinfra/chat", "metadata": {"tags": ["chat"]}}
+        ]
+    });
+    let app = Router::new().fallback(
+        move |_method: axum::http::Method, _uri: axum::http::Uri, _body: Bytes| {
+            let catalog = catalog.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    catalog.to_string(),
+                )
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "stt:\n  provider: deepinfra\n  deepinfra:\n    base_url: http://{address}/v1\ntts:\n  provider: deepinfra\n  deepinfra:\n    base_url: http://{address}/v1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".env"), "DEEPINFRA_API_KEY=di-live-key\n").unwrap();
+
+    let config = resolve_voice_config(dir.path()).await.unwrap();
+    assert_eq!(config["stt"]["mode"], json!("direct"), "{config}");
+    assert_eq!(config["stt"]["model"], json!("deepinfra/stt-a"));
+    assert_eq!(
+        config["stt"]["models"],
+        json!(["deepinfra/stt-a", "deepinfra/stt-b"])
+    );
+    assert_eq!(config["tts"]["mode"], json!("direct"), "{config}");
+    assert_eq!(config["tts"]["model"], json!("deepinfra/tts-a"));
+    assert_eq!(
+        config["tts"]["models"],
+        json!(["deepinfra/tts-a", "deepinfra/tts-b"])
+    );
+
+    // A pinned model stays selected and stays first in the picker rows.
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "stt:\n  provider: deepinfra\n  deepinfra:\n    model: deepinfra/stt-b\n    base_url: http://{address}/v1\ntts:\n  provider: deepinfra\n  deepinfra:\n    model: pinned-tts\n    base_url: http://{address}/v1\n"
+        ),
+    )
+    .unwrap();
+    let config = resolve_voice_config(dir.path()).await.unwrap();
+    assert_eq!(config["stt"]["model"], json!("deepinfra/stt-b"));
+    assert_eq!(
+        config["stt"]["models"],
+        json!(["deepinfra/stt-b", "deepinfra/stt-a"])
+    );
+    assert_eq!(config["tts"]["model"], json!("pinned-tts"));
+    assert_eq!(
+        config["tts"]["models"],
+        json!(["pinned-tts", "deepinfra/tts-a", "deepinfra/tts-b"])
+    );
 }
 
 #[test]

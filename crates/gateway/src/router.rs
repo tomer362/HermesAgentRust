@@ -47,7 +47,7 @@ use crate::clarify::{
 };
 use crate::continuity::{LifecycleTracker, drain_requested};
 use crate::dead_targets::DeadTargetRegistry;
-use crate::inbound_context;
+use crate::inbound_transcription;
 use crate::messaging::outbound;
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
@@ -195,6 +195,7 @@ pub struct GatewayRouter {
     bot_loop: BotLoopGuard,
     owner_notices: Mutex<UnauthorizedOwnerNotifier>,
     dead_targets: Option<Arc<DeadTargetRegistry>>,
+    voice_transcriber: Arc<dyn inbound_transcription::VoiceTranscriber>,
 }
 
 /// `/name args` → (`/name` lower-cased without an `@bot` suffix, args).
@@ -336,7 +337,18 @@ impl GatewayRouter {
             bot_loop,
             owner_notices: Mutex::new(UnauthorizedOwnerNotifier::default()),
             dead_targets: None,
+            voice_transcriber: Arc::new(inbound_transcription::ToolsVoiceTranscriber),
         }
+    }
+
+    /// Inject the inbound voice-note transcription seam (tests/hosts override the shared tool).
+    #[must_use]
+    pub fn with_voice_transcriber(
+        mut self,
+        transcriber: Arc<dyn inbound_transcription::VoiceTranscriber>,
+    ) -> Self {
+        self.voice_transcriber = transcriber;
+        self
     }
 
     /// Attach the persistent dead-target registry so direct replies short-circuit known-dead
@@ -1975,7 +1987,26 @@ impl GatewayRouter {
                 timeout: approval_timeout_for_profile(&self.profile_root),
                 cancel: cancel.clone(),
             }));
-        let turn_text = inbound_context::prepare_inbound_text(event, source);
+        let (turn_text, transcripts) = inbound_transcription::enrich_inbound_text(
+            &self.profile_root,
+            &self.settings,
+            event,
+            source,
+            self.voice_transcriber.as_ref(),
+        )
+        .await;
+        if self.settings.stt_echo_transcripts && !source.is_bot {
+            for transcript in &transcripts {
+                self.send(
+                    platform,
+                    &source.chat_id,
+                    &inbound_transcription::transcript_echo_text(transcript),
+                    None,
+                    thread,
+                )
+                .await;
+            }
+        }
         let request = TurnRequest {
             platform: source.platform.clone(),
             session_id,

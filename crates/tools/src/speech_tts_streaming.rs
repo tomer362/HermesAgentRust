@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::media;
-use crate::media_providers;
+use crate::media_providers::{self, MediaProviderRegistry, TtsProvider, TtsRequest};
 use crate::speech_streaming::{StreamingFrame, StreamingRecv};
 use crate::speech_text;
 use crate::streaming_ws::{
@@ -1122,6 +1122,119 @@ pub async fn stream_xai_sentence(
     stream_xai_with_cap(profile, config, text, connector, STREAM_SENTENCE_BYTE_CAP).await
 }
 
+/// A plugin `TtsProvider` that opted into raw PCM streaming (`streams_pcm` +
+/// `stream_sample_rate`, upstream `speech/synthesis/plugins.py::_plugin_pcm_streaming_provider`).
+#[derive(Clone)]
+pub struct PluginPcmStreamer {
+    pub provider: Arc<dyn TtsProvider>,
+    pub sample_rate: u32,
+}
+
+fn streaming_requested_name(config: &TtsConfig, preferred: Option<&str>) -> String {
+    let pinned = config.streaming.provider.trim().to_ascii_lowercase();
+    if pinned == "auto" {
+        configured_provider(config)
+    } else if !pinned.is_empty() {
+        pinned
+    } else if let Some(preferred) = preferred.map(str::trim).filter(|value| !value.is_empty()) {
+        preferred.to_ascii_lowercase()
+    } else {
+        configured_provider(config)
+    }
+}
+
+/// Normalized provider name when a plugin may service it, else `None`: built-in names never
+/// reach the registry and a same-named `type: command` provider wins (config is more local).
+fn plugin_route_key(provider: &str, config: &TtsConfig) -> Option<String> {
+    let key = provider.trim().to_ascii_lowercase();
+    if key.is_empty()
+        || media_providers::BUILTIN_TTS_PROVIDERS.contains(&key.as_str())
+        || key == media_providers::NOUS_MANAGED_PROVIDER
+    {
+        return None;
+    }
+    if config
+        .providers
+        .get(&key)
+        .is_some_and(|entry| entry.is_command())
+    {
+        return None;
+    }
+    Some(key)
+}
+
+/// Resolve a plugin PCM streaming provider for the configured/pinned/preferred provider name.
+/// Returns `None` when the name is a built-in/command provider, the plugin is unavailable, it did
+/// not opt into `streams_pcm`, or its sample rate is missing/invalid (< 1 Hz) so callers fall back
+/// to per-sentence `synthesize` with the user's chosen voice.
+pub fn resolve_plugin_streaming_provider(
+    config: &TtsConfig,
+    preferred: Option<&str>,
+    registry: &MediaProviderRegistry,
+) -> Option<PluginPcmStreamer> {
+    let name = streaming_requested_name(config, preferred);
+    let key = plugin_route_key(&name, config)?;
+    let provider = registry.tts(&key)?;
+    if !provider.is_available() || !provider.streams_pcm() {
+        return None;
+    }
+    let sample_rate = provider.stream_sample_rate().filter(|rate| *rate >= 1)?;
+    Some(PluginPcmStreamer {
+        provider,
+        sample_rate,
+    })
+}
+
+/// Stream one sentence from a plugin PCM provider, applying the shared per-sentence byte cap.
+pub async fn stream_plugin_sentence(
+    config: &TtsConfig,
+    streamer: &PluginPcmStreamer,
+    text: &str,
+) -> Result<StreamedAudio, String> {
+    let chunks = streamer
+        .provider
+        .stream_pcm(TtsRequest {
+            text: text.to_owned(),
+            output_path: std::path::PathBuf::new(),
+            voice: None,
+            model: None,
+            speed: Some(config.speed),
+            format: "pcm".to_owned(),
+            instructions: None,
+        })
+        .await?;
+    Ok(StreamedAudio {
+        provider: streamer.provider.name().trim().to_ascii_lowercase(),
+        sample_rate: streamer.sample_rate,
+        channels: 1,
+        chunks: cap_stream_chunks(chunks, STREAM_SENTENCE_BYTE_CAP),
+    })
+}
+
+/// Resolve a plugin PCM streamer for `config` using the registry (no-op when no matching plugin).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_sentence_with_registry(
+    profile: &Path,
+    config: &TtsConfig,
+    preferred: Option<&str>,
+    text: &str,
+    http: &dyn StreamingTtsHttp,
+    websocket: &dyn StreamingTtsWebSocketConnector,
+    gateway: &dyn media_providers::ManagedGateway,
+    registry: &MediaProviderRegistry,
+) -> Result<Option<StreamedAudio>, String> {
+    if let Some(audio) =
+        stream_sentence_with_gateway(profile, config, preferred, text, http, websocket, gateway)
+            .await?
+    {
+        return Ok(Some(audio));
+    }
+    let Some(streamer) = resolve_plugin_streaming_provider(config, preferred, registry) else {
+        return Ok(None);
+    };
+    Ok(Some(stream_plugin_sentence(config, &streamer, text).await?))
+}
+
 /// Resolve the active streaming provider and synthesize one sentence through its wire.
 /// Returns `Ok(None)` when no streamer matches (caller keeps the sync per-sentence path).
 pub async fn stream_sentence(
@@ -1781,5 +1894,160 @@ mod tests {
         assert_eq!(request.url, "http://env-gateway.test/v1/audio/speech");
         assert_eq!(request.headers["Authorization"], "Bearer env-token");
         assert_eq!(request.body["model"], "gpt-4o-mini-tts");
+    }
+
+    struct FakePluginTts {
+        name: String,
+        available: bool,
+        streams_pcm: bool,
+        sample_rate: Option<u32>,
+        chunks: Vec<Vec<u8>>,
+        seen: Mutex<Vec<TtsRequest>>,
+    }
+
+    #[async_trait]
+    impl TtsProvider for FakePluginTts {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn streams_pcm(&self) -> bool {
+            self.streams_pcm
+        }
+        fn stream_sample_rate(&self) -> Option<u32> {
+            self.sample_rate
+        }
+        async fn synthesize(&self, _request: TtsRequest) -> Result<String, String> {
+            Err("sync path should not run".to_owned())
+        }
+        async fn stream_pcm(&self, request: TtsRequest) -> Result<Vec<Vec<u8>>, String> {
+            self.seen.lock().unwrap().push(request);
+            Ok(self.chunks.clone())
+        }
+    }
+
+    fn plugin_tts(name: &str, sample_rate: Option<u32>) -> Arc<FakePluginTts> {
+        Arc::new(FakePluginTts {
+            name: name.to_owned(),
+            available: true,
+            streams_pcm: true,
+            sample_rate,
+            chunks: vec![vec![1, 0], vec![2, 0]],
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn plugin_pcm_streaming_adapts_registry_provider_with_cap_and_fallback_rules() {
+        let dir = profile_with_env("");
+        let registry = MediaProviderRegistry::new();
+        let plugin = plugin_tts("pluginvoice", Some(16_000));
+        registry
+            .register_tts_provider(Arc::clone(&plugin) as Arc<dyn TtsProvider>)
+            .unwrap();
+
+        let mut config = TtsConfig::default();
+        config.provider = "pluginvoice".to_owned();
+        let http = FakeHttp::responding(HttpStreamingResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            chunks: vec![vec![9, 0]],
+        });
+        let connector = FakeConnector::new(Vec::new());
+        let audio = stream_sentence_with_registry(
+            dir.path(),
+            &config,
+            None,
+            "Hello plugin.",
+            &http,
+            &connector,
+            &media_providers::NoManagedGateway,
+            &registry,
+        )
+        .await
+        .unwrap()
+        .expect("plugin streamer resolved");
+        assert_eq!(audio.provider, "pluginvoice");
+        assert_eq!(audio.sample_rate, 16_000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.chunks, vec![vec![1, 0], vec![2, 0]]);
+        assert!(http.requests.lock().unwrap().is_empty());
+        {
+            let seen = plugin.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].text, "Hello plugin.");
+            assert_eq!(seen[0].format, "pcm");
+            assert_eq!(seen[0].speed, Some(1.0));
+        }
+
+        // A same-named command provider wins over the plugin (config is more local).
+        let mut command_config = config.clone();
+        command_config.providers.insert(
+            "pluginvoice".to_owned(),
+            hermes_config::media::CommandProviderConfig {
+                command: "fake {text}".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(resolve_plugin_streaming_provider(&command_config, None, &registry).is_none());
+
+        // Invalid / missing sample rate or streams_pcm=false keeps per-sentence synthesis.
+        for (streams_pcm, rate) in [(true, None), (true, Some(0)), (false, Some(16_000))] {
+            let bad = Arc::new(FakePluginTts {
+                name: "badplugin".to_owned(),
+                available: true,
+                streams_pcm,
+                sample_rate: rate,
+                chunks: vec![],
+                seen: Mutex::new(Vec::new()),
+            });
+            let bad_registry = MediaProviderRegistry::new();
+            bad_registry
+                .register_tts_provider(bad as Arc<dyn TtsProvider>)
+                .unwrap();
+            let mut bad_config = TtsConfig::default();
+            bad_config.provider = "badplugin".to_owned();
+            assert!(resolve_plugin_streaming_provider(&bad_config, None, &bad_registry).is_none());
+            let none = stream_sentence_with_registry(
+                dir.path(),
+                &bad_config,
+                None,
+                "hi",
+                &http,
+                &connector,
+                &media_providers::NoManagedGateway,
+                &bad_registry,
+            )
+            .await
+            .unwrap();
+            assert!(none.is_none());
+        }
+
+        // Per-sentence byte cap truncates runaway plugin streams.
+        let big = Arc::new(FakePluginTts {
+            name: "bigplugin".to_owned(),
+            available: true,
+            streams_pcm: true,
+            sample_rate: Some(24_000),
+            chunks: vec![vec![0; STREAM_SENTENCE_BYTE_CAP], vec![1; 4]],
+            seen: Mutex::new(Vec::new()),
+        });
+        let big_registry = MediaProviderRegistry::new();
+        big_registry
+            .register_tts_provider(big as Arc<dyn TtsProvider>)
+            .unwrap();
+        let mut big_config = TtsConfig::default();
+        big_config.provider = "bigplugin".to_owned();
+        let audio = stream_plugin_sentence(
+            &big_config,
+            &resolve_plugin_streaming_provider(&big_config, None, &big_registry).unwrap(),
+            "runaway",
+        )
+        .await
+        .unwrap();
+        assert_eq!(audio.chunks.len(), 1);
+        assert_eq!(audio.chunks[0].len(), STREAM_SENTENCE_BYTE_CAP);
     }
 }

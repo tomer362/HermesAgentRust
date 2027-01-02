@@ -566,11 +566,17 @@ class Speaker:
     name = "hostspeaker"
     def __init__(self):
         self.voice_compatible = True
+        self.streams_pcm = True
+        self.stream_sample_rate = 24000
 
     def synthesize(self, text, output_path, **kwargs):
         with open(output_path, "w", encoding="utf-8") as handle:
             handle.write(f"{text}|{kwargs.get('format')}|{kwargs.get('voice')}")
         return output_path
+
+    def stream(self, text, **kwargs):
+        yield f"{text}:{kwargs.get('format')}:{kwargs.get('voice')}".encode("utf-8")
+        yield b"\x01\x00"
 
 class Listener:
     name = "hostlistener"
@@ -699,6 +705,18 @@ def register(ctx):
         .unwrap();
     assert_eq!(returned, output.to_string_lossy());
     assert_eq!(fs::read_to_string(&output).unwrap(), "hello|mp3|alto");
+    assert!(speaker.streams_pcm());
+    assert_eq!(speaker.stream_sample_rate(), Some(24_000));
+    let chunks = speaker
+        .stream_pcm(TtsRequest {
+            text: "hello".to_owned(),
+            voice: Some("alto".to_owned()),
+            format: "pcm".to_owned(),
+            ..TtsRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(chunks, vec![b"hello:pcm:alto".to_vec(), vec![1, 0]]);
 
     let listener = registry.stt("hostlistener").unwrap();
     let transcript = listener

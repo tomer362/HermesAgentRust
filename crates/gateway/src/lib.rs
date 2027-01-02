@@ -27,6 +27,7 @@ pub mod email;
 pub mod google_chat;
 pub mod hosted_room;
 pub mod inbound_context;
+pub mod inbound_transcription;
 pub mod irc;
 pub mod kanban_dispatch;
 pub mod kanban_notify;

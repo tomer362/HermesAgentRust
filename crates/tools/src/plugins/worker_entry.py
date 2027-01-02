@@ -2080,6 +2080,28 @@ class HostRuntime:
         target = getattr(provider, method, None)
         if not callable(target):
             raise PluginHostError(f"provider {name!r} has no callable method {method!r}")
+        if method == "stream":
+            # Plugin PCM streaming yields raw bytes chunks over the JSON protocol as base64,
+            # bounded by the host's 16 MiB per-sentence cap (upstream `streaming.py::_capped`).
+            try:
+                value = _await_if_needed(target(*args, **kwargs))
+                if isinstance(value, (str, bytes, bytearray, dict)) or not hasattr(value, "__iter__"):
+                    return _json_safe(value)
+                chunks: List[str] = []
+                total = 0
+                for chunk in value:
+                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                        raise PluginHostError("TTS stream yielded a non-bytes chunk")
+                    data = bytes(chunk)
+                    total += len(data)
+                    if total > 16 * 1024 * 1024:
+                        raise PluginHostError("TTS stream exceeded the 16 MiB per-sentence cap")
+                    chunks.append(base64.b64encode(data).decode("ascii"))
+                return {"chunks": chunks}
+            except BaseException as exc:  # noqa: BLE001 - plugin code is untrusted
+                raise PluginHostError(
+                    f"Provider method failed: {type(exc).__name__}: {_bound(str(exc))}"
+                ) from exc
         try:
             value = _await_if_needed(target(*args, **kwargs))
         except BaseException as exc:  # noqa: BLE001 - plugin code is untrusted

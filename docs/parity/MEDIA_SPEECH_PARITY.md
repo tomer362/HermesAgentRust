@@ -112,7 +112,17 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   providers (command/plugin paths keep original bytes). `FfmpegSttAudioProcessor::split_audio`
   runs ffmpeg `silencedetect` and places cuts at silence midpoints inside the upstream
   `min(60s, target/4)` lookback (`parse_silence_midpoints` / `cut_points`), falling back to the
-  duration-target `-segment_time` path when no silence is detected.
+  duration-target `-segment_time` path when no silence is detected. CAF voice notes convert to
+  WAV before remote/command/plugin uploads through `SttAudioProcessor::caf_to_wav` (`ffmpeg` then
+  `afconvert` fallback, `HERMES_AFCONVERT_BINARY` override) while local providers handle CAF
+  natively; local command runs normalize non-WAV/AIFF/AIF inputs to WAV through
+  `SttAudioProcessor::prepare_local_audio` (`ffmpeg`). `TranscribeAudio::transcribe_file_with_local_fallback`
+  and `speech::transcribe_audio_file` expose the configured-provider-plus-local-command fallback
+  for non-tool surfaces, and the gateway router auto-transcribes inbound voice notes through
+  `inbound_transcription.rs` (`is_stt_audio_attachment` rules, path/content dedupe, transcript /
+  empty-transcript / failure / disabled notes, `GatewaySettings.stt_enabled` /
+  `stt_echo_transcripts` parsing and `🎙️ "..."` echo) with an injectable `VoiceTranscriber` seam
+  whose default drives the shared tool.
 - **DeepInfra live catalog + streaming transcription seam** (`deepinfra_catalog.rs`,
   `speech_streaming.rs`, `speech.rs`, `crates/config/src/media.rs`): one cached (300s TTL,
   60s negative cache, API-key fingerprint) `GET {base}/models?filter=true&sort_by=hermes`
@@ -290,6 +300,27 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `tts.streaming.{min_len,provider}`, `tts.openai.{consent_attestation,language,pcm_sample_rate}`,
   `tts.elevenlabs.streaming_model_id` and `tts.xai.{optimize_streaming_latency,sample_rate,
   bit_rate,text_normalization,streaming_url}`; OpenAI/xAI sync bodies forward the new extras.
+- **Dashboard speech pickers + DeepInfra live voice-config rows** (`speech_schema.rs`,
+  `audio_admin.rs`): `/api/config/schema` now exposes select options for `tts.provider` and
+  `stt.provider` (built-in rows plus command-type providers from `tts.providers`/`stt.providers`,
+  enabled media plugin manifests and the active provider) and static `stt.*.model` /
+  `stt.openai.streaming_model` catalogs matching the upstream dashboard schema. `voice-config`
+  queries the shared `deepinfra_catalog` for active DeepInfra STT/TTS selections (honoring
+  `DEEPINFRA_BASE_URL`), resolves an unpinned model to the first live catalog id like upstream
+  `_deepinfra_model`, and returns `models` picker rows (pinned/configured model first, then live
+  ids, deduped) for client-direct speech surfaces; tests cover live rows, pinned selection and
+  schema merges.
+- **Plugin PCM streaming TTS adaptation** (`media_providers.rs`, `plugins/media_bridge.rs`,
+  `plugins/worker_entry.py`, `speech_tts_streaming.rs`, `audio_admin.rs`): `TtsProvider` gained
+  `streams_pcm` / `stream_sample_rate` / `stream_pcm`; the plugin bridge reads the descriptor
+  attributes, validates a finite rate >= 1 Hz, invokes the worker `stream` method, and the worker
+  materializes yielded byte iterables into bounded base64 chunks (16 MiB cap). The streamer
+  registry resolves `PluginPcmStreamer` under the upstream pin/auto/configured-provider rules
+  (never replacing a built-in or same-named command provider, invalid/missing rate falls back to
+  per-sentence synthesis) through `resolve_plugin_streaming_provider`,
+  `stream_plugin_sentence` and `stream_sentence_with_registry`; dashboard
+  `DefaultAudioRuntime` now consults an injectable media provider registry before the sync
+  fallback. Tests cover the plugin worker bridge, cap/fallback rules and dashboard runtime.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
   `crates/tools/tests/media_tools.rs` (40 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
   image wires and local result caching, Krea URL caching, transcription command normalize/.silk/
@@ -313,8 +344,8 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `speech_tts_streaming.rs`, `deepinfra_catalog.rs`,
   `video_output.rs`, `speech_command.rs`, `speech_delivery.rs`, `speech_local.rs`,
   `speech_tags.rs`, `video_xai.rs`,
-  `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
-  and `post_setup.rs`.
+  `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`,
+  `speech_schema.rs`, `inbound_transcription.rs` and `post_setup.rs`.
 - **Bundled WebSocket transport + managed streaming route + dashboard audio runtime**
   (`streaming_ws.rs`, `speech_tts_streaming.rs`, `speech_streaming.rs`, `audio_admin.rs`):
   `BlockingWebSocket` runs each `tokio-tungstenite` connection on an owned worker thread with
@@ -387,18 +418,27 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   gateway seam); the default dashboard `speak-stream` runtime now prefers streaming TTS and
   falls back to sync TTS with WAV decoding or the injectable `ffmpeg` decode runner (the
   binary itself is not bundled, so hosts without `ffmpeg` still answer `fallback` for non-WAV
-  providers). Plugin-declared PCM streaming providers are not adapted into the Rust streamer
-  registry.
+  providers). Plugin-declared PCM streaming providers are adapted through the
+  `TtsProvider::streams_pcm`/`stream_sample_rate`/`stream_pcm` seam and
+  `stream_sentence_with_registry`, with the Python plugin worker materializing the byte
+  generator into bounded base64 chunks (not incremental frames) and the dashboard default
+  runtime using an injectable (empty by default) `MediaProviderRegistry` until hosts register
+  plugin providers; plugin streaming reads only top-level `tts.speed` (no top-level voice/model
+  picker fields in `TtsConfig`).
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
-  provides the local runtime seam), gateway voice-note integration, `pilk`-bundled `.silk`
-  decoding (only the env-command seam is wired) and CAF-to-WAV conversion remain unported.
-  Streaming transcription provider wire state machines/resampler and injectable
-  `StreamingConnector`/`StreamingConnection` seams are ported with the bundled
-  `TungsteniteStreamingConnector`, and the dashboard default runtime opens live STT sessions
-  for built-in wires when `stt.streaming` is enabled (partial forwarding, input-rate
-  resampling and off-runtime finalize); plugin streaming sessions are not adapted and
-  `voice-config` resolves DeepInfra STT/TTS models from the pinned config rather than
-  pre-listing live picker rows.
+  provides the local runtime seam) and `pilk`-bundled `.silk` decoding (only the env-command seam
+  is wired) remain unported. CAF voice notes convert to WAV before remote/command/plugin uploads
+  (`ffmpeg` then `afconvert`, local providers skip) and local commands normalize non-WAV/AIFF
+  inputs through `ffmpeg`; gateway inbound voice notes are auto-transcribed through the injectable
+  `VoiceTranscriber` seam with content dedupe, transcript/empty/failure/disabled notes,
+  `stt.enabled` / `stt.echo_transcripts` gates and the `🎙️ "..."` echo (no busy-follow-up
+  handoff/pending-echo caching beyond the turn path). Streaming transcription provider wire
+  state machines/resampler and injectable `StreamingConnector`/`StreamingConnection` seams are
+  ported with the bundled `TungsteniteStreamingConnector`, and the dashboard default runtime
+  opens live STT sessions for built-in wires when `stt.streaming` is enabled (partial forwarding,
+  input-rate resampling and off-runtime finalize); plugin streaming sessions are not adapted and
+  `voice-config` resolves DeepInfra STT/TTS models from the live catalog with `models` picker rows
+  (still no live DeepInfra rows in the static `/api/config/schema` selects).
   Cloud silence trimming and silence-aware segment cuts are ported; DeepInfra STT/TTS model
   catalogs query the live `stt`/`tts` tags (list surfaces still resolve synchronously at call
   time rather than pre-listing picker rows).

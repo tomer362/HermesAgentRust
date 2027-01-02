@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -30,13 +31,13 @@ use super::{audit, json_error, redact::redact_text, scope, ws};
 use hermes_config::env_file;
 use hermes_config::media::MediaConfig;
 use hermes_tools::media::media_config;
-use hermes_tools::media_providers::{EnvManagedGateway, ManagedGateway};
+use hermes_tools::media_providers::{EnvManagedGateway, ManagedGateway, MediaProviderRegistry};
 use hermes_tools::speech_streaming::{
     INPUT_RATE, Resampler, StreamingConnector, TungsteniteStreamingConnector,
 };
 use hermes_tools::speech_tts_streaming::{
     ReqwestStreamingTtsHttp, StreamingTtsHttp, StreamingTtsWebSocketConnector,
-    TungsteniteStreamingTtsWebSocketConnector, stream_sentence_with_gateway,
+    TungsteniteStreamingTtsWebSocketConnector, stream_sentence_with_registry,
 };
 
 const MAX_TRANSCRIPTION_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -286,6 +287,7 @@ pub(super) struct DefaultAudioRuntime {
     managed_gateway: Arc<dyn ManagedGateway>,
     decoder: Arc<dyn SpeakAudioDecoder>,
     streaming_connector: Arc<dyn StreamingConnector>,
+    providers: Arc<MediaProviderRegistry>,
 }
 
 impl Default for DefaultAudioRuntime {
@@ -296,6 +298,7 @@ impl Default for DefaultAudioRuntime {
             managed_gateway: Arc::new(EnvManagedGateway),
             decoder: Arc::new(DefaultSpeakAudioDecoder::default()),
             streaming_connector: Arc::new(TungsteniteStreamingConnector::default()),
+            providers: Arc::new(MediaProviderRegistry::new()),
         }
     }
 }
@@ -316,7 +319,15 @@ impl DefaultAudioRuntime {
             managed_gateway,
             decoder,
             streaming_connector,
+            providers: Arc::new(MediaProviderRegistry::new()),
         }
+    }
+
+    /// Inject media plugin providers (plugin PCM streaming adaptation) for tests/hosts.
+    #[cfg(test)]
+    pub(super) fn with_providers(mut self, providers: Arc<MediaProviderRegistry>) -> Self {
+        self.providers = providers;
+        self
     }
 }
 
@@ -697,7 +708,7 @@ impl AudioRuntime for DefaultAudioRuntime {
         text: &str,
     ) -> Result<SpeakPcm, SpeakError> {
         let config = media_config(profile).tts;
-        if let Ok(Some(audio)) = stream_sentence_with_gateway(
+        if let Ok(Some(audio)) = stream_sentence_with_registry(
             profile,
             &config,
             None,
@@ -705,6 +716,7 @@ impl AudioRuntime for DefaultAudioRuntime {
             self.tts_http.as_ref(),
             self.tts_websocket.as_ref(),
             self.managed_gateway.as_ref(),
+            self.providers.as_ref(),
         )
         .await
         {
@@ -866,7 +878,77 @@ fn managed_openai_audio_route(profile: &Path, section: &str) -> Result<(String, 
     Ok((route.v1_origin(), route.user_token))
 }
 
+fn deepinfra_base_url(configured: &str, env: &BTreeMap<String, String>) -> String {
+    if !configured.trim().is_empty() {
+        return configured.trim().trim_end_matches('/').to_owned();
+    }
+    let env_base = env_value(env, "DEEPINFRA_BASE_URL");
+    if env_base.is_empty() {
+        hermes_tools::deepinfra_catalog::DEFAULT_BASE_URL.to_owned()
+    } else {
+        env_base.trim_end_matches('/').to_owned()
+    }
+}
+
+fn deepinfra_picker_models(configured: &str, live_models: &[String]) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    for candidate in std::iter::once(configured).chain(live_models.iter().map(String::as_str)) {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !models.iter().any(|model| model == trimmed) {
+            models.push(trimmed.to_owned());
+        }
+    }
+    models
+}
+
+/// Live DeepInfra `stt`/`tts` catalog rows for the active provider; empty for other providers,
+/// missing credentials, or an unreachable catalog (negative-cached by the shared helper).
+async fn deepinfra_audio_models(
+    media: &MediaConfig,
+    env: &BTreeMap<String, String>,
+    tag: &str,
+) -> Vec<String> {
+    let (provider, use_gateway, enabled, base_configured) = if tag == "stt" {
+        (
+            media.stt.provider.as_str(),
+            media.stt.use_gateway,
+            media.stt.enabled,
+            media.stt.deepinfra.base_url.as_str(),
+        )
+    } else {
+        (
+            media.tts.provider.as_str(),
+            media.tts.use_gateway,
+            true,
+            media.tts.deepinfra.base_url.as_str(),
+        )
+    };
+    if !enabled {
+        return Vec::new();
+    }
+    let selection = hermes_tools::media_providers::selection_name(provider, use_gateway);
+    if selection.as_deref() != Some("deepinfra") {
+        return Vec::new();
+    }
+    let key = env_value(env, "DEEPINFRA_API_KEY");
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let base = deepinfra_base_url(base_configured, env);
+    hermes_tools::deepinfra_catalog::model_ids(&base, Some(&key), tag, Duration::from_secs(5)).await
+}
+
+#[cfg(test)]
 fn stt_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
+    stt_client_config_with_models(profile, media, env, &[])
+}
+
+fn stt_client_config_with_models(
+    profile: &Path,
+    media: &MediaConfig,
+    env: &BTreeMap<String, String>,
+    live_models: &[String],
+) -> Value {
     let stt = &media.stt;
     if !stt.enabled {
         return relay("stt disabled");
@@ -1038,29 +1120,41 @@ fn stt_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String,
             let key = env_value(env, "DEEPINFRA_API_KEY");
             if key.is_empty() {
                 relay("no credentials")
-            } else if stt.deepinfra.model.trim().is_empty() {
-                relay("no deepinfra stt model")
             } else {
-                let base = if stt.deepinfra.base_url.trim().is_empty() {
-                    "https://api.deepinfra.com/v1/openai".to_owned()
+                let base = deepinfra_base_url(&stt.deepinfra.base_url, env);
+                let configured = stt.deepinfra.model.trim();
+                let models = deepinfra_picker_models(configured, live_models);
+                let model = if !configured.is_empty() {
+                    configured.to_owned()
                 } else {
-                    stt.deepinfra.base_url.trim().to_owned()
+                    models.first().cloned().unwrap_or_default()
                 };
-                direct(
-                    "openai-multipart",
-                    "deepinfra",
-                    &base,
-                    &key,
-                    &stt.deepinfra.model,
-                    extra,
-                )
+                if model.is_empty() {
+                    relay("no deepinfra stt model")
+                } else {
+                    let mut extra = extra;
+                    if let Some(object) = extra.as_object_mut() {
+                        object.insert("models".to_owned(), json!(models));
+                    }
+                    direct("openai-multipart", "deepinfra", &base, &key, &model, extra)
+                }
             }
         }
         _ => relay("provider has no client wire"),
     }
 }
 
+#[cfg(test)]
 fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
+    tts_client_config_with_models(profile, media, env, &[])
+}
+
+fn tts_client_config_with_models(
+    profile: &Path,
+    media: &MediaConfig,
+    env: &BTreeMap<String, String>,
+    live_models: &[String],
+) -> Value {
     let tts = &media.tts;
     let managed = managed_audio_selection(&tts.provider, tts.use_gateway);
     let provider = if managed {
@@ -1180,24 +1274,28 @@ fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String,
             if key.is_empty() {
                 return relay("no credentials");
             }
-            if tts.deepinfra.model.trim().is_empty() {
+            let base = deepinfra_base_url(&tts.deepinfra.base_url, env);
+            let configured = tts.deepinfra.model.trim();
+            let models = deepinfra_picker_models(configured, live_models);
+            let model = if !configured.is_empty() {
+                configured.to_owned()
+            } else {
+                models.first().cloned().unwrap_or_default()
+            };
+            if model.is_empty() {
                 return relay("no deepinfra tts model");
             }
-            let base = if tts.deepinfra.base_url.trim().is_empty() {
-                "https://api.deepinfra.com/v1/openai".to_owned()
-            } else {
-                tts.deepinfra.base_url.trim().to_owned()
-            };
             direct(
                 "openai-speech",
                 "deepinfra",
                 &base,
                 &key,
-                &tts.deepinfra.model,
+                &model,
                 json!({
                     "voice": if tts.deepinfra.voice_id.trim().is_empty() { "af_bella" } else { tts.deepinfra.voice_id.as_str() },
                     "speed": Value::Null,
                     "min_len": min_len,
+                    "models": models,
                 }),
             )
         }
@@ -1212,6 +1310,40 @@ fn resolve_profile_query(
     scope::resolve_query(state, query, true)
 }
 
+async fn resolve_voice_config(root: &Path) -> Result<Value, String> {
+    let blocking_root = root.to_path_buf();
+    let (env, media, streaming, client_direct) = tokio::task::spawn_blocking(move || {
+        let env = profile_env_map(&blocking_root);
+        let raw = hermes_config::profile_config::read_config(&blocking_root).unwrap_or_default();
+        let media = MediaConfig::parse(&raw).unwrap_or_default();
+        let streaming = hermes_tools::speech_streaming::streaming_available(&blocking_root);
+        let client_direct = client_direct_enabled(&blocking_root);
+        (env, media, streaming, client_direct)
+    })
+    .await
+    .map_err(|_| "Client voice-config resolution failed".to_owned())?;
+    if !client_direct {
+        let reason = "voice.client_direct disabled";
+        let mut stt = relay_value(reason);
+        stt["streaming"] = json!(streaming);
+        return Ok(json!({
+            "ok": true,
+            "stt": stt,
+            "tts": relay_value(reason),
+        }));
+    }
+    let (stt_live, tts_live) = tokio::join!(
+        deepinfra_audio_models(&media, &env, "stt"),
+        deepinfra_audio_models(&media, &env, "tts")
+    );
+    let mut stt = stt_client_config_with_models(root, &media, &env, &stt_live);
+    if let Some(object) = stt.as_object_mut() {
+        object.insert("streaming".to_owned(), json!(streaming));
+    }
+    let tts = tts_client_config_with_models(root, &media, &env, &tts_live);
+    Ok(json!({"ok": true, "stt": stt, "tts": tts}))
+}
+
 /// `GET /api/audio/voice-config`.
 pub(super) async fn get_voice_config(
     State(state): State<GatewayState>,
@@ -1221,32 +1353,7 @@ pub(super) async fn get_voice_config(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let root = resolved.root.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let env = profile_env_map(&root);
-        let raw = hermes_config::profile_config::read_config(&root).unwrap_or_default();
-        let media = MediaConfig::parse(&raw).unwrap_or_default();
-        let streaming = hermes_tools::speech_streaming::streaming_available(&root);
-        if !client_direct_enabled(&root) {
-            let reason = "voice.client_direct disabled";
-            let mut stt = relay_value(reason);
-            stt["streaming"] = json!(streaming);
-            return json!({
-                "ok": true,
-                "stt": stt,
-                "tts": relay_value(reason),
-            });
-        }
-        let stt = stt_client_config(&root, &media, &env);
-        let mut stt = stt;
-        if let Some(object) = stt.as_object_mut() {
-            object.insert("streaming".to_owned(), json!(streaming));
-        }
-        let tts = tts_client_config(&root, &media, &env);
-        json!({"ok": true, "stt": stt, "tts": tts})
-    })
-    .await;
-    match result {
+    match resolve_voice_config(&resolved.root).await {
         Ok(value) => Json(value).into_response(),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,

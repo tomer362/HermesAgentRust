@@ -18,6 +18,8 @@ use async_trait::async_trait;
 
 pub const SILK_COMMAND_ENV: &str = "HERMES_SILK_CONVERT_COMMAND";
 pub const SILK_UNSUPPORTED_ERROR: &str = "Unsupported format: .silk. Install the optional 'pilk' dependency to enable WeChat voice transcription.";
+pub const CAF_CONVERSION_ERROR: &str = "CAF audio could not be converted to WAV.";
+pub const LOCAL_NATIVE_AUDIO_FORMATS: [&str; 3] = [".wav", ".aiff", ".aif"];
 
 /// Cloud pre-upload silence-trim defaults (`speech/transcription/audio.py`).
 pub const CLOUD_TRIM_THRESHOLD_DB_DEFAULT: i64 = -40;
@@ -199,6 +201,30 @@ pub trait SttAudioProcessor: Send + Sync {
     ) -> Option<PathBuf> {
         None
     }
+
+    /// Convert an iMessage/CAF voice note to WAV before a remote provider upload. The default
+    /// implementation refuses conversion; the production processor tries `ffmpeg` then `afconvert`.
+    async fn caf_to_wav(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &Path,
+        _input: &Path,
+        _output_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        Err(CAF_CONVERSION_ERROR.to_owned())
+    }
+
+    /// Normalize audio for local CLI STT when needed: WAV/AIFF inputs pass through unchanged,
+    /// every other container is converted to WAV through `ffmpeg`. The default passes through.
+    async fn prepare_local_audio(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &Path,
+        input: &Path,
+        _output_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        Ok(input.to_path_buf())
+    }
 }
 
 /// Production processor backed by `ffmpeg`/`ffprobe` (overridable with
@@ -265,6 +291,13 @@ async fn run_tool(
 impl FfmpegSttAudioProcessor {
     fn ffmpeg(profile: &Path) -> String {
         find_binary(profile, "HERMES_FFMPEG_BINARY", "ffmpeg")
+    }
+
+    fn afconvert(profile: &Path) -> String {
+        if let Some(configured) = media::profile_env(profile, "HERMES_AFCONVERT_BINARY") {
+            return configured;
+        }
+        "afconvert".to_owned()
     }
 
     fn ffprobe(profile: &Path) -> String {
@@ -563,6 +596,136 @@ impl SttAudioProcessor for FfmpegSttAudioProcessor {
             return None;
         }
         Some(trimmed_path)
+    }
+
+    async fn caf_to_wav(
+        &self,
+        runner: &dyn CommandRunner,
+        profile: &Path,
+        input: &Path,
+        output_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(output_dir)
+            .map_err(|error| format!("Failed to convert CAF audio for transcription: {error}"))?;
+        let stem = input
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("audio");
+        let output_path = output_dir.join(format!("{stem}.wav"));
+        let candidates = [
+            (
+                format!(
+                    "{} -y -i {{input_path}} {{output_path}}",
+                    Self::ffmpeg(profile)
+                ),
+                "ffmpeg CAF to WAV",
+            ),
+            (
+                format!(
+                    "{} {{input_path}} {{output_path}} -d LEI16 -f WAVE",
+                    Self::afconvert(profile)
+                ),
+                "afconvert CAF to WAV",
+            ),
+        ];
+        let mut errors = Vec::new();
+        for (template, label) in candidates {
+            let _ = std::fs::remove_file(&output_path);
+            let command = render_command_template(
+                &template,
+                &placeholder_map(&[
+                    ("input_path", input.display().to_string()),
+                    ("output_path", output_path.display().to_string()),
+                ]),
+                None,
+            )?;
+            match run_tool_output(runner, profile, &command, Duration::from_secs(300), label).await
+            {
+                Ok(_) => {
+                    let metadata = std::fs::metadata(&output_path).map_err(|_| {
+                        "Failed to convert CAF audio for transcription: converter produced no WAV file"
+                            .to_owned()
+                    })?;
+                    if metadata.len() == 0 {
+                        return Err(
+                            "Failed to convert CAF audio for transcription: converter produced an empty WAV file"
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(output_path);
+                }
+                Err(error) => errors.push(format!("{label}: {error}")),
+            }
+        }
+        Err(format!(
+            "Failed to convert CAF audio for transcription: {}",
+            errors.join("; ")
+        ))
+    }
+
+    async fn prepare_local_audio(
+        &self,
+        runner: &dyn CommandRunner,
+        profile: &Path,
+        input: &Path,
+        output_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let extension = input
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| format!(".{}", value.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if LOCAL_NATIVE_AUDIO_FORMATS.contains(&extension.as_str()) {
+            return Ok(input.to_path_buf());
+        }
+        std::fs::create_dir_all(output_dir)
+            .map_err(|error| format!("Failed to convert audio for local STT: {error}"))?;
+        let stem = input
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("audio");
+        let output_path = output_dir.join(format!("{stem}.wav"));
+        let template = format!(
+            "{} -y -i {{input_path}} {{output_path}}",
+            Self::ffmpeg(profile)
+        );
+        let command = render_command_template(
+            &template,
+            &placeholder_map(&[
+                ("input_path", input.display().to_string()),
+                ("output_path", output_path.display().to_string()),
+            ]),
+            None,
+        )?;
+        run_tool(
+            runner,
+            profile,
+            &command,
+            Duration::from_secs(300),
+            "ffmpeg local STT conversion",
+        )
+        .await
+        .map_err(|error| {
+            if error.ends_with("was not found") {
+                "Local STT fallback requires ffmpeg for non-WAV inputs, but ffmpeg was not found"
+                    .to_owned()
+            } else if error.ends_with("timed out") {
+                "Audio conversion for local STT timed out".to_owned()
+            } else {
+                format!("Failed to convert audio for local STT: {error}")
+            }
+        })?;
+        let metadata = std::fs::metadata(&output_path).map_err(|_| {
+            "Failed to convert audio for local STT: ffmpeg produced no output file".to_owned()
+        })?;
+        if metadata.len() == 0 {
+            return Err(
+                "Failed to convert audio for local STT: ffmpeg produced an empty file".to_owned(),
+            );
+        }
+        Ok(output_path)
     }
 }
 
@@ -897,6 +1060,132 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&converted).unwrap(), b"RIFF");
+    }
+
+    #[tokio::test]
+    async fn caf_to_wav_tries_ffmpeg_then_afconvert_and_reports_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("voice.caf");
+        std::fs::write(&input, b"caff").unwrap();
+        let out_dir = temp.path().join("work");
+
+        // ffmpeg succeeds without touching afconvert.
+        let runner = FakeRunner::new(|command| {
+            assert!(command.starts_with("ffmpeg"), "{command}");
+            let output = command
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_matches('\'')
+                .to_owned();
+            std::fs::write(output, b"RIFF-wav").unwrap();
+            Ok(CommandOutput::default())
+        });
+        let processor = FfmpegSttAudioProcessor;
+        let converted = processor
+            .caf_to_wav(&runner, temp.path(), &input, &out_dir)
+            .await
+            .unwrap();
+        assert_eq!(converted.file_name().unwrap(), "voice.wav");
+        assert_eq!(std::fs::read(&converted).unwrap(), b"RIFF-wav");
+        assert_eq!(runner.commands.lock().unwrap().len(), 1);
+
+        // ffmpeg fails -> afconvert fallback writes the WAV.
+        let runner = FakeRunner::new(|command| {
+            if command.starts_with("ffmpeg") {
+                return Err(CommandError::Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: "decoder error".to_owned(),
+                });
+            }
+            assert!(command.starts_with("afconvert"), "{command}");
+            assert!(command.contains("-d LEI16"), "{command}");
+            let output = command
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .trim_matches('\'')
+                .to_owned();
+            std::fs::write(output, b"RIFF-afconvert").unwrap();
+            Ok(CommandOutput::default())
+        });
+        let converted = processor
+            .caf_to_wav(&runner, temp.path(), &input, &out_dir)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&converted).unwrap(), b"RIFF-afconvert");
+        assert_eq!(runner.commands.lock().unwrap().len(), 2);
+
+        // Both fail -> detailed error (callers map to the upstream CAF guidance copy).
+        let runner = FakeRunner::new(|command| {
+            Err(CommandError::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!("{command} failed"),
+            })
+        });
+        let error = processor
+            .caf_to_wav(&runner, temp.path(), &input, &out_dir)
+            .await
+            .unwrap_err();
+        assert!(error.contains("ffmpeg CAF to WAV"), "{error}");
+        assert!(error.contains("afconvert CAF to WAV"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn prepare_local_audio_passes_native_and_converts_other_containers() {
+        let temp = tempfile::tempdir().unwrap();
+        let out_dir = temp.path().join("local");
+        let processor = FfmpegSttAudioProcessor;
+        let runner = FakeRunner::new(|command| {
+            assert!(command.starts_with("ffmpeg"), "{command}");
+            let output = command
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_matches('\'')
+                .to_owned();
+            std::fs::write(output, b"RIFF-wav").unwrap();
+            Ok(CommandOutput::default())
+        });
+
+        for native in ["clip.wav", "clip.aiff", "clip.AIF"] {
+            let input = temp.path().join(native);
+            std::fs::write(&input, b"native").unwrap();
+            let prepared = processor
+                .prepare_local_audio(&runner, temp.path(), &input, &out_dir)
+                .await
+                .unwrap();
+            assert_eq!(prepared, input);
+        }
+        assert!(runner.commands.lock().unwrap().is_empty());
+
+        let input = temp.path().join("clip.webm");
+        std::fs::write(&input, b"webm").unwrap();
+        let prepared = processor
+            .prepare_local_audio(&runner, temp.path(), &input, &out_dir)
+            .await
+            .unwrap();
+        assert_eq!(prepared.file_name().unwrap(), "clip.wav");
+        assert_eq!(std::fs::read(&prepared).unwrap(), b"RIFF-wav");
+
+        // Missing ffmpeg surfaces the upstream local STT copy.
+        let missing = FakeRunner::new(|_| {
+            Err(CommandError::Exit {
+                code: 127,
+                stdout: String::new(),
+                stderr: "ffmpeg: not found".to_owned(),
+            })
+        });
+        let error = processor
+            .prepare_local_audio(&missing, temp.path(), &input, &out_dir)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("Local STT fallback requires ffmpeg for non-WAV inputs"),
+            "{error}"
+        );
     }
 
     #[test]
