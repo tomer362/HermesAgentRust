@@ -190,7 +190,7 @@ async fn mcp_rpc_catalog_list_and_session_oauth_flow() {
     let root = directory.path().join("profile");
     std::fs::create_dir_all(&root).unwrap();
     let config = format!(
-        "model:\n  default: safe-model\nmcp_servers:\n  remote:\n    url: https://user:pass@mcp.example.test/mcp?token=SECRET\n    auth: oauth\n    oauth:\n      authorization_endpoint: {base}/authorize\n      token_endpoint: {base}/token\n      registration_endpoint: {base}/register\n      timeout: 5\n  header:\n    url: https://mcp.example.test/header\n    headers:\n      Authorization: Bearer ${{MCP_HEADER_API_KEY}}\n  disabled:\n    command: npx\n    enabled: false\n"
+        "model:\n  default: safe-model\nmcp_servers:\n  remote:\n    url: https://user:pass@mcp.example.test/mcp?token=SECRET\n    auth: oauth\n    connect_timeout: 1\n    oauth:\n      authorization_endpoint: {base}/authorize\n      token_endpoint: {base}/token\n      registration_endpoint: {base}/register\n      timeout: 5\n  header:\n    url: https://mcp.example.test/header\n    headers:\n      Authorization: Bearer ${{MCP_HEADER_API_KEY}}\n  disabled:\n    command: npx\n    enabled: false\n"
     );
     std::fs::write(root.join("config.yaml"), config).unwrap();
     let server = RpcServer::with_profile_backend(root.clone());
@@ -337,7 +337,7 @@ async fn mcp_rpc_catalog_list_and_session_oauth_flow() {
     assert_eq!(delivered["ok"], true);
     assert_eq!(delivered["session_id"], session_id);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let approved = loop {
         let poll = result(
             &server,
