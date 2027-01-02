@@ -390,6 +390,11 @@ fn connection_options(
         ))),
         ..ClientOptions::default()
     };
+    if server.response_cache {
+        options.response_cache = Some(Arc::new(super::response_cache::MemoryResponseCache::new(
+            super::response_cache::ResponseCacheConfig::default(),
+        )));
+    }
     if server.sampling.enabled {
         options.sampling = Some(Arc::new(SessionSamplingHandler::new(
             name.to_owned(),

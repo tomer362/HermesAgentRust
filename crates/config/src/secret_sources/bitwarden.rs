@@ -20,6 +20,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::bws_install::{BwsInstaller, find_binary_for_profile};
 use super::cache::{
     CachedFetch, DiskCache, SecretCache, current_cache_path, entry_from_payload, remove_cache_file,
     write_cache_bytes,
@@ -433,15 +434,22 @@ pub fn find_binary(binary_path: &str) -> Option<PathBuf> {
     find_on_path("bws")
 }
 
+/// One project row from `bws project list`, safe metadata only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BwsProject {
+    pub id: String,
+    pub name: String,
+}
+
 /// Validate a machine-account access token with `bws project list` through the injectable runner.
-/// Returns the number of visible projects; error text never contains the token or raw stderr.
-pub fn verify_access_token(
+/// Returns the visible projects (metadata only); error text never contains the token or raw stderr.
+pub fn list_projects(
     runner: Arc<dyn CommandRunner>,
     binary: &Path,
     access_token: &str,
     server_url: &str,
     source_env: &BTreeMap<String, String>,
-) -> Result<usize, String> {
+) -> Result<Vec<BwsProject>, String> {
     let token = access_token.trim();
     if token.is_empty() {
         return Err("access token is empty".to_owned());
@@ -487,19 +495,56 @@ pub fn verify_access_token(
     let text = output.stdout_lossy();
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let parsed: Value = serde_json::from_str(trimmed)
         .map_err(|_| "bws returned non-JSON project output".to_owned())?;
-    Ok(parsed.as_array().map_or(0, Vec::len))
+    let Some(items) = parsed.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let id = object.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some(BwsProject {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            })
+        })
+        .collect())
 }
 
-/// Injectable seams for deterministic tests (executable runner, binary resolution, retry sleep).
+/// Validate a machine-account access token with `bws project list` through the injectable runner.
+/// Returns the number of visible projects; error text never contains the token or raw stderr.
+pub fn verify_access_token(
+    runner: Arc<dyn CommandRunner>,
+    binary: &Path,
+    access_token: &str,
+    server_url: &str,
+    source_env: &BTreeMap<String, String>,
+) -> Result<usize, String> {
+    list_projects(runner, binary, access_token, server_url, source_env)
+        .map(|projects| projects.len())
+}
+
+/// Injectable seams for deterministic tests (executable runner, binary resolution, retry sleep,
+/// pinned installer).
 pub struct BitwardenSource {
     runner: Arc<dyn CommandRunner>,
     binary: Option<PathBuf>,
     sleeper: Arc<dyn Fn(Duration) + Send + Sync>,
     cache: Mutex<SecretCache>,
+    installer: Arc<BwsInstaller>,
 }
 
 impl Default for BitwardenSource {
@@ -524,6 +569,7 @@ impl BitwardenSource {
             binary: None,
             sleeper: Arc::new(std::thread::sleep),
             cache: Mutex::new(SecretCache::new("bws_cache.json")),
+            installer: Arc::new(BwsInstaller::default_system()),
         }
     }
 
@@ -538,7 +584,14 @@ impl BitwardenSource {
             binary,
             sleeper,
             cache: Mutex::new(SecretCache::new("bws_cache.json")),
+            installer: Arc::new(BwsInstaller::default_system()),
         }
+    }
+
+    /// Inject the pinned `bws` installer seam (tests / custom downloaders).
+    pub fn with_installer(mut self, installer: Arc<BwsInstaller>) -> Self {
+        self.installer = installer;
+        self
     }
 
     pub fn clear_caches(&self, home_path: &Path) {
@@ -549,7 +602,7 @@ impl BitwardenSource {
         remove_cache_file(home_path, ENCRYPTED_CACHE_BASENAME);
     }
 
-    fn binary_path(&self, cfg: &Value) -> Option<PathBuf> {
+    fn binary_path(&self, cfg: &Value, home_path: &Path) -> Option<PathBuf> {
         if let Some(binary) = &self.binary {
             return Some(binary.clone());
         }
@@ -558,7 +611,7 @@ impl BitwardenSource {
             .and_then(|map| map.get("binary_path"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        find_binary(pinned)
+        find_binary_for_profile(home_path, pinned)
     }
 
     fn run_list(
@@ -776,7 +829,32 @@ impl BitwardenSource {
                 return result;
             }
         }
-        let Some(binary) = self.binary_path(cfg) else {
+        let binary = match self.binary_path(cfg, &ctx.home_path) {
+            Some(binary) => Some(binary),
+            None => {
+                let auto_install = cfg
+                    .as_object()
+                    .and_then(|map| map.get("auto_install"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if auto_install {
+                    match self.installer.install(&ctx.home_path, false) {
+                        Ok(installed) => Some(installed.path),
+                        Err(error) => {
+                            return result.fail(
+                                format!(
+                                    "bws binary not available — auto-install failed ({error}) and `bws` is not on PATH.  Install manually from https://github.com/bitwarden/sdk-sm/releases or re-run `hermes secrets bitwarden setup`."
+                                ),
+                                ErrorKind::BinaryMissing,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(binary) = binary else {
             return result.fail(
                 "bws binary not available and auto-install is disabled.  Run `hermes secrets bitwarden setup` to install.",
                 ErrorKind::BinaryMissing,
@@ -933,9 +1011,11 @@ impl SecretSource for BitwardenSource {
         if let Err(error) = validate_server_url(server) {
             messages.push(error);
         }
-        if self.binary_path(cfg).is_none() {
-            messages
-                .push("bws binary not found on PATH (install `bws` or configure setup)".to_owned());
+        if self.binary_path(cfg, &ctx.home_path).is_none() {
+            messages.push(
+                "bws binary not found on PATH or in the profile tool store (install `bws` or configure setup)"
+                    .to_owned(),
+            );
         }
         messages
     }
@@ -1315,6 +1395,94 @@ mod tests {
         let denied = auth.fetch(&cfg, &FetchContext::new(home.path(), env, 1100.0));
         assert_eq!(denied.error_kind, Some(ErrorKind::AuthFailed));
         assert!(denied.secrets.is_empty());
+    }
+
+    #[test]
+    fn auto_install_failure_is_safe_and_managed_binary_is_discovered() {
+        use super::super::bws_install::{
+            BwsArchiveExtractor, BwsDownloader, artifact_for_current_platform, managed_binary_path,
+        };
+
+        struct FailingDownloader;
+        impl BwsDownloader for FailingDownloader {
+            fn download(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+                Err("offline".to_owned())
+            }
+        }
+        struct UnusedExtractor;
+        impl BwsArchiveExtractor for UnusedExtractor {
+            fn extract_binary(
+                &self,
+                _archive: &[u8],
+                _binary_name: &str,
+                _max_bytes: usize,
+            ) -> Result<Vec<u8>, String> {
+                Err("unused".to_owned())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source =
+            BitwardenSource::with_seams(FakeRunner::new(Vec::new()), None, Arc::new(|_| {}))
+                .with_installer(Arc::new(BwsInstaller::new(
+                    Arc::new(FailingDownloader),
+                    Arc::new(UnusedExtractor),
+                    FakeRunner::new(Vec::new()),
+                )));
+        let project = "12345678-1234-1234-1234-123456789abc";
+        let env = BTreeMap::from([("BWS_ACCESS_TOKEN".to_owned(), "0.token".to_owned())]);
+        let ctx = FetchContext::new(temp.path(), env.clone(), 1.0);
+        let failed = source.fetch(
+            &json!({
+                "enabled": true,
+                "project_id": project,
+                "binary_path": "/nonexistent/bws",
+                "auto_install": true
+            }),
+            &ctx,
+        );
+        assert_eq!(failed.error_kind, Some(ErrorKind::BinaryMissing));
+        let message = failed.error.unwrap();
+        assert!(message.contains("auto-install failed"), "{message}");
+        assert!(message.contains("offline"), "{message}");
+
+        let disabled = source.fetch(
+            &json!({
+                "enabled": true,
+                "project_id": project,
+                "binary_path": "/nonexistent/bws",
+                "auto_install": false
+            }),
+            &ctx,
+        );
+        assert_eq!(disabled.error_kind, Some(ErrorKind::BinaryMissing));
+        assert!(disabled.error.unwrap().contains("auto-install is disabled"));
+
+        // A warm managed install is discovered without PATH and returned as provenance.
+        let artifact = artifact_for_current_platform().unwrap();
+        let managed = managed_binary_path(temp.path(), artifact);
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            find_binary_for_profile(temp.path(), ""),
+            Some(managed.clone())
+        );
+        let runner = FakeRunner::new(vec![output(
+            0,
+            r#"[{"key":"MANAGED_KEY","value":"managed-value"}]"#,
+            "",
+        )]);
+        let source = BitwardenSource::with_seams(runner, None, Arc::new(|_| {}));
+        let result = source.fetch(
+            &json!({"enabled": true, "project_id": project, "cache_ttl_seconds": 0}),
+            &FetchContext::new(temp.path(), env, 2.0),
+        );
+        assert!(result.ok(), "{:?}", result.error);
+        assert_eq!(result.binary_path, Some(managed));
+        assert_eq!(
+            result.secrets.get("MANAGED_KEY").map(String::as_str),
+            Some("managed-value")
+        );
     }
 
     #[test]

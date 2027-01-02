@@ -26,6 +26,7 @@ use super::catalog::{
     CatalogEntry, build_server_config, default_tools_filter, get_entry, get_entry_in,
     inline_env_value,
 };
+use super::catalog_install::{CatalogInstallSeam, SystemCatalogInstallSeam, git_install_entry};
 use super::config::OAuthConfig;
 use super::content::sanitize_error;
 use super::manage;
@@ -231,6 +232,7 @@ impl ConnectorFlowStarter for BackgroundConnectorFlows {
 pub struct RealMcpConnector {
     probe: Arc<dyn ConnectorProbe>,
     flows: Arc<dyn ConnectorFlowStarter>,
+    installer: Arc<dyn CatalogInstallSeam>,
     catalog_root: Option<std::path::PathBuf>,
 }
 
@@ -239,6 +241,7 @@ impl Default for RealMcpConnector {
         Self {
             probe: Arc::new(SystemConnectorProbe),
             flows: Arc::new(BackgroundConnectorFlows),
+            installer: Arc::new(SystemCatalogInstallSeam),
             catalog_root: None,
         }
     }
@@ -256,6 +259,7 @@ impl RealMcpConnector {
         Self {
             probe,
             flows,
+            installer: Arc::new(SystemCatalogInstallSeam),
             catalog_root: None,
         }
     }
@@ -264,6 +268,12 @@ impl RealMcpConnector {
     /// `HERMES_OPTIONAL_MCPS` / checkout directory.
     pub fn with_catalog_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.catalog_root = Some(root.into());
+        self
+    }
+
+    /// Inject the git/bootstrap/fs seam used by catalog entries with a git install block.
+    pub fn with_install_seam(mut self, installer: Arc<dyn CatalogInstallSeam>) -> Self {
+        self.installer = installer;
         self
     }
 
@@ -357,8 +367,9 @@ fn build_card_install_config(
     entry: &CatalogEntry,
     values: &BTreeMap<String, String>,
     prior_tools: Option<&Value>,
+    install_dir: Option<&Path>,
 ) -> Result<Value, String> {
-    let mut config = build_server_config(entry, None).map_err(|error| error.to_string())?;
+    let mut config = build_server_config(entry, install_dir).map_err(|error| error.to_string())?;
     for spec in &entry.auth.env {
         if spec.secret {
             continue;
@@ -475,12 +486,14 @@ impl McpConnectorRuntime for RealMcpConnector {
         let entry = self
             .catalog_entry(name)
             .ok_or_else(|| format!("catalog entry '{name}' is no longer available"))?;
-        if entry.install.is_some() {
-            return Err(format!(
-                "catalog entry '{}' requires a git bootstrap install, which is not supported in this port",
-                entry.name
-            ));
-        }
+        let install_dir = if entry.install.is_some() {
+            Some(
+                git_install_entry(profile, &entry, self.installer.as_ref())
+                    .map_err(|error| redact_probe_error(&error.message, env))?,
+            )
+        } else {
+            None
+        };
         let configured = manage::configured_servers(profile);
         let prior_tools = configured
             .get(&entry.name)
@@ -489,7 +502,13 @@ impl McpConnectorRuntime for RealMcpConnector {
             let resolved = resolve_catalog_env(profile, &entry, env)?;
             (resolved.values, resolved.secrets)
         };
-        let config = build_card_install_config(profile, &entry, &values, prior_tools)?;
+        let config = build_card_install_config(
+            profile,
+            &entry,
+            &values,
+            prior_tools,
+            install_dir.as_deref(),
+        )?;
         let server_url = config
             .get("url")
             .and_then(Value::as_str)
@@ -715,7 +734,8 @@ mod tests {
         values.insert("DEMO_LABEL".to_owned(), "inline-label".to_owned());
         values.insert("DEMO_TOKEN".to_owned(), "sk-secret".to_owned());
         let prior = json!({"include": ["only-this"], "defer": true});
-        let config = build_card_install_config(profile, &entry, &values, Some(&prior)).unwrap();
+        let config =
+            build_card_install_config(profile, &entry, &values, Some(&prior), None).unwrap();
         assert_eq!(config["enabled"], json!(true));
         assert_eq!(config["tools"], json!({"include": ["only-this"]}));
         // Non-secret values inline inside args? Here values only referenced by auth env, so the
@@ -724,13 +744,14 @@ mod tests {
 
         let prior_exclude = json!({"exclude": ["dangerous"]});
         let config =
-            build_card_install_config(profile, &entry, &values, Some(&prior_exclude)).unwrap();
+            build_card_install_config(profile, &entry, &values, Some(&prior_exclude), None)
+                .unwrap();
         assert_eq!(config["tools"], json!({"exclude": ["dangerous"]}));
-        let config = build_card_install_config(profile, &entry, &values, None).unwrap();
+        let config = build_card_install_config(profile, &entry, &values, None, None).unwrap();
         assert_eq!(config["tools"], json!({"include": ["echo"]}));
         let prior_empty = json!({"include": []});
         let config =
-            build_card_install_config(profile, &entry, &values, Some(&prior_empty)).unwrap();
+            build_card_install_config(profile, &entry, &values, Some(&prior_empty), None).unwrap();
         assert_eq!(config["tools"], json!({"include": []}));
     }
 
@@ -977,7 +998,7 @@ tools:
         let secrets = resolve_catalog_env(profile, &entry, &values)
             .unwrap()
             .secrets;
-        let config = build_card_install_config(profile, &entry, &values, None).unwrap();
+        let config = build_card_install_config(profile, &entry, &values, None, None).unwrap();
         let approval = CardInstallApproval {
             config: config.clone(),
             secrets,
@@ -1098,7 +1119,7 @@ tools:
         let secrets = resolve_catalog_env(profile, &entry, &values)
             .unwrap()
             .secrets;
-        let config = build_card_install_config(profile, &entry, &values, None).unwrap();
+        let config = build_card_install_config(profile, &entry, &values, None, None).unwrap();
         let probe = FakeProbe {
             calls: Arc::default(),
             fail: None,
@@ -1122,5 +1143,168 @@ tools:
         assert!(config_text.contains("mcp_servers"), "{config_text}");
         assert!(!config_text.contains("sk-secret"), "{config_text}");
         assert!(config_text.contains("command: npx"), "{config_text}");
+    }
+
+    #[derive(Default)]
+    struct FakeGitSeam {
+        git: Option<String>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CatalogInstallSeam for FakeGitSeam {
+        fn resolve_git(&self) -> Option<std::path::PathBuf> {
+            self.git.clone().map(std::path::PathBuf::from)
+        }
+
+        fn run_git(
+            &self,
+            _git: &Path,
+            args: &[String],
+        ) -> Result<crate::mcp::catalog_install::CommandOutcome, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            if args.first().is_some_and(|arg| arg == "clone") {
+                let dest = std::path::PathBuf::from(args.last().unwrap());
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(dest.join("checkout.txt"), "cloned").unwrap();
+            }
+            Ok(crate::mcp::catalog_install::CommandOutcome {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_bootstrap(
+            &self,
+            cwd: &Path,
+            command: &str,
+        ) -> Result<crate::mcp::catalog_install::CommandOutcome, String> {
+            std::fs::write(cwd.join("bootstrap.txt"), command).unwrap();
+            Ok(crate::mcp::catalog_install::CommandOutcome {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn real_install_git_bootstrap_expands_install_dir_and_replaces_existing_clone() {
+        let catalog = tempfile::tempdir().unwrap();
+        let gitdemo = catalog.path().join("gitdemo");
+        std::fs::create_dir_all(&gitdemo).unwrap();
+        std::fs::write(
+            gitdemo.join("manifest.yaml"),
+            r#"manifest_version: 1
+name: gitdemo
+description: Git backed MCP
+transport:
+  type: stdio
+  command: "${INSTALL_DIR}/run"
+  args: ["--root", "${INSTALL_DIR}"]
+auth:
+  type: none
+tools:
+  default_enabled: ["echo"]
+install:
+  type: git
+  url: https://example.test/repo.git
+  ref: main
+  bootstrap:
+    - "echo setup"
+"#,
+        )
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        write_config(profile.path(), "model:\n  default: safe\n");
+        let probe = Arc::new(FakeProbe {
+            calls: Arc::default(),
+            fail: None,
+        });
+        let seam = Arc::new(FakeGitSeam {
+            git: Some("/usr/bin/git".to_owned()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let connector = RealMcpConnector::with_parts(
+            probe.clone(),
+            Arc::new(FakeFlows {
+                starts: AtomicUsize::default(),
+                handler: Mutex::new(None),
+            }),
+        )
+        .with_catalog_root(catalog.path())
+        .with_install_seam(seam.clone());
+
+        let outcome = connector
+            .install(profile.path(), "gitdemo", &BTreeMap::new())
+            .unwrap();
+        let ConnectorOutcome::Connected {
+            detail,
+            tools,
+            discovery_error,
+        } = outcome
+        else {
+            panic!("expected connected outcome");
+        };
+        assert_eq!(detail, "installed");
+        assert_eq!(tools.len(), 1);
+        assert!(discovery_error.is_none());
+        let install_dir = profile.path().join("mcp-installs").join("gitdemo");
+        assert_eq!(
+            std::fs::read_to_string(install_dir.join("bootstrap.txt")).unwrap(),
+            "echo setup"
+        );
+        let saved = crate::mcp::manage::configured_servers(profile.path());
+        let entry = saved.get("gitdemo").unwrap();
+        assert_eq!(
+            entry["command"],
+            json!(install_dir.join("run").to_string_lossy())
+        );
+        assert_eq!(
+            entry["args"],
+            json!(["--root", install_dir.to_string_lossy().into_owned()])
+        );
+        assert!(!entry.to_string().contains("${INSTALL_DIR}"));
+        let probed = probe.calls.lock().unwrap().clone();
+        assert_eq!(probed[0]["entry"]["command"], entry["command"]);
+        let first_calls = seam.calls.lock().unwrap().clone();
+        assert_eq!(first_calls.len(), 1);
+        assert!(first_calls[0].contains(&"--branch".to_owned()));
+
+        // Reinstall is fresh: a stale file in the checkout directory disappears.
+        std::fs::write(install_dir.join("stale.txt"), "old").unwrap();
+        connector
+            .install(profile.path(), "gitdemo", &BTreeMap::new())
+            .unwrap();
+        assert!(!install_dir.join("stale.txt").exists());
+        assert_eq!(seam.calls.lock().unwrap().len(), 2);
+
+        // Missing git fails before any config/env write and keeps the secret redaction boundary.
+        let missing = RealMcpConnector::with_parts(
+            Arc::new(FakeProbe {
+                calls: Arc::default(),
+                fail: None,
+            }),
+            Arc::new(FakeFlows {
+                starts: AtomicUsize::default(),
+                handler: Mutex::new(None),
+            }),
+        )
+        .with_catalog_root(catalog.path())
+        .with_install_seam(Arc::new(FakeGitSeam::default()));
+        let other_profile = tempfile::tempdir().unwrap();
+        write_config(other_profile.path(), "model:\n  default: safe\n");
+        let error = missing
+            .install(other_profile.path(), "gitdemo", &BTreeMap::new())
+            .unwrap_err();
+        assert!(error.contains("git is required"), "{error}");
+        assert!(
+            !std::fs::read_to_string(other_profile.path().join("config.yaml"))
+                .unwrap()
+                .contains("gitdemo")
+        );
+        assert!(!other_profile.path().join(".env").exists());
     }
 }

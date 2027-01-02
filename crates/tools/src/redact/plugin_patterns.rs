@@ -9,25 +9,51 @@
 //! applied manually.
 
 use std::borrow::Cow;
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use regex::Regex;
 
 use super::provider_tokens;
 
+/// Host-owned fallback matcher for plugin regexes using Python-only constructs the Rust `regex`
+/// crate cannot compile (backreferences, non-trailing lookaround, atomic groups). The default is
+/// unset: such patterns are rejected exactly as before. Broadcasting hosts/tests can inject a
+/// bounded matcher (or a Python-side bridge) through [`set_plugin_redaction_fallback`].
+pub trait PluginPatternFallbackMatcher: Send + Sync {
+    /// Return non-overlapping `(start, end)` byte spans for `pattern` in `text`. Invalid spans
+    /// are ignored by the masker.
+    fn find_spans(&self, pattern: &str, text: &str) -> Vec<(usize, usize)>;
+}
+
+enum CompiledPattern {
+    Regex {
+        base: Regex,
+        lookahead: Option<(bool, Regex)>,
+        suppress_after_underscore: bool,
+        suppress_after_hyphen: bool,
+    },
+    Fallback,
+}
+
 struct RegisteredPattern {
     source: String,
     original: String,
-    base: Regex,
-    lookahead: Option<(bool, Regex)>,
-    suppress_after_underscore: bool,
-    suppress_after_hyphen: bool,
     prefix: String,
+    compiled: CompiledPattern,
 }
 
 static PATTERNS: LazyLock<RwLock<Vec<RegisteredPattern>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 static REGISTRATION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static FALLBACK_MATCHER: LazyLock<RwLock<Option<Arc<dyn PluginPatternFallbackMatcher>>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Install or clear the host-owned fallback matcher for unsupported plugin regex constructs.
+pub fn set_plugin_redaction_fallback(matcher: Option<Arc<dyn PluginPatternFallbackMatcher>>) {
+    *FALLBACK_MATCHER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = matcher;
+}
 
 fn strip_comments(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
@@ -219,6 +245,49 @@ fn is_builtin_pattern(pattern: &str) -> bool {
     provider_tokens::TOKEN.as_str().contains(pattern)
 }
 
+/// Python-only regex constructs Rust's `regex` crate rejects (outside character classes).
+fn has_python_only_construct(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                if let Some(next) = bytes.get(index + 1)
+                    && !in_class
+                    && next.is_ascii_digit()
+                    && *next != b'0'
+                {
+                    return true;
+                }
+                index += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => {
+                let rest = &bytes[index..];
+                if rest.starts_with(b"(?<=")
+                    || rest.starts_with(b"(?<!")
+                    || rest.starts_with(b"(?=")
+                    || rest.starts_with(b"(?!")
+                    || rest.starts_with(b"(?>")
+                    || rest.starts_with(b"(?(")
+                {
+                    return true;
+                }
+            }
+            b'*' | b'+' | b'?' if !in_class && bytes.get(index + 1) == Some(&b'+') => {
+                // Possessive quantifiers are accepted by Python 3.11+ but not Rust regex.
+                return true;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 fn mask_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
     if chars.len() < 18 {
@@ -242,23 +311,41 @@ fn compile_pattern(source: &str, raw: &str, prefix: String) -> Option<Registered
     if extract_literal_prefix(&base_text).chars().count() < 2 {
         return None;
     }
-    let base = Regex::new(&base_text).ok()?;
-    let lookahead = match lookahead_text {
-        Some((positive, inner)) => Some((positive, Regex::new(&inner).ok()?)),
-        None => None,
-    };
-    let (suppress_after_underscore, suppress_after_hyphen) = match last_char_class(&cleaned) {
-        Some(class) => (class_admits(&class, '_'), class_admits(&class, '-')),
-        None => (true, true),
+    let parsed = Regex::new(&base_text).ok().and_then(|base| {
+        let lookahead = match lookahead_text {
+            Some((positive, inner)) => Some((positive, Regex::new(&inner).ok()?)),
+            None => None,
+        };
+        let (suppress_after_underscore, suppress_after_hyphen) = match last_char_class(&cleaned) {
+            Some(class) => (class_admits(&class, '_'), class_admits(&class, '-')),
+            None => (true, true),
+        };
+        Some(CompiledPattern::Regex {
+            base,
+            lookahead,
+            suppress_after_underscore,
+            suppress_after_hyphen,
+        })
+    });
+    let compiled = match parsed {
+        Some(compiled) => compiled,
+        None => {
+            let fallback_available = FALLBACK_MATCHER
+                .read()
+                .map(|fallback| fallback.is_some())
+                .unwrap_or(false);
+            if fallback_available && has_python_only_construct(&cleaned) {
+                CompiledPattern::Fallback
+            } else {
+                return None;
+            }
+        }
     };
     Some(RegisteredPattern {
         source: source.to_owned(),
         original: cleaned,
-        base,
-        lookahead,
-        suppress_after_underscore,
-        suppress_after_hyphen,
         prefix,
+        compiled,
     })
 }
 
@@ -321,11 +408,27 @@ pub fn reset_plugin_redaction_patterns() {
         .clear();
 }
 
-type PatternSnapshot = Vec<(Regex, bool, bool, Option<(bool, Regex)>, String)>;
+enum PatternSnapshot {
+    Regex {
+        base: Regex,
+        suppress_underscore: bool,
+        suppress_hyphen: bool,
+        lookahead: Option<(bool, Regex)>,
+        prefix: String,
+    },
+    Fallback {
+        original: String,
+        prefix: String,
+    },
+}
 
 /// Mask plugin-registered patterns in text. Returns `None` when no pattern matched.
 pub fn mask(text: &str, file_read: bool) -> Option<String> {
-    let snapshot: PatternSnapshot = {
+    let fallback = FALLBACK_MATCHER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let snapshot: Vec<PatternSnapshot> = {
         let registry = PATTERNS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -334,63 +437,112 @@ pub fn mask(text: &str, file_read: bool) -> Option<String> {
         }
         registry
             .iter()
-            .map(|pattern| {
-                (
-                    Regex::new(pattern.base.as_str()).expect("valid base regex"),
-                    pattern.suppress_after_underscore,
-                    pattern.suppress_after_hyphen,
-                    pattern.lookahead.as_ref().map(|(positive, regex)| {
+            .filter_map(|pattern| match &pattern.compiled {
+                CompiledPattern::Regex {
+                    base,
+                    lookahead,
+                    suppress_after_underscore,
+                    suppress_after_hyphen,
+                } => Some(PatternSnapshot::Regex {
+                    base: Regex::new(base.as_str()).expect("valid base regex"),
+                    suppress_underscore: *suppress_after_underscore,
+                    suppress_hyphen: *suppress_after_hyphen,
+                    lookahead: lookahead.as_ref().map(|(positive, regex)| {
                         (
                             *positive,
                             Regex::new(regex.as_str()).expect("valid lookahead"),
                         )
                     }),
-                    pattern.prefix.clone(),
-                )
+                    prefix: pattern.prefix.clone(),
+                }),
+                CompiledPattern::Fallback => fallback.as_ref().map(|_| PatternSnapshot::Fallback {
+                    original: pattern.original.clone(),
+                    prefix: pattern.prefix.clone(),
+                }),
             })
             .collect()
     };
     let mut current: Cow<'_, str> = Cow::Borrowed(text);
     let mut changed = false;
-    for (base, suppress_underscore, suppress_hyphen, lookahead, prefix) in snapshot {
+    for pattern in snapshot {
         let source = current.as_ref().to_owned();
         let mut out = String::new();
         let mut written = 0usize;
         let mut local_changed = false;
-        for found in base.find_iter(&source) {
-            if found.start() < written {
-                continue;
-            }
-            let end = found.end();
-            let bytes = source.as_bytes();
-            let next = bytes.get(end).copied();
-            let left_ok = found.start() == 0
-                || !bytes
-                    .get(found.start() - 1)
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric());
-            let right_ok = !next.is_some_and(|byte| byte.is_ascii_alphanumeric())
-                && !(suppress_underscore && next == Some(b'_'))
-                && !(suppress_hyphen && next == Some(b'-'));
-            let look_ok = match &lookahead {
-                Some((positive, regex)) => {
-                    let suffix = &source[end..];
-                    let matches = regex.find(suffix).is_some_and(|hit| hit.start() == 0);
-                    matches == *positive
+        match pattern {
+            PatternSnapshot::Regex {
+                base,
+                suppress_underscore,
+                suppress_hyphen,
+                lookahead,
+                prefix,
+            } => {
+                for found in base.find_iter(&source) {
+                    if found.start() < written {
+                        continue;
+                    }
+                    let end = found.end();
+                    let bytes = source.as_bytes();
+                    let next = bytes.get(end).copied();
+                    let left_ok = found.start() == 0
+                        || !bytes
+                            .get(found.start() - 1)
+                            .is_some_and(|byte| byte.is_ascii_alphanumeric());
+                    let right_ok = !next.is_some_and(|byte| byte.is_ascii_alphanumeric())
+                        && !(suppress_underscore && next == Some(b'_'))
+                        && !(suppress_hyphen && next == Some(b'-'));
+                    let look_ok = match &lookahead {
+                        Some((positive, regex)) => {
+                            let suffix = &source[end..];
+                            let matches = regex.find(suffix).is_some_and(|hit| hit.start() == 0);
+                            matches == *positive
+                        }
+                        None => true,
+                    };
+                    if !left_ok || !right_ok || !look_ok {
+                        continue;
+                    }
+                    let token = &source[found.start()..end];
+                    out.push_str(&source[written..found.start()]);
+                    if file_read {
+                        out.push_str(&format!("«redacted:{prefix}…»"));
+                    } else {
+                        out.push_str(&mask_token(token));
+                    }
+                    written = end;
+                    local_changed = true;
                 }
-                None => true,
-            };
-            if !left_ok || !right_ok || !look_ok {
-                continue;
             }
-            let token = &source[found.start()..end];
-            out.push_str(&source[written..found.start()]);
-            if file_read {
-                out.push_str(&format!("«redacted:{prefix}…»"));
-            } else {
-                out.push_str(&mask_token(token));
+            PatternSnapshot::Fallback { original, prefix } => {
+                if let Some(matcher) = fallback.as_ref() {
+                    let mut spans = matcher.find_spans(&original, &source);
+                    spans.sort_unstable();
+                    let mut masked = 0usize;
+                    for (start, end) in spans {
+                        if masked >= 4096 {
+                            break;
+                        }
+                        if start >= end
+                            || end > source.len()
+                            || start < written
+                            || !source.is_char_boundary(start)
+                            || !source.is_char_boundary(end)
+                        {
+                            continue;
+                        }
+                        let token = &source[start..end];
+                        out.push_str(&source[written..start]);
+                        if file_read {
+                            out.push_str(&format!("«redacted:{prefix}…»"));
+                        } else {
+                            out.push_str(&mask_token(token));
+                        }
+                        written = end;
+                        local_changed = true;
+                        masked += 1;
+                    }
+                }
             }
-            written = end;
-            local_changed = true;
         }
         if local_changed {
             out.push_str(&source[written..]);
@@ -413,8 +565,13 @@ pub fn has_patterns() -> bool {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
     #[test]
     fn registration_validation_masking_and_reset_follow_upstream_semantics() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_plugin_redaction_patterns();
         let key = format!("nvapi-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdEFGH");
         let pattern = r"nvapi-[A-Za-z0-9_-]{20,}".to_owned();
@@ -540,5 +697,72 @@ mod tests {
         unregister_redaction_patterns("test");
         reset_plugin_redaction_patterns();
         assert!(!has_patterns());
+    }
+
+    struct TokenFallback;
+
+    impl PluginPatternFallbackMatcher for TokenFallback {
+        fn find_spans(&self, pattern: &str, text: &str) -> Vec<(usize, usize)> {
+            if !pattern.contains("\\1") {
+                return Vec::new();
+            }
+            let mut spans = Vec::new();
+            for (start, _) in text.match_indices("tbk-") {
+                let end = text[start..]
+                    .find(|ch: char| ch.is_whitespace())
+                    .map_or(text.len(), |offset| start + offset);
+                spans.push((start, end));
+            }
+            spans
+        }
+    }
+
+    #[test]
+    fn plugin_regex_fallback_seam_handles_python_only_constructs() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_plugin_redaction_patterns();
+        set_plugin_redaction_fallback(None);
+        let pattern = r"tbk-([A-Za-z0-9]{8,})-\1".to_owned();
+        // Without a fallback matcher, Python-only backreferences are rejected as before.
+        assert_eq!(
+            register_redaction_patterns("fallback-test", std::slice::from_ref(&pattern)),
+            0
+        );
+        set_plugin_redaction_fallback(Some(Arc::new(TokenFallback)));
+        // Malformed regexes remain rejected even with a matcher installed.
+        assert_eq!(
+            register_redaction_patterns(
+                "fallback-test",
+                &[
+                    "tbk-[unclosed".to_owned(),
+                    "ab|.*".to_owned(),
+                    "tbk-([A-Za-z0-9]{8,})+".to_owned(),
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            register_redaction_patterns("fallback-test", std::slice::from_ref(&pattern)),
+            1
+        );
+        let token = "tbk-AbCd1234-AbCd1234";
+        let out = crate::redact::redact_sensitive_text(&format!("failed: {token} done"), true);
+        assert!(!out.contains(token), "{out}");
+        assert!(out.contains("tbk-") && out.contains("..."), "{out}");
+        let file = crate::redact::redact_sensitive_text_full(
+            &format!("failed: {token} done"),
+            crate::redact::RedactOptions {
+                force: true,
+                file_read: true,
+                ..crate::redact::RedactOptions::default()
+            },
+        );
+        assert!(file.contains("«redacted:tbk-…»"), "{file}");
+        assert!(file.contains("done"), "{file}");
+        unregister_redaction_patterns("fallback-test");
+        reset_plugin_redaction_patterns();
+        set_plugin_redaction_fallback(None);
     }
 }

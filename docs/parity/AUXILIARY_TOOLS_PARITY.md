@@ -316,10 +316,12 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   tools filters and probe before saving; OAuth entries start a background PKCE flow with a
   deferred commit handler; `authorize` reuses cached tokens with a discovery probe or returns an
   `initiated` row with `connect_url` (no-card note); `enable` probes tools and invalidates the
-  session connection so the next turn reconnects. Remaining MCP gaps: git-bootstrap
-  (`optional-mcps/` clone) installs, device-flow selection in card authorize, the full async
-  live-operation / `connection.respond` retry loop and streaming card watcher (the card stays one
-  bounded round-trip), and the desktop card for MCP actions is a single bounded approval
+  session connection so the next turn reconnects. Catalog entries with a git install block are
+  bootstrapped through the injectable `CatalogInstallSeam` (`<profile>/mcp-installs/<name>`,
+  shallow branch/tag clone, SHA full-clone checkout, bootstrap steps, `${INSTALL_DIR}` expanded
+  into the saved command/args). Remaining MCP gaps: device-flow selection in card authorize, the
+  full async live-operation / `connection.respond` retry loop and streaming card watcher (the card
+  stays one bounded round-trip), and the desktop card for MCP actions is a single bounded approval
   round-trip.
 - **setup_beat / onboarding**: run records persist in
   `session_metadata.model_config.onboarding_run` when the session row exists (legacy

@@ -117,7 +117,16 @@ file-write refusals are unchanged when no new option/config is used.
   - Normal CLI flag parsing fixes single-dash closers (`run(a)-token` stays prose,
     `run(a)--token=x` masks), keeps flag/placeholder/source guards, and adds quoted argv list
     items (`['-token', 'x']`, `["docker", "login", "-p", "x"]`) without touching option tables
-    or dict values.
+    or dict values. Quoted flag values now follow upstream `_QUOTED_FLAG_VALUE`: double/single
+    quotes may span newlines and honour `\"`/`\\` escapes and shell `'\''` splices, an
+    unterminated quote masks through the end of its line (preserving the next line), and
+    `docker login -p` uses the same grammar.
+  - Curl header/continuation shapes: quoted `-H`/`--header` header arguments split into
+    double/single-quote patterns with shell line continuations (`-H \\\n  "x-api-key: …"`,
+    escaped newlines inside values, apostrophes inside double quotes), unquoted `-H name:value`
+    arguments mask through the shared header pass, raw header lines that are the continued
+    argument of a curl `-H` are skipped by the raw-line pass so syntax stays consistent, and
+    Cookie/Set-Cookie curl arguments use the same continuation-aware grammar.
   - `hermes_tools::redact::redact_debug_support_text` ports
     `hermes_cli/debug_redaction.py`: forced strict redaction, raw + percent-encoded/double-encoded
     credential URL params (bounded 4 passes), quoted/bare headers, secret flag `=`/operand forms,
@@ -130,7 +139,13 @@ file-write refusals are unchanged when no new option/config is used.
     trailing per-pattern guard, lookahead compatibility via a post-match suffix regex, head/tail
     mask in normal output and `«redacted:<prefix>…»` on file reads, plus an unload seam. The
     external Python worker exposes `ctx.register_redaction_patterns` and `ctx.redact_text` via
-    host calls (`PluginHost` registers patterns keyed by plugin key).
+    host calls (`PluginHost` registers patterns keyed by plugin key). A host-owned fallback seam
+    (`PluginPatternFallbackMatcher` / `set_plugin_redaction_fallback`, default unset) can handle
+    plugin regexes using Python-only constructs Rust's `regex` crate cannot compile
+    (backreferences, non-trailing/negative lookaround, atomic groups, possessive quantifiers)
+    when a bridge injects a bounded span matcher; without a fallback they remain rejected, and
+    malformed patterns stay rejected even with a fallback installed. Masks validate/clamp
+    fallback spans and bound match counts.
   - **Profile redaction policy** (`crates/config/src/redaction.rs`): resolves
     `HERMES_REDACT_SECRETS` (profile `.env`/process env first) over `security.redact_secrets`
     plus `security.redact_phone_numbers` per profile root; `RedactOptions::redact_enabled` gates
@@ -159,6 +174,18 @@ file-write refusals are unchanged when no new option/config is used.
     `/api/gateway/drain` path into the token route seam at dashboard startup; an absent/weak
     secret or a token on any other route leaves behavior unchanged, and `token_auth_*` audited
     rows never include the bearer.
+  - **General dashboard-auth provider registry seam**
+    (`crates/gateway/src/api_server/dashboard/auth_registry.rs`, port of upstream
+    `hermes_cli/dashboard_auth/registry.py` core): named provider registry with global plus
+    per-scope overlays (scope keys normalized/trimmed), exact names with duplicate rejection in
+    the effective merged layer, registration-ordered listings, host-owned global upsert
+    (`register_global_provider`) that replaces in place and stale-handle-safe
+    `unregister_global_provider` (`Arc::ptr_eq`), and capability filters (`supports_token`,
+    `supports_peer_pass`, `supports_session`, `interactive_login` plus `display_name`) on the
+    provider trait. `DashboardState` exposes the registry registration/lookup/list/unregister
+    methods and the existing token-auth gate and `/api/peer` pass verification now consume
+    `list_token_providers` / `list_peer_pass_providers`; legacy `register_token_provider` /
+    `clear_token_providers` remain as global-upsert/clear wrappers.
   - **Peer-pass routes and audit** (`crates/gateway/src/api_server/dashboard/peer.rs`, port of
     `hermes_cli/dashboard_auth/peer_pass.py` + `hermes_cli/web_routers/peer.py`): `/api/peer/...`
     is owned by peer-pass verification (cookies, deployment tokens and native tickets never open
@@ -237,14 +264,17 @@ file-write refusals are unchanged when no new option/config is used.
 
 ## Tests
 
-- `crates/tools/tests/redaction_security.rs` (19 deterministic tests): adds SendGrid masks/code
-  aliases, upstream CLI flag/prose source guards and quoted argv lists, strict debug/support
-  email/header/URL/argv scrubbing, plus the prior control-split, Webapp/phone opt-out,
-  Telegram escapes/identity, Azure/SAS, header references/JSON, modes/credential stores,
-  cookie/field-dump/leak shapes, dotted/nested JSON, weak vs strong keys, egress/log/derived
-  scrubs, read-file refusals, terminal policy and protected instruction patterns.
+- `crates/tools/tests/redaction_security.rs` (20 deterministic tests): adds SendGrid masks/code
+  aliases, upstream CLI flag/prose source guards, multiline/escaped/shell-spliced/unterminated
+  flag values and curl continuation/unquoted/escaped-newline header shapes, plus quoted argv
+  lists, strict debug/support email/header/URL/argv scrubbing, and the prior control-split,
+  Webapp/phone opt-out, Telegram escapes/identity, Azure/SAS, header references/JSON,
+  modes/credential stores, cookie/field-dump/leak shapes, dotted/nested JSON, weak vs strong
+  keys, egress/log/derived scrubs, read-file refusals, terminal policy and protected instruction
+  patterns.
 - Unit tests in `crates/tools/src/redact/{references,control_split,egress,debug,plugin_patterns,approval,structured}.rs`
-  (debug strict cases; plugin registry validation/lookahead/reset/builtin dedupe; approval hidden
+  (debug strict cases; plugin registry validation/lookahead/reset/builtin dedupe; plugin fallback
+  seam acceptance/masking/file-read sentinel/malformed-regex rejection; approval hidden
   glyph/padding/blank-line/prose/secret cases; structured fixed-point/hard-fallback/sentinel
   cases), `crates/tools/src/plugins/isolation.rs` (portable/host/in_process, unsupported ctx,
   registry calls, monkeypatch/setattr, platform/dashboard/model-provider cases),
@@ -252,9 +282,10 @@ file-write refusals are unchanged when no new option/config is used.
   unload pattern cleanup), `crates/config/src/{vault,redaction}.rs` (scoped exact values, env/config
   precedence), `crates/cli/src/{security_posture,logs_cmd}.rs` (root/sshd/mount/network evaluators,
   startup warning idempotency and per-profile log opt-out/URL strictness),
-  `crates/gateway/src/api_server/dashboard/{audit.rs,tests.rs,auth_depth_tests.rs}`
+  `crates/gateway/src/api_server/dashboard/{audit.rs,tests.rs,auth_depth_tests.rs,auth_registry.rs}`
   (nested token-key dropping, UTC timestamp, cap-crossing rotation, three backups,
-  injectable-clock login rate limiter, drain provider loopback token route/audit test),
+  injectable-clock login rate limiter, drain provider loopback token route/audit test, named
+  provider registry duplicate/scope/capability/global upsert/stale-handle unregister tests),
   `drain_auth.rs` (strength gate/config knobs/constant-time provider/registration),
   `peer.rs` + `peer_tests.rs` (path/query parsing, route table, Bot Chat/fields/author rules,
   auth outcomes, profiles, header/response filtering, control audit rows, forwarder errors),
@@ -269,23 +300,29 @@ file-write refusals are unchanged when no new option/config is used.
 
 ## Remaining gaps
 
-- The full upstream header/flag regex edge surface beyond the ported cases (unterminated/multiline
-  quoted flag values and exotic curl continuation shapes), archive/attachment-specific labelled
-  field shapes beyond `field` dumps, and plugin pattern support for arbitrary Python regex
-  constructs Rust's `regex` crate rejects (non-trailing lookaround, backreferences) remain beyond
-  this bounded slice.
+- The full upstream header/flag regex edge surface beyond the ported cases (archive/attachment
+  specific labelled field shapes beyond `field` dumps) remains beyond this bounded slice.
+  Unterminated/multiline/shell-spliced quoted flag values and curl continuation/unquoted/escaped
+  header shapes are now ported. Plugin patterns using Python-only regex constructs are accepted
+  only when a host injects a `PluginPatternFallbackMatcher` through
+  `set_plugin_redaction_fallback`; no built-in Python-regex bridge is wired into the worker or
+  host by default, so arbitrary lookaround/backreference patterns remain rejected unless an
+  embedding host/test supplies that seam.
 - Routed-profile logging policies are resolved per root on write/append for both `agent.log` and
   gateway logs through a metadata-stamped LRU policy cache; detached gateway stdio / ACP logs
   remain forced-redacted.
 - Dashboard auth registers the production `drain-secret` token provider and the exact
   `/api/gateway/drain` token route, and `/api/peer/...` implements peer-pass verification,
   permission/Bot-Chat/body scoping, header filtering and `peer_control` audit rows behind an
-  injectable forwarder. Remaining dashboard-auth gaps: there is no general plugin provider
-  registry, the default peer forwarder buffers response bodies (SSE streaming relay is not
-  ported) and resolves only the served single-profile listener (multiplexed `/p/<profile>`
-  loopback targets answer `profile_unknown`), and native-app PKCE flow (`native_*`) events
-  remain partial (`session_verify_failure`, refresh/logout/login/login_failure,
-  session_rejected, ws_ticket_* and ops/env reveal audit rows are present).
+  injectable forwarder. The named/scoped dashboard-auth provider registry seam is ported
+  (`auth_registry.rs`) and backs token/peer provider lookups. Remaining dashboard-auth gaps: the
+  registry is not yet wired to the Python plugin context/worker (`register_dashboard_auth_provider`
+  remains unsupported there) or live OAuth/session provider adaptation, the default peer forwarder
+  buffers response bodies (SSE streaming relay is not ported) and resolves only the served
+  single-profile listener (multiplexed `/p/<profile>` loopback targets answer `profile_unknown`),
+  and native-app PKCE flow (`native_*`) events remain partial (`session_verify_failure`,
+  refresh/logout/login/login_failure, session_rejected, ws_ticket_* and ops/env reveal audit rows
+  are present).
 - Startup security posture checks are surfaced by `doctor`/`security audit` and logged at
   gateway boot, CLI chat startup, ACP startup and TUI `--profile-root` startup; short-lived
   commands intentionally do not run/log the startup audit, and the Python venv scan stays not

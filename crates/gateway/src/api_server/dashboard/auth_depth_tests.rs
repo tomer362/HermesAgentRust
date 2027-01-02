@@ -276,3 +276,91 @@ async fn drain_secret_provider_registers_token_route_and_audits() {
     dashboard.clear_token_providers();
     server.abort();
 }
+
+#[test]
+fn dashboard_auth_registry_seam_scopes_duplicates_and_rotates_global_providers() {
+    let dashboard =
+        DashboardState::with_token("test-token-value-32-characters".to_owned(), false, None);
+    let global: Arc<dyn DashboardTokenProvider> = Arc::new(FixedTokenProvider {
+        name: "global",
+        secret: "global-secret",
+        peer: false,
+    });
+    dashboard
+        .register_auth_provider(None, Arc::clone(&global))
+        .unwrap();
+    assert!(
+        dashboard
+            .register_auth_provider(
+                None,
+                Arc::new(FixedTokenProvider {
+                    name: "global",
+                    secret: "other",
+                    peer: false,
+                })
+            )
+            .unwrap_err()
+            .contains("already registered")
+    );
+    // Scoped overlays cannot duplicate an effective merged name, but add new providers.
+    assert!(
+        dashboard
+            .register_auth_provider(
+                Some("work"),
+                Arc::new(FixedTokenProvider {
+                    name: "global",
+                    secret: "other",
+                    peer: false,
+                })
+            )
+            .is_err()
+    );
+    dashboard
+        .register_auth_provider(
+            Some("work"),
+            Arc::new(FixedTokenProvider {
+                name: "work-peer",
+                secret: "",
+                peer: true,
+            }),
+        )
+        .unwrap();
+    let names: Vec<&str> = dashboard
+        .list_auth_providers(Some("work"))
+        .iter()
+        .map(|provider| provider.name())
+        .collect();
+    assert_eq!(names, vec!["global", "work-peer"]);
+    assert!(dashboard.get_auth_provider("global", None).is_some());
+    assert!(dashboard.get_auth_provider("work-peer", None).is_none());
+    assert_eq!(
+        dashboard
+            .list_peer_pass_providers(Some("work"))
+            .iter()
+            .map(|provider| provider.name())
+            .collect::<Vec<_>>(),
+        vec!["work-peer"]
+    );
+    assert!(dashboard.list_peer_pass_providers(None).is_empty());
+    assert_eq!(dashboard.peer_access_contract(), 0);
+
+    // Global upsert replaces in place and a stale handle cannot unregister the replacement.
+    let old: Arc<dyn DashboardTokenProvider> = Arc::new(FixedTokenProvider {
+        name: "rotating",
+        secret: "old",
+        peer: false,
+    });
+    dashboard.register_global_auth_provider(Arc::clone(&old));
+    let new: Arc<dyn DashboardTokenProvider> = Arc::new(FixedTokenProvider {
+        name: "rotating",
+        secret: "new",
+        peer: false,
+    });
+    dashboard.register_global_auth_provider(Arc::clone(&new));
+    assert!(!dashboard.unregister_global_auth_provider("rotating", &old));
+    assert!(dashboard.get_auth_provider("rotating", None).is_some());
+    assert!(dashboard.unregister_global_auth_provider("rotating", &new));
+    assert!(dashboard.get_auth_provider("rotating", None).is_none());
+    dashboard.clear_token_providers();
+    assert!(dashboard.list_auth_providers(None).is_empty());
+}

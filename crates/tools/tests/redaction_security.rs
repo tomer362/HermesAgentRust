@@ -1205,6 +1205,61 @@ fn cli_flag_contexts_match_upstream_source_and_prose_guards() {
 }
 
 #[test]
+fn unterminated_multiline_and_continuation_flag_and_header_shapes() {
+    let secret = "Zq8xR2vT9pL4mN7k";
+    for text in [
+        format!("tool --password \"Abc\n{secret}\""),
+        format!("tool --password \"a\\\"b {secret}\""),
+        format!("tool --password 'Abc'\\''def {secret}'"),
+        format!("docker login -u me -p 'Abc'\\''def {secret}' ghcr.io"),
+        format!("tool --password \"{secret} tail words\nnext line stays"),
+        format!("tool --password '{secret} tail words\nnext line stays"),
+        format!("tool --password \"Abc\\\n{secret}\""),
+    ] {
+        for out in [
+            redact(&text),
+            redact_sensitive_text_options(&text, true, false, true, false, false),
+            redact_terminal_output(&text, Some("ps aux"), true),
+            redact_for_egress(&text, false, false),
+        ] {
+            assert!(!out.contains(secret), "{text:?} -> {out}");
+        }
+        if text.contains("next line stays") {
+            assert!(redact(&text).contains("next line stays"), "{text:?}");
+        }
+    }
+    // Unterminated quotes consume the rest of the line, not only the first word.
+    let unterminated = format!("tool --password \"{secret} trailing-words");
+    let masked = redact(&unterminated);
+    assert!(
+        !masked.contains(secret) && !masked.contains("trailing-words"),
+        "{masked}"
+    );
+
+    // Curl continuation shapes (option and value split across shell lines, escaped newlines,
+    // unquoted values, single quotes inside double quotes).
+    for text in [
+        format!("curl -H \\\n  \"x-api-key: {secret}\" \\\n  https://example.com"),
+        format!("curl --header \\\n  'Authorization: Bearer {secret}' https://example.com"),
+        format!("curl -H \"x-api-key: Abc'def {secret}\" https://example.com"),
+        format!("curl -H \"Authorization: Bearer {secret}\\\ncontinued\" https://example.com"),
+        format!("curl -H \\\n x-api-key:{secret} https://example.com"),
+        format!("curl -H x-api-key:{secret} https://example.com"),
+        format!("curl --header=Cookie:sid={secret}; Path=/ https://example.com"),
+    ] {
+        let out = redact(&text);
+        assert!(!out.contains(secret), "{text:?} -> {out}");
+        assert!(out.contains("https://example.com"), "{text:?} -> {out}");
+    }
+    // A normal continued header line carried by curl is handled by the curl pass, not swallowed
+    // as a raw header line with syntax corruption.
+    let continued = format!("curl -H \\\n  \"x-api-key: {secret}\" \\\n  https://example.com");
+    let out = redact(&continued);
+    assert!(out.contains("curl -H"), "{out}");
+    assert!(out.contains("\"x-api-key: ***\""), "{out}");
+}
+
+#[test]
 fn debug_support_redaction_scrubs_emails_headers_urls_and_argv() {
     let text = format!(
         "user alice@example.com\n\
