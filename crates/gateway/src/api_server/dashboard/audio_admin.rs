@@ -709,7 +709,11 @@ fn stt_client_config(
     }
 }
 
-fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
+fn tts_client_config(
+    _profile: &Path,
+    media: &MediaConfig,
+    env: &BTreeMap<String, String>,
+) -> Value {
     let tts = &media.tts;
     let provider = tts.provider.trim().to_ascii_lowercase();
     if !matches!(
@@ -728,12 +732,7 @@ fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String,
     ) {
         return relay("command/plugin provider");
     }
-    let min_len = read_config_value(profile)
-        .get("tts")
-        .and_then(|tts| tts.get("streaming"))
-        .and_then(|streaming| streaming.get("min_len"))
-        .and_then(Value::as_u64)
-        .unwrap_or(120);
+    let min_len = media.tts.streaming.min_len;
     match provider.as_str() {
         "openai" => {
             let key_env = tts.openai.key_env.trim();
@@ -1384,86 +1383,7 @@ async fn synthesize_sentence_default(profile: &Path, text: &str) -> Result<Speak
 }
 
 fn strip_markdown_for_speak(text: &str) -> String {
-    let mut kept = String::new();
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let trimmed = line
-            .trim_start()
-            .trim_start_matches('#')
-            .trim_start_matches('>');
-        for ch in trimmed.chars() {
-            if !matches!(ch, '*' | '_' | '`' | '#') {
-                kept.push(ch);
-            }
-        }
-        kept.push(' ');
-    }
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn take_speak_sentences(buffer: &mut String, force: bool) -> Vec<String> {
-    let mut sentences = Vec::new();
-    loop {
-        let chars: Vec<(usize, char)> = buffer.char_indices().collect();
-        let mut split_at = None;
-        for (index, (offset, ch)) in chars.iter().enumerate() {
-            if !matches!(ch, '.' | '!' | '?' | '…' | ':') {
-                continue;
-            }
-            let end = *offset + ch.len_utf8();
-            let next = chars.get(index + 1).map(|(_, next)| *next);
-            if next.is_some_and(char::is_whitespace) || (force && next.is_none()) {
-                split_at = Some(end);
-                break;
-            }
-        }
-        let Some(end) = split_at else {
-            break;
-        };
-        let sentence = buffer[..end].trim().to_owned();
-        buffer.drain(..end);
-        let rest = buffer.trim_start().to_owned();
-        *buffer = rest;
-        if !sentence.is_empty() {
-            sentences.push(sentence);
-        }
-    }
-    if force {
-        let rest = buffer.trim().to_owned();
-        buffer.clear();
-        if !rest.is_empty() {
-            sentences.push(rest);
-        }
-    } else if buffer.chars().count() > MAX_SPEAK_BUFFER_CHARS {
-        let mut end = buffer.len();
-        for (offset, ch) in buffer.char_indices() {
-            if offset >= MAX_SPEAK_BUFFER_CHARS && ch.is_whitespace() {
-                end = offset;
-                break;
-            }
-        }
-        if end == buffer.len() {
-            end = buffer
-                .char_indices()
-                .nth(MAX_SPEAK_BUFFER_CHARS)
-                .map(|(offset, _)| offset)
-                .unwrap_or(buffer.len());
-        }
-        let sentence = buffer[..end].trim().to_owned();
-        let rest = buffer[end..].trim_start().to_owned();
-        *buffer = rest;
-        if !sentence.is_empty() {
-            sentences.push(sentence);
-        }
-    }
-    sentences
+    hermes_tools::speech_text::strip_markdown_for_tts(text)
 }
 
 fn split_speak_pieces(text: &str, cap: usize) -> Vec<String> {
@@ -1552,46 +1472,94 @@ async fn serve_speak_stream(
     let worker_stopped = Arc::clone(&stopped);
     let worker_runtime = Arc::clone(&runtime);
     let worker_root = root.clone();
+    let min_len = hermes_tools::media::media_config(&root)
+        .tts
+        .streaming
+        .min_len;
     let worker = tokio::spawn(async move {
-        let mut buffer = String::new();
-        while let Some(input) = text_rx.recv().await {
-            if worker_stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            match input {
-                SpeakInput::Delta(delta) => {
-                    buffer.push_str(&delta);
-                    for sentence in take_speak_sentences(&mut buffer, false) {
-                        if !synthesize_speak_pieces(
-                            &worker_runtime,
-                            &worker_root,
-                            &sentence,
-                            &event_tx,
-                        )
-                        .await
-                        {
+        let mut chunker = hermes_tools::speech_tts_streaming::SentenceChunker::new(min_len);
+        let mut idle_polls = 0usize;
+        let mut idle = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        );
+        idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                input = text_rx.recv() => {
+                    let Some(input) = input else { return; };
+                    if worker_stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    idle_polls = 0;
+                    match input {
+                        SpeakInput::Delta(delta) => {
+                            let mut sentences = chunker.feed(&delta);
+                            if chunker.buf.chars().count() > MAX_SPEAK_BUFFER_CHARS {
+                                sentences.extend(chunker.flush());
+                            }
+                            for sentence in sentences {
+                                if !synthesize_speak_pieces(
+                                    &worker_runtime,
+                                    &worker_root,
+                                    &sentence,
+                                    &event_tx,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        SpeakInput::Done => {
+                            for sentence in chunker.flush() {
+                                if !synthesize_speak_pieces(
+                                    &worker_runtime,
+                                    &worker_root,
+                                    &sentence,
+                                    &event_tx,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            }
+                            if event_tx.send(SpeakStreamEvent::Done).await.is_err() {
+                                return;
+                            }
                             return;
                         }
                     }
                 }
-                SpeakInput::Done => {
-                    let sentences = take_speak_sentences(&mut buffer, true);
-                    for sentence in sentences {
-                        if !synthesize_speak_pieces(
-                            &worker_runtime,
-                            &worker_root,
-                            &sentence,
-                            &event_tx,
-                        )
-                        .await
-                        {
-                            return;
+                _ = idle.tick() => {
+                    if chunker.buf.trim().is_empty()
+                        || hermes_tools::speech_text::has_open_think_tag(&chunker.buf)
+                    {
+                        continue;
+                    }
+                    idle_polls += 1;
+                    let ends_punctuation = chunker
+                        .buf
+                        .trim_end()
+                        .chars()
+                        .last()
+                        .is_some_and(|ch| matches!(ch, '.' | '!' | '?' | '…' | ':'));
+                    if ends_punctuation || idle_polls >= 4 {
+                        idle_polls = 0;
+                        for sentence in chunker.flush() {
+                            if !synthesize_speak_pieces(
+                                &worker_runtime,
+                                &worker_root,
+                                &sentence,
+                                &event_tx,
+                            )
+                            .await
+                            {
+                                return;
+                            }
                         }
                     }
-                    if event_tx.send(SpeakStreamEvent::Done).await.is_err() {
-                        return;
-                    }
-                    return;
                 }
             }
         }
