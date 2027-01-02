@@ -117,6 +117,11 @@ pub trait OAuthFlowLeaseStore: Send + Sync {
             .load(profile_home, server_name)?
             .filter(|lease| lease.is_active(now)))
     }
+
+    /// Remove expired/corrupt lease records for this profile; returns the number removed.
+    fn sweep(&self, _profile_home: &Path, _now: f64) -> Result<usize, FlowLeaseError> {
+        Ok(0)
+    }
 }
 
 fn validate_acquire(
@@ -380,6 +385,36 @@ impl OAuthFlowLeaseStore for FileOAuthFlowLeaseStore {
         server_name: &str,
     ) -> Result<Option<OAuthFlowLease>, FlowLeaseError> {
         Ok(read_lease(&Self::path(profile_home, server_name)))
+    }
+
+    fn sweep(&self, profile_home: &Path, now: f64) -> Result<usize, FlowLeaseError> {
+        let dir = Self::dir(profile_home);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(FlowLeaseError::Storage(error.to_string())),
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".lease") {
+                continue;
+            }
+            let keep = read_lease(&path)
+                .filter(|lease| lease.is_active(now))
+                .is_some();
+            if !keep {
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(FlowLeaseError::Storage(error.to_string())),
+                }
+            }
+        }
+        Ok(removed)
     }
 }
 

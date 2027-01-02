@@ -43,10 +43,13 @@ const INTERRUPTED_FLOW_ERROR: &str =
 
 /// Post-login discovery outcome attached to an approved flow (`tools` are bounded
 /// `{name, description}` rows; `discovery_error` means authorized but tools unavailable).
+/// `rollback` requests restoring the pre-flow token/client snapshot when the probe never
+/// initialized the server (fail closed; the flow becomes an error).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlowApprovalOutcome {
     pub tools: Vec<Value>,
     pub discovery_error: Option<String>,
+    pub rollback: bool,
 }
 
 /// Injectable post-login hook run once tokens are persisted. The default implementation adopts
@@ -68,6 +71,43 @@ pub trait FlowApprovalHandler: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiscoveringFlowApproval;
 
+/// Post-login discovery with the upstream `probe_with_rollback` policy: when the server never
+/// completed MCP `initialize`, restore the pre-flow token/client snapshot and fail the flow;
+/// a server that initialized but failed tool discovery keeps its grant and reports
+/// `discovery_error`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RollbackDiscoveringFlowApproval;
+
+async fn discover_after_login(
+    profile_home: &Path,
+    server_name: &str,
+    rollback_uninitialized: bool,
+) -> FlowApprovalOutcome {
+    if let Err(error) = manage::adopt_oauth_auth(profile_home, server_name) {
+        return FlowApprovalOutcome {
+            tools: Vec::new(),
+            discovery_error: Some(sanitize_error(&error)),
+            rollback: false,
+        };
+    }
+    let configured = manage::configured_servers(profile_home);
+    let Some(entry) = configured.get(server_name) else {
+        return FlowApprovalOutcome::default();
+    };
+    match manage::probe_configured_server_detailed(profile_home, server_name, entry, None).await {
+        Ok(report) => FlowApprovalOutcome {
+            tools: report.tool_rows(),
+            discovery_error: None,
+            rollback: false,
+        },
+        Err(failure) => FlowApprovalOutcome {
+            tools: Vec::new(),
+            discovery_error: Some(sanitize_error(&failure.message)),
+            rollback: rollback_uninitialized && !failure.initialized,
+        },
+    }
+}
+
 #[async_trait]
 impl FlowApprovalHandler for DiscoveringFlowApproval {
     async fn after_login(
@@ -77,26 +117,20 @@ impl FlowApprovalHandler for DiscoveringFlowApproval {
         _server_url: &str,
         _oauth: &OAuthConfig,
     ) -> FlowApprovalOutcome {
-        if let Err(error) = manage::adopt_oauth_auth(profile_home, server_name) {
-            return FlowApprovalOutcome {
-                tools: Vec::new(),
-                discovery_error: Some(sanitize_error(&error)),
-            };
-        }
-        let configured = manage::configured_servers(profile_home);
-        let Some(entry) = configured.get(server_name) else {
-            return FlowApprovalOutcome::default();
-        };
-        match manage::probe_configured_server(profile_home, server_name, entry, None).await {
-            Ok(report) => FlowApprovalOutcome {
-                tools: report.tool_rows(),
-                discovery_error: None,
-            },
-            Err(error) => FlowApprovalOutcome {
-                tools: Vec::new(),
-                discovery_error: Some(sanitize_error(&error)),
-            },
-        }
+        discover_after_login(profile_home, server_name, false).await
+    }
+}
+
+#[async_trait]
+impl FlowApprovalHandler for RollbackDiscoveringFlowApproval {
+    async fn after_login(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        _server_url: &str,
+        _oauth: &OAuthConfig,
+    ) -> FlowApprovalOutcome {
+        discover_after_login(profile_home, server_name, true).await
     }
 }
 
@@ -729,29 +763,50 @@ impl OAuthFlowRegistry {
                         let discovered = task_approval
                             .after_login(&task_profile, &task_server, &task_url, &task_oauth)
                             .await;
-                        *task_entry
-                            .tools
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = discovered.tools;
-                        *task_entry
-                            .discovery_error
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            discovered.discovery_error;
-                        // Force the next session refresh to reconnect with the new credentials.
-                        super::session::invalidate_server_connection(&task_profile, &task_server);
-                        task_entry.release_lease();
-                        {
-                            let mut status = task_entry
-                                .status
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if status.is_pending() {
-                                *status = FlowStatus::Approved;
+                        if discovered.rollback {
+                            // The probe never initialized the server: restore the pre-flow token
+                            // snapshot and fail the flow closed instead of approving a dead grant.
+                            let message = discovered
+                                .discovery_error
+                                .clone()
+                                .filter(|message| !message.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    "MCP server did not initialize after login; the new authorization was rolled back".to_owned()
+                                });
+                            task_storage.restore(&task_entry.snapshot, false);
+                            task_entry.release_lease();
+                            if task_entry.set_error_if_pending(message) {
+                                task_entry.persist();
                             }
+                        } else {
+                            *task_entry
+                                .tools
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                discovered.tools;
+                            *task_entry
+                                .discovery_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                discovered.discovery_error;
+                            // Force the next session refresh to reconnect with the new credentials.
+                            super::session::invalidate_server_connection(
+                                &task_profile,
+                                &task_server,
+                            );
+                            task_entry.release_lease();
+                            {
+                                let mut status = task_entry
+                                    .status
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if status.is_pending() {
+                                    *status = FlowStatus::Approved;
+                                }
+                            }
+                            task_entry.persist();
+                            task_entry.notify.notify_waiters();
                         }
-                        task_entry.persist();
-                        task_entry.notify.notify_waiters();
                     } else {
                         task_entry
                             .set_error_if_pending("OAuth flow finished without obtaining a token");

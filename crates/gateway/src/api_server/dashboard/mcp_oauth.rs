@@ -13,7 +13,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hermes_tools::mcp::manage;
-use hermes_tools::mcp::{CallbackDeliveryError, validate_dashboard_redirect_uri};
+use hermes_tools::mcp::{
+    CIMD_HOSTING_PATH, CallbackDeliveryError, CimdDocument, serve_cimd_document,
+    validate_dashboard_redirect_uri,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -209,6 +212,27 @@ fn html_page(status: StatusCode, body: &'static str) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
+    response
+}
+
+/// `GET /oauth/client-metadata.json`: host the public CIMD document for self-hosted deployments
+/// that point `oauth.client_metadata_url` at this origin. Public (the authorization server
+/// fetches it without dashboard credentials) and token-free.
+pub(super) async fn client_metadata_document() -> Response {
+    let document = CimdDocument::hermes_default();
+    let rendered = serve_cimd_document(CIMD_HOSTING_PATH, &document);
+    let status = StatusCode::from_u16(rendered.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = (status, rendered.body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(rendered.content_type),
+    );
+    if rendered.status == 200 {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+    }
     response
 }
 
