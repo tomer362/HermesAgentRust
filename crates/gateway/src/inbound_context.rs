@@ -200,11 +200,25 @@ fn attachment_note(event: &MessageEvent, attachment: &MediaAttachment) -> String
 }
 
 /// Build the model-facing turn text: attachment context notes plus the reply-to pointer
-/// (outermost), preserving the user's typed text.
-pub fn prepare_inbound_text(event: &MessageEvent, _source: &SessionSource) -> String {
+/// (outermost), preserving the user's typed text. `attachment_notes` overrides the generic note
+/// for a media index (STT voice notes supply transcript/empty/failure notes; an empty override
+/// suppresses the note entirely for deduplicated clips).
+pub fn prepare_inbound_text_with_attachment_notes(
+    event: &MessageEvent,
+    _source: &SessionSource,
+    attachment_notes: &std::collections::BTreeMap<usize, String>,
+) -> String {
     let mut text = event.text.clone();
-    for attachment in event.media.iter().rev() {
-        let note = attachment_note(event, attachment);
+    for (index, attachment) in event.media.iter().enumerate().rev() {
+        let note = match attachment_notes.get(&index) {
+            Some(note) => {
+                if note.is_empty() {
+                    continue;
+                }
+                note.clone()
+            }
+            None => attachment_note(event, attachment),
+        };
         text = if text.trim().is_empty() {
             note
         } else {
@@ -225,6 +239,12 @@ pub fn prepare_inbound_text(event: &MessageEvent, _source: &SessionSource) -> St
         };
     }
     text
+}
+
+/// Build the model-facing turn text: attachment context notes plus the reply-to pointer
+/// (outermost), preserving the user's typed text.
+pub fn prepare_inbound_text(event: &MessageEvent, source: &SessionSource) -> String {
+    prepare_inbound_text_with_attachment_notes(event, source, &Default::default())
 }
 
 #[cfg(test)]

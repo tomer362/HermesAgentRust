@@ -206,6 +206,24 @@ pub trait TtsProvider: Send + Sync {
     /// Synthesize `request.text` into `request.output_path` (or a path it returns) and return the
     /// written path. Providers raise/return `Err` on failure; the tool builds the error envelope.
     async fn synthesize(&self, request: TtsRequest) -> Result<String, String>;
+    /// Whether this provider opted into raw int16 little-endian mono PCM streaming
+    /// (`agent/tts_provider.py::streams_pcm`). Read per resolve so state can change live.
+    fn streams_pcm(&self) -> bool {
+        false
+    }
+    /// Sample rate (Hz) for [`TtsProvider::stream_pcm`]; must be a finite number >= 1 when
+    /// `streams_pcm` is true or the provider falls back to per-sentence `synthesize`.
+    fn stream_sample_rate(&self) -> Option<u32> {
+        None
+    }
+    /// Stream raw PCM chunks for `request.text` (`format` is `"pcm"`). The caller caps total
+    /// bytes at the shared per-sentence cap. Default matches the upstream ABC error.
+    async fn stream_pcm(&self, _request: TtsRequest) -> Result<Vec<Vec<u8>>, String> {
+        Err(format!(
+            "TTS provider {} does not implement streaming synthesis. Use synthesize() instead, or implement stream() if your backend supports it.",
+            self.name()
+        ))
+    }
 }
 
 #[async_trait]

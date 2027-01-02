@@ -11,6 +11,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 
 use super::host::{PluginHost, PluginObjectProviderRegistration};
@@ -18,6 +20,7 @@ use crate::media_providers::{
     ImageGenProvider, ImageGenRequest, ProviderFailure, SttProvider, SttRequest, TtsProvider,
     TtsRequest, VideoGenProvider, VideoGenRequest,
 };
+use crate::speech_tts_streaming::STREAM_SENTENCE_BYTE_CAP;
 
 const MAX_PROVIDER_ERROR_CHARS: usize = 512;
 
@@ -44,6 +47,32 @@ fn string_attribute(registration: &PluginObjectProviderRegistration, key: &str) 
 
 fn bool_attribute(registration: &PluginObjectProviderRegistration, key: &str) -> Option<bool> {
     registration.attributes.get(key).and_then(Value::as_bool)
+}
+
+/// Python-style truthiness for a plugin attribute (`bool`, `int`/`float`, non-empty flag string).
+fn truthy_attribute(registration: &PluginObjectProviderRegistration, key: &str) -> bool {
+    match registration.attributes.get(key) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::String(text)) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off" | "none"
+        ),
+        _ => false,
+    }
+}
+
+/// Validated `stream_sample_rate` attribute: a finite number >= 1 Hz (booleans refused).
+fn stream_sample_rate_attribute(registration: &PluginObjectProviderRegistration) -> Option<u32> {
+    let value = registration.attributes.get("stream_sample_rate")?;
+    if value.is_boolean() {
+        return None;
+    }
+    let rate = value.as_f64()?;
+    if !rate.is_finite() || rate < 1.0 || rate > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(rate as u32)
 }
 
 fn array_attribute(registration: &PluginObjectProviderRegistration, key: &str) -> Vec<Value> {
@@ -339,6 +368,8 @@ pub struct PluginTtsProvider {
     display_name: String,
     available: bool,
     voice_compatible: bool,
+    streams_pcm: bool,
+    stream_sample_rate: Option<u32>,
 }
 
 impl PluginTtsProvider {
@@ -349,12 +380,16 @@ impl PluginTtsProvider {
             .or_else(|| bool_attribute(&registration, "is_available"))
             .unwrap_or(true);
         let voice_compatible = bool_attribute(&registration, "voice_compatible").unwrap_or(false);
+        let streams_pcm = truthy_attribute(&registration, "streams_pcm");
+        let stream_sample_rate = stream_sample_rate_attribute(&registration);
         Self {
             host,
             name: registration.name,
             display_name,
             available,
             voice_compatible,
+            streams_pcm,
+            stream_sample_rate,
         }
     }
 }
@@ -375,6 +410,14 @@ impl TtsProvider for PluginTtsProvider {
 
     fn voice_compatible(&self) -> bool {
         self.voice_compatible
+    }
+
+    fn streams_pcm(&self) -> bool {
+        self.streams_pcm
+    }
+
+    fn stream_sample_rate(&self) -> Option<u32> {
+        self.stream_sample_rate
     }
 
     async fn synthesize(&self, request: TtsRequest) -> Result<String, String> {
@@ -407,6 +450,54 @@ impl TtsProvider for PluginTtsProvider {
         )
         .map_err(|failure| failure.error)
     }
+
+    async fn stream_pcm(&self, request: TtsRequest) -> Result<Vec<Vec<u8>>, String> {
+        let mut kwargs = Map::new();
+        insert_optional_string(&mut kwargs, "voice", &request.voice);
+        insert_optional_string(&mut kwargs, "model", &request.model);
+        if let Some(speed) = request.speed {
+            kwargs.insert("speed".to_owned(), json!(speed));
+        }
+        kwargs.insert("format".to_owned(), json!("pcm"));
+        let value = self
+            .host
+            .call_object_provider(
+                "tts",
+                &self.name,
+                "stream",
+                vec![json!(request.text)],
+                Value::Object(kwargs),
+            )
+            .await
+            .map_err(bounded_error)?;
+        parse_pcm_stream_chunks(&value)
+    }
+}
+
+fn parse_pcm_stream_chunks(value: &Value) -> Result<Vec<Vec<u8>>, String> {
+    let chunks = value
+        .get("chunks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "plugin TTS stream returned no chunks".to_owned())?;
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for item in chunks {
+        let encoded = item
+            .as_str()
+            .ok_or_else(|| "plugin TTS stream chunk is not base64 text".to_owned())?;
+        if encoded.is_empty() {
+            continue;
+        }
+        let bytes = BASE64
+            .decode(encoded)
+            .map_err(|error| format!("plugin TTS stream chunk is not valid base64: {error}"))?;
+        total = total.saturating_add(bytes.len());
+        if total > STREAM_SENTENCE_BYTE_CAP {
+            break;
+        }
+        out.push(bytes);
+    }
+    Ok(out)
 }
 
 /// `register_transcription_provider` object bridged into [`SttProvider`].

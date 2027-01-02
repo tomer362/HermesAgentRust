@@ -1377,6 +1377,130 @@ async fn reply_and_media_context_reach_the_turn_text() {
 }
 
 #[tokio::test]
+async fn voice_notes_are_transcribed_echoed_and_replaced_in_turn_text() {
+    struct FakeVoiceTranscriber {
+        calls: StdMutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl crate::inbound_transcription::VoiceTranscriber for FakeVoiceTranscriber {
+        async fn transcribe(
+            &self,
+            _profile: &std::path::Path,
+            path: &std::path::Path,
+        ) -> Result<String, String> {
+            self.calls.lock().unwrap().push(path.display().to_string());
+            Ok("hello from voice".to_owned())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("voice.ogg");
+    std::fs::write(&clip, b"clip").unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform::default());
+    let transcriber = Arc::new(FakeVoiceTranscriber {
+        calls: StdMutex::new(Vec::new()),
+    });
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        GatewaySettings::default(),
+        None,
+        Some(pairing),
+        routes,
+        runner,
+        Arc::new(move |name| vars.get(name).cloned()),
+    )
+    .with_voice_transcriber(Arc::clone(&transcriber) as _);
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    let mut event = dm("1", "what did I say?");
+    event.message_type = MessageType::Voice;
+    event.media.push(crate::platform::MediaAttachment {
+        kind: MessageType::Voice,
+        location: clip.display().to_string(),
+        mime_type: Some("audio/ogg".into()),
+        file_name: Some("voice.ogg".into()),
+    });
+    router.handle(event).await;
+    router.wait_idle().await;
+    assert_eq!(transcriber.calls.lock().unwrap().len(), 1);
+    let texts = platform.texts();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "🎙️ \"hello from voice\"");
+    assert!(
+        texts[1].starts_with("echo: \"hello from voice\"\n[User sent audio:"),
+        "{}",
+        texts[1]
+    );
+    assert!(texts[1].ends_with("what did I say?"), "{}", texts[1]);
+    assert!(
+        !texts[1].contains("voice message: 'voice.ogg'"),
+        "{}",
+        texts[1]
+    );
+
+    // Disabled STT leaves the audio note and never calls the transcriber.
+    let disabled = GatewaySettings {
+        stt_enabled: false,
+        ..GatewaySettings::default()
+    };
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform::default());
+    let transcriber = Arc::new(FakeVoiceTranscriber {
+        calls: StdMutex::new(Vec::new()),
+    });
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        disabled,
+        None,
+        Some(pairing),
+        routes,
+        runner,
+        Arc::new(move |name| vars.get(name).cloned()),
+    )
+    .with_voice_transcriber(Arc::clone(&transcriber) as _);
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    let mut event = dm("1", "captions stay");
+    event.message_type = MessageType::Voice;
+    event.media.push(crate::platform::MediaAttachment {
+        kind: MessageType::Voice,
+        location: clip.display().to_string(),
+        mime_type: Some("audio/ogg".into()),
+        file_name: Some("voice.ogg".into()),
+    });
+    router.handle(event).await;
+    router.wait_idle().await;
+    assert!(transcriber.calls.lock().unwrap().is_empty());
+    let texts = platform.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("[The user sent a voice message:"),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].ends_with("captions stay"), "{}", texts[0]);
+}
+
+#[tokio::test]
 async fn reset_policy_rotates_idle_routes_and_notifies_once() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");

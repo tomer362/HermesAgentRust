@@ -342,6 +342,11 @@ pub struct GatewaySettings {
     pub idle_exit_seconds: u64,
     /// Suppress bare silence narration (`*(silent)*`, `🔇`, `.`) on non-cron outbound delivery.
     pub filter_silence_narration: bool,
+    /// Auto-transcribe inbound voice notes (`gateway.stt_enabled` / legacy top-level
+    /// `stt_enabled` / `stt.enabled`, default true).
+    pub stt_enabled: bool,
+    /// Echo raw STT transcripts back to the chat (`stt.echo_transcripts`, default true).
+    pub stt_echo_transcripts: bool,
     pub platforms: BTreeMap<String, PlatformConfig>,
     pub kanban: KanbanRuntimeSettings,
 }
@@ -360,6 +365,8 @@ impl Default for GatewaySettings {
             write_sessions_json: true,
             idle_exit_seconds: 600,
             filter_silence_narration: true,
+            stt_enabled: true,
+            stt_echo_transcripts: true,
             platforms: BTreeMap::new(),
             kanban: KanbanRuntimeSettings::default(),
         }
@@ -530,6 +537,13 @@ impl GatewaySettings {
                     .map(str::to_owned)
             })
             .unwrap_or_default();
+        let stt_section = config.get("stt");
+        let stt_flag = |flat: &str, nested: &str, default: bool| {
+            coerce_bool(
+                pick(flat).or_else(|| stt_section.and_then(|section| section.get(nested))),
+                default,
+            )
+        };
         Self {
             unauthorized_dm_behavior: DmBehavior::parse(
                 pick("unauthorized_dm_behavior"),
@@ -549,6 +563,8 @@ impl GatewaySettings {
             write_sessions_json: coerce_bool(pick("write_sessions_json"), true),
             idle_exit_seconds,
             filter_silence_narration: coerce_bool(pick("filter_silence_narration"), true),
+            stt_enabled: stt_flag("stt_enabled", "enabled", true),
+            stt_echo_transcripts: stt_flag("stt_echo_transcripts", "echo_transcripts", true),
             platforms: merge_platforms(config, gateway),
             kanban: kanban_runtime_settings(config, env),
         }

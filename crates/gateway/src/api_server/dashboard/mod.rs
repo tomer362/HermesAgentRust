@@ -99,6 +99,7 @@ mod scope;
 mod session_depth;
 mod shared_metrics;
 mod skills_hub_admin;
+mod speech_schema;
 mod status_admin;
 mod transfer_admin;
 mod ui_preferences;
@@ -3944,8 +3945,9 @@ async fn config_defaults() -> Json<Value> {
 
 async fn config_schema(State(state): State<GatewayState>) -> Json<Value> {
     let root = state.profile_root.clone();
+    let memory_root = root.clone();
     let memory_options =
-        tokio::task::spawn_blocking(move || memory::memory_provider_schema_options(&root))
+        tokio::task::spawn_blocking(move || memory::memory_provider_schema_options(&memory_root))
             .await
             .unwrap_or_else(|_| vec![String::new()]);
     let mut fields = Map::new();
@@ -3967,6 +3969,7 @@ async fn config_schema(State(state): State<GatewayState>) -> Json<Value> {
         }
         fields.insert((*key).to_owned(), field);
     }
+    speech_schema::apply_speech_schema(&mut fields, &root);
     Json(json!({
         "fields": fields,
         "category_order": [

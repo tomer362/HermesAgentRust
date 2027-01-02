@@ -2970,6 +2970,7 @@ async fn openrouter_video_catalog_clamps_payload_caches_and_reports_cost() {
 struct FakeAudioProcessor {
     log: Arc<Mutex<Vec<String>>>,
     silk_bytes: Vec<u8>,
+    caf_bytes: Vec<u8>,
     passthrough_huge: bool,
     duration: Option<f64>,
     parts: Vec<Vec<u8>>,
@@ -2981,6 +2982,7 @@ impl FakeAudioProcessor {
         Self {
             log: Arc::new(Mutex::new(Vec::new())),
             silk_bytes: b"RIFF-silk-wav".to_vec(),
+            caf_bytes: b"RIFF-caf-wav".to_vec(),
             passthrough_huge: false,
             duration: None,
             parts: Vec::new(),
@@ -2992,6 +2994,7 @@ impl FakeAudioProcessor {
         Self {
             log: Arc::new(Mutex::new(Vec::new())),
             silk_bytes: b"RIFF-silk-wav".to_vec(),
+            caf_bytes: b"RIFF-caf-wav".to_vec(),
             passthrough_huge: true,
             duration: Some(duration),
             parts,
@@ -3050,6 +3053,23 @@ impl SttAudioProcessor for FakeAudioProcessor {
             .unwrap_or("audio");
         let output = output_dir.join(format!("{stem}.wav"));
         std::fs::write(&output, &self.silk_bytes).map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+
+    async fn caf_to_wav(
+        &self,
+        _runner: &dyn CommandRunner,
+        _profile: &std::path::Path,
+        input: &std::path::Path,
+        output_dir: &std::path::Path,
+    ) -> Result<PathBuf, String> {
+        self.log.lock().unwrap().push("caf".to_owned());
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio");
+        let output = output_dir.join(format!("{stem}.wav"));
+        std::fs::write(&output, &self.caf_bytes).map_err(|e| e.to_string())?;
         Ok(output)
     }
 
@@ -3480,6 +3500,129 @@ async fn transcription_command_normalize_and_silk_conversion_seams() {
     assert_eq!(value["transcript"], "silk transcript");
     assert_eq!(processor.log(), vec!["silk".to_owned()]);
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transcription_caf_conversion_local_audio_prep_and_local_fallback() {
+    // CAF voice notes convert to WAV before a remote provider upload.
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/audio/transcriptions");
+        (200, "caf transcript".to_owned(), "text/plain")
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+    ));
+    fixture.env("OPENAI_API_KEY", "stt-key");
+    let audio = fixture.write_file("voice.caf", b"caff-bytes");
+    let processor = Arc::new(FakeAudioProcessor::new());
+    let tool = TranscribeAudio::new(&fixture.profile).with_audio_processor(processor.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "caf transcript");
+    assert_eq!(processor.log(), vec!["caf".to_owned()]);
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body = body_text(&recorded[0]);
+        assert!(body.contains("filename=\"voice.wav\""), "{body}");
+        assert!(body.contains("RIFF-caf-wav"), "{body}");
+    }
+
+    // Local STT command gets ffmpeg-normalized WAV input for non-native containers.
+    let local_fixture = Fixture::new("stt:\n  provider: local_command\n");
+    local_fixture.env(
+        "HERMES_LOCAL_STT_COMMAND",
+        "fake-local --in={input_path} --outdir={output_dir} --lang={language} --model={model}",
+    );
+    let audio = local_fixture.write_file("local.mp3", b"ID3");
+    let runner = FakeRunner::new(|command| {
+        if command.starts_with("ffmpeg ") {
+            let output = command
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_matches('\'')
+                .to_owned();
+            std::fs::write(output, b"RIFF-normalized").unwrap();
+            return Ok(CommandOutput::default());
+        }
+        assert!(command.contains("fake-local"), "{command}");
+        assert!(command.contains("--in="), "{command}");
+        assert!(
+            command.contains(".wav") && !command.contains("local.mp3"),
+            "{command}"
+        );
+        let outdir = arg_value(command, "--outdir=").unwrap();
+        std::fs::write(
+            std::path::Path::new(&outdir).join("transcript.txt"),
+            "local transcript",
+        )
+        .unwrap();
+        Ok(CommandOutput::default())
+    });
+    let runner = Arc::new(runner);
+    let tool = TranscribeAudio::new(&local_fixture.profile).with_command_runner(runner.clone());
+    let value = parse(
+        &tool
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "local transcript");
+    let commands = runner.commands();
+    assert!(commands[0].starts_with("ffmpeg "), "{commands:?}");
+    assert!(commands[1].contains("fake-local"), "{commands:?}");
+
+    // Configured cloud provider failure falls back to the local STT command.
+    let (base, _calls) = serve(|_| (500, "upstream down".to_owned(), "text/plain")).await;
+    let fallback_fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  openai:\n    base_url: {base}\n    model: whisper-1\n"
+    ));
+    fallback_fixture.env("OPENAI_API_KEY", "stt-key");
+    fallback_fixture.env(
+        "HERMES_LOCAL_STT_COMMAND",
+        "fake-fallback --in={input_path} --outdir={output_dir}",
+    );
+    let audio = fallback_fixture.write_file("fallback.wav", b"RIFF-bytes");
+    let runner = FakeRunner::new(|command| {
+        if command.starts_with("ffprobe ") {
+            return Ok(CommandOutput {
+                status_code: 0,
+                stdout: "5.0\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if command.starts_with("ffmpeg ") {
+            let output = command
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_matches('\'')
+                .to_owned();
+            std::fs::write(output, b"m4a").unwrap();
+            return Ok(CommandOutput::default());
+        }
+        assert!(command.contains("fake-fallback"), "{command}");
+        let outdir = arg_value(command, "--outdir=").unwrap();
+        std::fs::write(
+            std::path::Path::new(&outdir).join("out.txt"),
+            "local fallback transcript",
+        )
+        .unwrap();
+        Ok(CommandOutput::default())
+    });
+    let tool =
+        TranscribeAudio::new(&fallback_fixture.profile).with_command_runner(Arc::new(runner));
+    let transcript = tool
+        .transcribe_file_with_local_fallback(&audio.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(transcript, "local fallback transcript");
 }
 
 #[tokio::test]
