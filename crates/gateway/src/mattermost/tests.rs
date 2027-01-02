@@ -757,3 +757,44 @@ async fn multiple_images_batch_posts_five_file_chunks_with_captions() {
         .await;
     assert!(!missing.success);
 }
+
+#[tokio::test]
+async fn per_channel_prompts_resolve_on_mattermost_posts() {
+    let (_fake, base) = mattermost_server().await;
+    let mut settings = config(&base);
+    settings.require_mention = false;
+    let platform = MattermostPlatform::new(settings)
+        .unwrap()
+        .with_extra(BTreeMap::from([(
+            "channel_prompts".to_owned(),
+            json!({"dm1": "Direct prompt", "chan1": "Channel prompt"}),
+        )]))
+        .with_env(allow_all_env());
+    let dm = platform
+        .normalize_event(&posted_event(
+            json!({"id": "p1", "user_id": "user1", "channel_id": "dm1", "message": "hi"}),
+            "D",
+            "alice",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dm.channel_prompt.as_deref(), Some("Direct prompt"));
+    let channel = platform
+        .normalize_event(&posted_event(
+            json!({"id": "p2", "user_id": "user1", "channel_id": "chan1", "message": "hi"}),
+            "O",
+            "alice",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(channel.channel_prompt.as_deref(), Some("Channel prompt"));
+    let other = platform
+        .normalize_event(&posted_event(
+            json!({"id": "p3", "user_id": "user1", "channel_id": "other", "message": "hi"}),
+            "O",
+            "alice",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other.channel_prompt, None);
+}

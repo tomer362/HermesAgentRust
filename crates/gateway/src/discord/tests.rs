@@ -735,6 +735,112 @@ fn platform_filters_mentions_channels_bots_and_duplicates() {
 }
 
 #[test]
+fn live_config_watcher_refreshes_discord_gates_and_channel_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml");
+    let write = |body: &str| std::fs::write(&config_path, body).unwrap();
+    let initial_extra = BTreeMap::from([
+        ("allowed_channels".to_owned(), json!(["600", "900"])),
+        (
+            "channel_prompts".to_owned(),
+            json!({"600": "Research mode", "700": "Root prompt"}),
+        ),
+        ("allowed_users".to_owned(), json!(["alice", "42"])),
+        ("allowed_roles".to_owned(), json!(["2"])),
+        ("allow_bots".to_owned(), json!("none")),
+    ]);
+    write(
+        "platforms:\n  discord:\n    enabled: true\n    allowed_channels: ['600', '900']\n    channel_prompts:\n      '600': 'Research mode'\n      '700': 'Root prompt'\n    allowed_users: ['alice', '42']\n    allowed_roles: ['2']\n    allow_bots: none\n",
+    );
+    let platform = platform_with_bot("http://127.0.0.1:1")
+        .with_config(DiscordConfig::from_extra(&initial_extra, &|_| None))
+        .with_platform_extra(initial_extra)
+        .with_profile(dir.path())
+        .with_live_config_watch()
+        .with_allowed_users(["111".to_owned(), "42".to_owned()]);
+    platform
+        .username_to_id
+        .lock()
+        .unwrap()
+        .insert("alice".to_owned(), "111".to_owned());
+    let message = |id: &str, channel: &str, content: &str| {
+        json!({
+            "id": id, "channel_id": channel, "guild_id": "700", "content": content,
+            "type": 0, "author": {"id": "200", "username": "ann", "bot": false},
+        })
+    };
+    let first = platform
+        .event_from_payload(&message("m1", "600", "<@1100> hello"))
+        .unwrap();
+    assert_eq!(first.channel_prompt.as_deref(), Some("Research mode"));
+    // Thread messages inherit the parent channel prompt when the thread has no entry.
+    let thread = platform
+        .event_from_payload(&json!({
+            "id": "t1", "channel_id": "900", "guild_id": "700", "content": "<@1100> thread",
+            "type": 0, "channel_type": 11, "parent_id": "700", "channel_name": "topic",
+            "author": {"id": "200", "username": "ann", "bot": false},
+        }))
+        .unwrap();
+    assert_eq!(thread.channel_prompt.as_deref(), Some("Root prompt"));
+
+    // Edit config: new allowed channel/prompt, free-response (no mention), open bots, and a new
+    // allowlist. The next event picks all of this up without a reconnect.
+    write(
+        "platforms:\n  discord:\n    enabled: true\n    require_mention: false\n    allowed_channels: ['601']\n    channel_prompts:\n      '601': 'New mode'\n    allowed_users: ['bob']\n    allowed_roles: ['9']\n    allow_bots: all\n",
+    );
+    assert!(
+        platform
+            .event_from_payload(&message("m2", "600", "<@1100> old channel"))
+            .is_none()
+    );
+    let updated = platform
+        .event_from_payload(&message("m3", "601", "free without mention"))
+        .unwrap();
+    assert_eq!(updated.text, "free without mention");
+    assert_eq!(updated.channel_prompt.as_deref(), Some("New mode"));
+    let bot_message = platform
+        .event_from_payload(&json!({
+            "id": "m4", "channel_id": "601", "guild_id": "700", "content": "bot loop",
+            "type": 0, "author": {"id": "999", "username": "other-bot", "bot": true},
+        }))
+        .unwrap();
+    assert_eq!(bot_message.channel_prompt.as_deref(), Some("New mode"));
+    let users = platform.allowed_users_snapshot();
+    assert_eq!(users, HashSet::from(["bob".to_owned()]));
+    assert_eq!(
+        *platform.configured_allowed_users.lock().unwrap(),
+        HashSet::from(["bob".to_owned()])
+    );
+    assert_eq!(
+        *platform.allowed_roles.lock().unwrap(),
+        HashSet::from(["9".to_owned()])
+    );
+
+    // A malformed edit keeps the last good gates; the next valid edit applies.
+    write("platforms: [not valid yaml\n");
+    let kept = platform
+        .event_from_payload(&message("m5", "601", "still works"))
+        .unwrap();
+    assert_eq!(kept.channel_prompt.as_deref(), Some("New mode"));
+    write(
+        "platforms:\n  discord:\n    enabled: true\n    require_mention: false\n    allowed_channels: ['602']\n    channel_prompts:\n      '602': 'Third mode'\n    allowed_users: ['7']\n    allowed_roles: ['3']\n",
+    );
+    let third = platform
+        .event_from_payload(&message("m6", "602", "recovered"))
+        .unwrap();
+    assert_eq!(third.channel_prompt.as_deref(), Some("Third mode"));
+    assert!(
+        platform
+            .event_from_payload(&message("m7", "601", "old channel again"))
+            .is_none()
+    );
+    assert_eq!(
+        platform.allowed_users_snapshot(),
+        HashSet::from(["7".to_owned()])
+    );
+}
+
+#[test]
 fn attachments_media_and_mentions_are_normalized() {
     let event = message_event(&json!({
         "id": "20", "channel_id": "500", "content": "see", "type": 0,

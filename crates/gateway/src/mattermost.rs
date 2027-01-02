@@ -1365,6 +1365,11 @@ impl MattermostPlatform {
             .get("create_at")
             .and_then(Value::as_i64)
             .map(|milliseconds| milliseconds as f64 / 1000.0);
+        let channel_prompt = crate::channel_config::resolve_channel_prompt(
+            &self.platform_config.extra,
+            &channel_id,
+            None,
+        );
         Some(MessageEvent {
             text,
             message_type,
@@ -1374,6 +1379,7 @@ impl MattermostPlatform {
             reply_to_message_id: root_id,
             reply_to_text: None,
             reply_to_is_own_message: false,
+            channel_prompt,
             timestamp,
             admission_seq: None,
         })

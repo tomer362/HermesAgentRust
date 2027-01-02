@@ -2391,3 +2391,88 @@ async fn command_menu_registers_scopes_prioritizes_forums_and_reports_failures()
     );
     assert!(!telegram.ensure_forum_commands("not-a-chat").await);
 }
+
+#[tokio::test]
+async fn channel_prompts_resolve_for_dm_topics_and_inherit_parent_chat() {
+    let (_fake, base) = server().await;
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert(
+        "channel_prompts".into(),
+        json!({
+            "42": "DM prompt",
+            "777": "Topic prompt",
+        }),
+    );
+    let telegram = Arc::new(platform(&base).with_config(config));
+    let (sender, mut receiver) = mpsc::channel(8);
+    let mut albums = AlbumBuffer::new();
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 1, "date": 1_700_000_000, "text": "plain dm",
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let plain = receiver.recv().await.unwrap();
+    assert_eq!(plain.channel_prompt.as_deref(), Some("DM prompt"));
+
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 2, "date": 1_700_000_001, "text": "topic dm",
+                        "message_thread_id": 777, "is_topic_message": true,
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let topic = receiver.recv().await.unwrap();
+    assert_eq!(topic.source.thread_id.as_deref(), Some("777"));
+    assert_eq!(topic.channel_prompt.as_deref(), Some("Topic prompt"));
+
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 3, "date": 1_700_000_002, "text": "inherited dm topic",
+                        "message_thread_id": 888, "is_topic_message": true,
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let inherited = receiver.recv().await.unwrap();
+    assert_eq!(
+        inherited.channel_prompt.as_deref(),
+        Some("DM prompt"),
+        "topic without its own entry inherits the parent chat prompt"
+    );
+}

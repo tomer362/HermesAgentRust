@@ -141,14 +141,14 @@ preserving existing text transport behavior.
 - Discord: bot-loop guard outer bound beyond the tag window; full approval requester-binding/
   retirement lifecycle beyond the shared gateway approval registry binding
   (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); voice-channel playback/libopus loading (voice-message
-  upload + ffmpeg transcode seam are ported); interaction snapshot refresh is host-provided rather
-  than an automatic config-file watcher; Discord model-picker usage-window plan metadata beyond
-  `model_labels`/`plan_line` and `approvals.discord_prompt_timeout` UI timers are not ported (the
-  shared approval registry timeout still retires cards); expensive-model confirmation now ships
-  through the injectable `ModelWarningCallback` seam.
-- Slack: full `slack_tokens.json` metadata beyond token/team identity (upstream itself only reads
-  `token`/`team_name`); voice clips are classified and cached as audio (no separate native Slack
-  voice-note upload API).
+  upload + ffmpeg transcode seam are ported); Discord model-picker usage-window plan metadata
+  beyond `model_labels`/`plan_line` and `approvals.discord_prompt_timeout` UI timers are not ported
+  (the shared approval registry timeout still retires cards); expensive-model confirmation now
+  ships through the injectable `ModelWarningCallback` seam. The profile `config.yaml` live gate
+  watcher and per-channel prompt resolution are implemented in the depth slice 6 section below.
+- Slack: saved `slack_tokens.json` metadata (`team_id`, `team_name`, bot user/name) now fills sparse
+  `auth.test` identity fields (depth slice 6); voice clips are classified and cached as audio (no
+  separate native Slack voice-note upload API).
 - Shared media: HEIC/AVIF/TIFF/SVG transcoding requires an external ffmpeg/rasterizer
   (`rsvg-convert` or `inkscape`) and returns explicit guidance when absent; remote sandbox
   fetches (SSH/Modal/Daytona/Vercel) are not ported.
@@ -388,13 +388,18 @@ tests.
   captions; Email loopback multi-image single multipart message.
 
 ## Remaining gaps
-- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, catch-up replay windows,
-  model/choice picker opener-authority fields beyond requester/allowlist, and picker reaction
-  redaction for choice pickers (model pickers redact).
-- Discord: full approval requester-binding beyond shared registry, voice-channel playback,
-  config-file watcher for authorization refresh, and per-channel prompt/no-thread channel config.
-- Slack: full `slack_tokens.json` metadata beyond token/team identity and native Slack voice-note
-  upload; native task-card fallback text remains gateway-owned.
+- Matrix: Olm/Megolm E2EE, encrypted media, cross-signing, and picker reaction redaction for
+  choice pickers (model pickers redact) remain unported. Opt-in catch-up replay windows
+  (`catch_up_window_seconds`, persisted sync checkpoint, startup grace/exemption replay and
+  rate-limit preservation) and picker opener/approver/admin authority fields are implemented in
+  depth slice 6 below.
+- Discord: full approval requester-binding beyond shared registry and voice-channel playback
+  remain unported. The profile `config.yaml` live gate watcher (channel/mention/bot gates and
+  allowlists) and per-channel prompt resolution are implemented in depth slice 6 below; no-thread
+  channel config remains minimal (`auto_thread` only on this base).
+- Slack: native Slack voice-note upload remains unported; native task-card fallback text remains
+  gateway-owned. Saved token metadata beyond token/team identity now feeds sparse `auth.test`
+  identity fields (depth slice 6).
 - Cross-platform: channel-directory discovery/alias resolution, Slack username/user-target
   resolution, plugin target parser/validator/standalone sender seams, router turn-reply markdown
   image batching, CLI session mirroring, cron duplicate-target skip and direct router/webhook
@@ -402,3 +407,119 @@ tests.
   `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md` ("Channel directory, target resolution and
   outbound reply delivery depth slice 4"); remaining gaps there cover live Discord/Telegram
   channel enumeration, Python plugin discovery in the Rust CLI and streamed reply image rescan.
+
+---
+
+# Platform messaging depth slice 6: live config, channel prompts, Matrix catch-up and picker authority
+
+Bounded follow-up closing the Discord config watcher/per-channel prompt, Matrix catch-up/picker
+authority and Slack saved-token metadata gaps without changing existing transports, authz,
+approvals or tests. Shared central edits are narrow (`MessageEvent.channel_prompt` and
+`TurnRequest.channel_prompt`).
+
+## Implemented
+
+### Per-channel prompts (`crates/gateway/src/channel_config.rs`, `platform.rs`, `router.rs`, `api_server/mod.rs`)
+- `resolve_channel_prompt(extra, channel_id, parent_id)` ports upstream
+  `gateway/platforms/base.py`: exact channel/topic id first, then parent chat id; blank or
+  non-scalar entries count as absent.
+- `MessageEvent` carries an optional `channel_prompt` (`#[serde(default)]`, omitted when `None`),
+  resolved by Discord (message and interaction events, thread children inherit parent prompts),
+  Slack (message and slash events), Telegram (private topic thread id first, then parent chat id)
+  and Mattermost (`channel_id`).
+- `TurnRequest.channel_prompt` forwards the resolved prompt to the turn runner; the API server
+  runtime layers it as the per-turn ephemeral `ChatTurn.system_prompt` after the persisted profile
+  prompt (never persisted into the session prompt), matching upstream's ephemeral prompt behavior.
+
+### Discord live config watcher (`crates/gateway/src/live_config.rs`, `discord.rs`, `discord/live_config.rs`, `discord/allowlist.rs`)
+- `LiveConfigWatch` watches `<profile>/config.yaml` file identity (`len` + modification time, plus
+  Unix device/inode/ctime) with `load_platform_extra` running the strict `GatewaySettings::load`
+  parse (never the env-only fallback): unchanged config costs one stat, a changed file reloads
+  one platform's `extra`, malformed/unreadable edits keep the last good snapshot, and the same
+  failed version is retried (with the warning emitted once per version) until a good save or
+  transient read recovery. `poll_with` is the deterministic injectable seam for tests.
+- Discord entry installs the watcher for profile-backed adapters; inbound message admission and
+  interaction/slash/component authorization refresh live gates before deciding:
+  channel allow/ignore/free-response lists, `require_mention`, `thread_require_mention`,
+  `allow_bots`, and the interaction user/role allowlist (`allow_from`/`allowed_users`/
+  `allowed_roles`, env-first precedence and operator env values still winning). Previously mapped
+  usernames resolve to IDs through the retained username map while raw configured entries stay
+  available for later resolution passes; channel prompt lookups use the freshly loaded extra.
+  An absent platform block clears extra keys like upstream; approval mention lists follow the live
+  allowlist. A failed reload leaves all gates/allowlists at the last good values.
+- Per-channel prompt resolution also works through the live extra for Discord messages/interactions
+  (threads inherit the parent channel prompt), and tests cover edit/unrelated-edit/failed-edit
+  sequences against real `config.yaml` files.
+
+### Matrix opt-in catch-up replay (`crates/gateway/src/matrix/catch_up.rs`, `matrix.rs`)
+- `MatrixConfig.catch_up_window_seconds` parses `platforms.matrix.extra.catch_up_window_seconds`
+  clamped to `0..86400` (invalid/negative/boolean values disable it).
+- `<profile>/platforms/matrix/store/sync_token.json` stores `{user_id, next_batch, saved_at}`
+  atomically (temp + rename, 0600 on Unix, BOM/wrong-user/corrupt/invalid rows ignored, temp
+  cleaned on write failure). The inbound listener checkpoints `next_batch` before dispatching each
+  batch when catch-up is enabled; a disabled window removes a stale checkpoint; send-only
+  adapters (`connect` without `listen`) never sync or touch the checkpoint.
+- On start with a saved cursor the listener resumes with `since=<token>&full_state=true`, selects
+  startup-grace exemptions via `select_catch_up_ids` (window floor bounded by `saved_at - 5s`,
+  newest 20 events per room and 100 overall, excludes own-join rooms detected from timeline/state
+  membership joins and own-sender events), retries throttles/transient failures on the same cursor
+  with injectable delays (`with_catch_up_retry_delays`, default 2/4/8 s; fake clock via
+  `with_clock_secs`), fails the connect when a throttle outlasts the retry budget while keeping
+  the cursor byte-for-byte, and falls back to a tokenless sync for rejected cursors (4xx except
+  429) or non-throttle failures.
+- Startup grace drops timestamped events older than `startup_ts - 5s` unless exempted, counts
+  skipped events and emits the upstream-style one-shot `Matrix: initial sync skipped ...` summary
+  (naming `catch_up_window_seconds` when disabled). Events without timestamps keep existing
+  behavior; no new background timers are introduced.
+
+### Matrix picker opener authority (`crates/gateway/src/matrix/picker.rs`, `approval.rs`)
+- Picker metadata `prompt_authority` (or `authority`) now binds cards to the opener: `requester_id`
+  / `requester_user_id` / `user_id`, optional `requester_name`, `chat_type`, `approvers`
+  (wildcard `*`, ids/CSV) and `approvers_only` (ignored for pickers like upstream's empty command
+  list). Platform `allow_admin_from` (DM) / `group_allow_admin_from` admins answer any card of
+  that chat scope. An absent/empty authority keeps existing behavior, and legacy
+  `requester_user_id` binding still returns the picker requester notice.
+- `ApprovalAuthority::check_picker` implements the shared refusal (`Only <name> can answer this
+  approval.` / admins-only text); refusals leave the prompt pending for its real opener/approver.
+
+### Slack saved-token metadata (`crates/gateway/src/slack/workspaces.rs`, `slack.rs`)
+- `slack_tokens.json` entries parse into `SavedSlackToken` (`team_key`, `token`, `team_id`,
+  `team_name`, `bot_user_id`/`user_id`, `bot_name`/`user_name`), deduplicated by token and skipped
+  when blank. `configured_bot_tokens` keeps its order/dedupe behavior.
+- `connect` merges saved metadata into sparse `auth.test` results (team id falls back to the file
+  key, team/bot labels/user id fill only missing fields; authenticated values always win), so
+  workspaces register identity even when the auth response omits team/user fields.
+
+## Tests
+- `channel_config`: exact/parent resolution, blank fallthrough, malformed/null/non-map handling.
+- Router: channel prompt propagates to `TurnRequest.channel_prompt` and absent prompts stay `None`.
+- Discord: real `config.yaml` live edit refreshes allowed/ignored channels, free-response mention
+  gate, open-bot gate, channel prompts (including thread parent inheritance), allowlists and roles;
+  malformed edits keep last good state and the next good edit applies; `live_config` unit tests
+  cover reload/no-op/malformed retry/injected transient failure/missing platform block.
+- Matrix: unit tests for window clamp/checkpoint round-trip/BOM/user guard/cleanup/selection caps/
+  own-join/own-sender/grace summaries/rate-limit classification; loopback catch-up replay once
+  (window bounds, saved cursor, full_state, checkpoint advance, second start replays none),
+  rate-limit cursor preservation + mixed 429/502 retry recovery, rejected cursor tokenless
+  fallback, send-only connect checkpoint untouched, picker `prompt_authority` requester refusal,
+  admin approval and listed approver resolution.
+- Slack: saved-token metadata parse/dedupe/fallback and fake-API sparse `auth.test` workspace
+  registration; Slack channel prompt resolution on inbound messages and slash envelopes.
+- Telegram: DM/topic prompt resolution and parent-chat inheritance; Mattermost per-channel prompt
+  resolution. All existing gateway library tests pass unchanged (1015 total).
+
+## Remaining gaps
+- Matrix: Olm/Megolm E2EE, encrypted media and cross-signing/key verification remain unported;
+  catch-up has no E2EE decrypted-backlog phase (no delayed decrypt tasks) and only resumes
+  plaintext timelines. Choice-picker reaction redaction on expiry/resolution is not on this base;
+  Matrix channel prompts are not wired (upstream Matrix does not expose `channel_prompts`).
+- Discord: voice-channel playback/libopus loading, full approval prompt-timeout UI timers and
+  model-picker plan metadata remain gaps; live config watching is Discord-only (Slack/Telegram
+  still resolve channel prompts/allowlists from connect-time config; router-level message authz
+  remains gateway-startup settings). `no_thread_channels`/free-response auto-thread gates are not
+  on this base.
+- Slack: native Slack voice-note upload is not ported (voice clips still upload as ordinary
+  external files and inbound clips cache as audio); saved metadata only fills sparse auth
+  identities, no extra workspace routing fields are interpreted.
+- Other messaging adapters keep their existing gaps (`docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`,
+  `docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md`).

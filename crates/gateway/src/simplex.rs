@@ -696,6 +696,7 @@ impl SimplexPlatform {
             reply_to_message_id: None,
             reply_to_text: None,
             reply_to_is_own_message: false,
+            channel_prompt: None,
             timestamp,
             admission_seq: None,
         };

@@ -2293,6 +2293,20 @@ impl TelegramPlatform {
         let Some(mut event) = message_event(message) else {
             return true;
         };
+        if let Some(config) = self.config.as_ref() {
+            let thread_key = event
+                .source
+                .thread_id
+                .as_deref()
+                .filter(|id| !id.is_empty());
+            let prompt_key = thread_key.unwrap_or(event.source.chat_id.as_str());
+            let prompt_parent = thread_key.map(|_| event.source.chat_id.as_str());
+            event.channel_prompt = crate::channel_config::resolve_channel_prompt(
+                &config.extra,
+                prompt_key,
+                prompt_parent,
+            );
+        }
         let bot = self.bot();
         if !self.should_process_message(message, &event, bot.as_ref()) {
             return true;

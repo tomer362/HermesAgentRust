@@ -2684,7 +2684,7 @@ impl AgentTurnRunner {
     ) -> Result<String> {
         let steer = request.steer.clone();
         let turn = ChatTurn {
-            system_prompt: None,
+            system_prompt: request.channel_prompt.clone(),
             history: Vec::new(),
             user_message: request.text.clone(),
             first_user: request.text,

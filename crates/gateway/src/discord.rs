@@ -56,6 +56,7 @@ mod commands;
 mod debounce;
 mod forum;
 mod interactions;
+mod live_config;
 mod liveness;
 mod media_batch;
 mod model_picker;
@@ -538,7 +539,10 @@ pub struct DiscordPlatform {
     configured_proxy: Option<String>,
     allowed_users: Mutex<HashSet<String>>,
     allowed_roles: Mutex<HashSet<String>>,
-    configured_allowed_users: HashSet<String>,
+    configured_allowed_users: Mutex<HashSet<String>>,
+    extra: BTreeMap<String, Value>,
+    live_gates: Mutex<live_config::DiscordLiveGates>,
+    live_config: Mutex<Option<crate::live_config::LiveConfigWatch>>,
     username_to_id: Mutex<HashMap<String, String>>,
     guilds: Mutex<HashSet<String>>,
     bot_tag_debounce: Mutex<BotTagDebounce>,
@@ -1083,7 +1087,13 @@ impl DiscordPlatform {
             configured_proxy: None,
             allowed_users: Mutex::new(HashSet::new()),
             allowed_roles: Mutex::new(HashSet::new()),
-            configured_allowed_users: HashSet::new(),
+            configured_allowed_users: Mutex::new(HashSet::new()),
+            extra: BTreeMap::new(),
+            live_gates: Mutex::new(live_config::DiscordLiveGates::from_config(
+                &DiscordConfig::default(),
+                &BTreeMap::new(),
+            )),
+            live_config: Mutex::default(),
             username_to_id: Mutex::default(),
             guilds: Mutex::default(),
             bot_tag_debounce: Mutex::new(BotTagDebounce::default()),
@@ -1161,6 +1171,32 @@ impl DiscordPlatform {
         self
     }
 
+    /// Attach the platform `extra` block (live channel gates and per-channel prompts).
+    #[must_use]
+    pub fn with_platform_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        self.extra = extra;
+        let gates = live_config::DiscordLiveGates::from_config(&self.config, &self.extra);
+        *self
+            .live_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = gates;
+        self
+    }
+
+    /// Watch the profile's `config.yaml` and refresh gate lists/channel prompts without a reconnect.
+    #[must_use]
+    pub fn with_live_config_watch(self) -> Self {
+        if let Some(profile) = self.profile.clone() {
+            *self
+                .live_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                crate::live_config::LiveConfigWatch::new(profile, "discord", self.extra.clone()),
+            );
+        }
+        self
+    }
+
     /// Install a selection-warning guard for the Discord model picker (expensive model, policy).
     #[must_use]
     pub fn with_model_warning(self, callback: ModelWarningCallback) -> Self {
@@ -1184,7 +1220,61 @@ impl DiscordPlatform {
             .unwrap_or_else(media::TranscodeTools::discover)
     }
 
+    fn refresh_live_config(&self) {
+        let polled = {
+            let mut watch = self
+                .live_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(watch) = watch.as_mut() else {
+                return;
+            };
+            watch.poll()
+        };
+        match polled {
+            crate::live_config::LiveConfigPoll::Unchanged => {}
+            crate::live_config::LiveConfigPoll::Failed { error, first_time } => {
+                if first_time {
+                    eprintln!(
+                        "[discord] config.yaml changed but cannot be loaded; keeping the current gates: {error}"
+                    );
+                }
+            }
+            crate::live_config::LiveConfigPoll::Reloaded(extra) => {
+                let env = |name: &str| self.env_value(name);
+                let gates = live_config::DiscordLiveGates::from_extra(&extra, &env);
+                let username_map = self.username_to_id_snapshot();
+                let allowlist = live_config::derive_live_allowlist(&extra, &env, &username_map);
+                *self
+                    .live_gates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = gates;
+                *self
+                    .configured_allowed_users
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    allowlist.configured_users;
+                *self
+                    .allowed_users
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = allowlist.users;
+                *self
+                    .allowed_roles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = allowlist.roles;
+            }
+        }
+    }
+
+    fn live_gates_snapshot(&self) -> live_config::DiscordLiveGates {
+        self.live_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn refresh_authorization_snapshot(&self) {
+        self.refresh_live_config();
         let refresh = self
             .authorization_refresh
             .lock()
@@ -1208,7 +1298,10 @@ impl DiscordPlatform {
     #[must_use]
     pub fn with_allowed_users(mut self, users: impl IntoIterator<Item = String>) -> Self {
         let users: HashSet<String> = users.into_iter().collect();
-        self.configured_allowed_users = users.clone();
+        *self
+            .configured_allowed_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = users.clone();
         self.allowed_users = Mutex::new(users);
         self
     }
@@ -1257,6 +1350,11 @@ impl DiscordPlatform {
             config.text_batch_delay_seconds,
             config.text_batch_split_delay_seconds,
         ));
+        let gates = live_config::DiscordLiveGates::from_config(&config, &self.extra);
+        *self
+            .live_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = gates;
         self.config = config;
         self
     }
@@ -1682,6 +1780,8 @@ impl DiscordPlatform {
         now: std::time::Instant,
         claim_dedup: bool,
     ) -> Option<MessageEvent> {
+        self.refresh_live_config();
+        let gates = self.live_gates_snapshot();
         let bot_id = self.bot().map(|bot| bot.id).unwrap_or_default();
         let author_id = message
             .get("author")
@@ -1698,7 +1798,7 @@ impl DiscordPlatform {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_continuation(message, now);
-            match self.config.allow_bots {
+            match gates.allow_bots {
                 AllowBots::None => return None,
                 AllowBots::Mentions => {
                     if !tagged && !debounce_continuation {
@@ -1730,29 +1830,26 @@ impl DiscordPlatform {
             parse_message(message, Some(&bot_id), Some(&cache))?
         };
         if !parsed.is_dm {
-            let allowed = &self.config.allowed_channels;
+            let allowed = &gates.allowed_channels;
             if !allowed.is_empty()
                 && !allowed.iter().any(|key| key == "*")
                 && !parsed.channel_keys.iter().any(|key| allowed.contains(key))
             {
                 return None;
             }
-            let ignored = &self.config.ignored_channels;
+            let ignored = &gates.ignored_channels;
             if ignored.iter().any(|key| key == "*")
                 || parsed.channel_keys.iter().any(|key| ignored.contains(key))
             {
                 return None;
             }
-            let free = &self.config.free_response_channels;
+            let free = &gates.free_response_channels;
             let is_free = free.iter().any(|key| key == "*")
                 || parsed.channel_keys.iter().any(|key| free.contains(key));
-            if self.config.require_mention
-                && !is_free
-                && !parsed.mention_prefix
-                && !debounce_continuation
+            if gates.require_mention && !is_free && !parsed.mention_prefix && !debounce_continuation
             {
                 let participated_thread = parsed.event.source.chat_type == ChatType::Thread
-                    && !self.config.thread_require_mention
+                    && !gates.thread_require_mention
                     && self
                         .bot_threads
                         .lock()
@@ -1770,6 +1867,10 @@ impl DiscordPlatform {
                 .record(message, &bot_id, now);
         }
         let mut event = parsed.event;
+        event.channel_prompt = gates.channel_prompt(
+            &event.source.chat_id,
+            event.source.parent_chat_id.as_deref(),
+        );
         if event.text.trim().is_empty() {
             if event.media.is_empty() {
                 return None;
@@ -2710,6 +2811,10 @@ impl DiscordPlatform {
             MessageType::Text
         };
         event.message_id = event.source.message_id.clone();
+        event.channel_prompt = self.live_gates_snapshot().channel_prompt(
+            &event.source.chat_id,
+            event.source.parent_chat_id.as_deref(),
+        );
         Some(event)
     }
 
@@ -2728,6 +2833,7 @@ impl DiscordPlatform {
         if kind == 2 || kind == 3 || kind == 5 {
             self.refresh_authorization_snapshot();
         }
+        let gates = self.live_gates_snapshot();
         let allowed_users = self
             .allowed_users
             .lock()
@@ -2749,9 +2855,9 @@ impl DiscordPlatform {
         if kind == 2 {
             let env = |name: &str| self.env_value(name);
             let allowed_channels: HashSet<String> =
-                self.config.allowed_channels.iter().cloned().collect();
+                gates.allowed_channels.iter().cloned().collect();
             let ignored_channels: HashSet<String> =
-                self.config.ignored_channels.iter().cloned().collect();
+                gates.ignored_channels.iter().cloned().collect();
             if let Err(reason) = slash_authorization(
                 payload,
                 &allowed_users,
@@ -3262,6 +3368,7 @@ impl DiscordPlatform {
         if !self.config.approval_mentions {
             return (None, Vec::new());
         }
+        self.refresh_live_config();
         let mut ids: Vec<String> = self
             .allowed_users
             .lock()
@@ -4461,7 +4568,8 @@ pub fn entry() -> PlatformEntry {
                     let proxy_url = config.extra.get("proxy_url").and_then(Value::as_str);
                     let mut platform = platform
                         .with_proxy_url(proxy_url)
-                        .with_config(discord_config);
+                        .with_config(discord_config)
+                        .with_platform_extra(config.extra.clone());
                     if let Some(url) = gateway_url {
                         platform = platform.with_gateway_url(&url);
                     }
@@ -4469,7 +4577,8 @@ pub fn entry() -> PlatformEntry {
                         let root = std::path::PathBuf::from(root);
                         platform = platform
                             .with_media_policy(MediaPolicy::from_profile(&root))
-                            .with_profile(root);
+                            .with_profile(root)
+                            .with_live_config_watch();
                     }
                     let allowed_users = config
                         .extra

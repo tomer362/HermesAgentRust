@@ -1302,6 +1302,7 @@ impl BuzzPlatform {
             reply_to_message_id: reply_parent_id,
             reply_to_text: reply_meta.as_ref().map(|(_, snippet)| snippet.clone()),
             reply_to_is_own_message: reply_to_is_own,
+            channel_prompt: None,
             timestamp: (created_at > 0).then_some(created_at as f64),
             admission_seq: None,
         };

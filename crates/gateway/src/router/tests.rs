@@ -100,6 +100,7 @@ impl Platform for StubPlatform {
 struct StubRunner {
     seen: StdMutex<Vec<(String, String)>>,
     model_overrides: StdMutex<Vec<Option<ModelOverride>>>,
+    channel_prompts: StdMutex<Vec<Option<String>>>,
     notices: StdMutex<VecDeque<String>>,
     release: Notify,
     started: Notify,
@@ -126,6 +127,10 @@ impl TurnRunner for StubRunner {
             .lock()
             .unwrap()
             .push(request.model_override.clone());
+        self.channel_prompts
+            .lock()
+            .unwrap()
+            .push(request.channel_prompt.clone());
         if request.text.starts_with("slow") {
             self.started.notify_one();
             tokio::select! {
@@ -228,6 +233,26 @@ async fn an_allowed_dm_runs_a_turn_and_replies_to_the_message() {
     let seen = h.runner.seen.lock().unwrap().clone();
     assert_eq!(seen[0].0, seen[1].0);
     assert!(!h.router.is_busy("agent:main:telegram:dm:1"));
+}
+
+#[tokio::test]
+async fn channel_prompt_travels_to_the_turn_request_ephemeral_system_prompt() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    let mut event = dm("1", "hi");
+    event.channel_prompt = Some("Answer in haiku.".to_owned());
+    h.router.handle(event).await;
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.runner.channel_prompts.lock().unwrap().as_slice(),
+        &[Some("Answer in haiku.".to_owned())]
+    );
+    // Events without a resolved channel prompt keep the None field.
+    h.router.handle(dm("1", "again")).await;
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.runner.channel_prompts.lock().unwrap().as_slice(),
+        &[Some("Answer in haiku.".to_owned()), None]
+    );
 }
 
 #[tokio::test]

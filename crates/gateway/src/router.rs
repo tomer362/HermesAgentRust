@@ -100,6 +100,9 @@ pub struct TurnRequest {
     pub session_key: Option<String>,
     /// Session-scoped `/model` override persisted on the route (non-secret keys only).
     pub model_override: Option<ModelOverride>,
+    /// Per-channel/topic ephemeral prompt layered onto the profile system prompt for this turn
+    /// only (never persisted into the session prompt).
+    pub channel_prompt: Option<String>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -1974,6 +1977,7 @@ impl GatewayRouter {
             approval,
             session_key: Some(key.to_owned()),
             model_override: self.routes.model_override(key),
+            channel_prompt: event.channel_prompt.clone(),
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
