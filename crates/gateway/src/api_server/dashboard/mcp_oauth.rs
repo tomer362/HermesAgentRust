@@ -217,9 +217,11 @@ fn html_page(status: StatusCode, body: &'static str) -> Response {
 
 /// `GET /oauth/client-metadata.json`: host the public CIMD document for self-hosted deployments
 /// that point `oauth.client_metadata_url` at this origin. Public (the authorization server
-/// fetches it without dashboard credentials) and token-free.
-pub(super) async fn client_metadata_document() -> Response {
-    let document = CimdDocument::hermes_default();
+/// fetches it without dashboard credentials) and token-free. A valid profile-published document
+/// (`<profile>/oauth/client-metadata.json`) wins; otherwise the built-in default is served.
+pub(super) async fn client_metadata_document(State(state): State<GatewayState>) -> Response {
+    let document = hermes_tools::mcp::load_profile_document(&state.profile_root)
+        .unwrap_or_else(CimdDocument::hermes_default);
     let rendered = serve_cimd_document(CIMD_HOSTING_PATH, &document);
     let status = StatusCode::from_u16(rendered.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = (status, rendered.body).into_response();

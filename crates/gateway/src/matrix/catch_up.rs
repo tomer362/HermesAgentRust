@@ -250,6 +250,7 @@ pub struct CatchUpRuntime {
     skipped: u64,
     oldest_age: f64,
     newest_age: f64,
+    backlog_open: bool,
 }
 
 impl CatchUpRuntime {
@@ -262,6 +263,7 @@ impl CatchUpRuntime {
             skipped: 0,
             oldest_age: 0.0,
             newest_age: f64::INFINITY,
+            backlog_open: false,
         }
     }
 
@@ -286,7 +288,36 @@ impl CatchUpRuntime {
     }
 
     /// One summary line for the startup-grace drops since the last report, then reset counters.
+    #[cfg(test)]
     pub fn report_initial_sync(&mut self) -> Option<String> {
+        self.report_phase("initial sync")
+    }
+
+    /// Report the initial-sync drops and arm the E2EE decrypted-backlog phase (upstream
+    /// `report_initial_sync(encrypted)`): with a decryptor attached, delayed decrypt tasks may
+    /// still drop backlog during the initial-sync grace window.
+    pub fn report_initial_sync_with_e2ee(&mut self, encrypted: bool) -> Option<String> {
+        let summary = self.report_phase("initial sync");
+        self.backlog_open = encrypted;
+        summary
+    }
+
+    /// Report drops still pending from the E2EE decrypted-backlog phase at most once per connect
+    /// (upstream `flush_backlog`).
+    pub fn flush_backlog(&mut self) -> Option<String> {
+        if !self.backlog_open {
+            return None;
+        }
+        self.backlog_open = false;
+        self.report_phase("decrypted backlog")
+    }
+
+    #[cfg(test)]
+    pub fn backlog_open(&self) -> bool {
+        self.backlog_open
+    }
+
+    fn report_phase(&mut self, phase: &str) -> Option<String> {
         if self.skipped == 0 {
             return None;
         }
@@ -314,7 +345,7 @@ impl CatchUpRuntime {
                 .to_owned()
         };
         Some(format!(
-            "Matrix: initial sync skipped {skipped} message(s) older than startup (oldest {oldest:.0}s, newest {newest:.0}s before); {remedy}"
+            "Matrix: {phase} skipped {skipped} message(s) older than startup (oldest {oldest:.0}s, newest {newest:.0}s before); {remedy}"
         ))
     }
 }
@@ -521,6 +552,27 @@ mod tests {
             summary.contains("set platforms.matrix.extra.catch_up_window_seconds"),
             "{summary}"
         );
+
+        // E2EE decrypted-backlog phase: armed only for an encrypted connect, reported once.
+        let mut encrypted = CatchUpRuntime::new(3600, USER, NOW);
+        encrypted.report_initial_sync_with_e2ee(true);
+        assert!(encrypted.backlog_open());
+        assert_eq!(encrypted.flush_backlog(), None);
+        assert!(!encrypted.backlog_open());
+        let mut backlog = CatchUpRuntime::new(3600, USER, NOW);
+        backlog.report_initial_sync_with_e2ee(true);
+        backlog.count_skip(45.0);
+        let summary = backlog.flush_backlog().unwrap();
+        assert!(
+            summary.contains("decrypted backlog skipped 1 message(s)"),
+            "{summary}"
+        );
+        assert_eq!(backlog.flush_backlog(), None);
+        let mut plain = CatchUpRuntime::new(3600, USER, NOW);
+        plain.report_initial_sync_with_e2ee(false);
+        plain.count_skip(10.0);
+        assert_eq!(plain.flush_backlog(), None);
+        assert_eq!(plain.skipped(), 1);
     }
 
     #[test]

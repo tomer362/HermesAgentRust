@@ -315,3 +315,72 @@ cache mirroring remain unported.
 - Cross-process pricing cache disk mirroring (advisory locks/stale TTL for live pricing catalogs),
   Claude plan limits on DirectSDK, and Codex/Anthropic 401 credential repair retries on the
   interactive path remain unported.
+
+## Usage basis retention and plugin-hook dashboard warming (slice 5)
+
+### Nous catalog `usage_basis` and dashboard plan chrome
+
+- `crates/providers/src/pricing.rs` adds `UsageBasis`, `sanitize_usage_basis` and
+  `sanitize_display_text` (porting `_display_text` / `_remember_usage_basis`): ECMA-48
+  ANSI/OSC/C1 escape stripping, C0/DEL control cleanup with CR converted to newline, Unicode
+  tag stripping (valid TR51 emoji tag sequences preserved), whitespace collapse and a 64-char
+  cap with `…`. Catalog row `name` values go through the same sanitizer; a blank name falls back
+  to the model id and a malformed/blank basis id drops the basis instead of keeping a stale one.
+- `PricingCache` retains the catalog's optional `usage_basis` alongside its rows
+  (`store_with_usage_basis` / `get_usage_basis`) so expiry (`300 s` Nous TTL) and credential
+  fingerprint isolation match the row cache; replacing a catalog without a basis clears it.
+  `live_pricing::parse_nous_usage_basis` reads the top-level field for Nous only, and
+  `fetch_provider_pricing_with` stores it with the catalog; `peek_provider_usage_basis`,
+  `nous_usage_basis_cached_with` and `nous_usage_basis_cached` expose cache-only reads.
+- Dashboard `GET /api/model/options` fills `usage_basis` / `usage_basis_name` from the cached
+  Nous catalog when multipliers are shown (null when absent, malformed, expired, or there are no
+  multipliers). Per-token pricing rows are still kept alongside the plan chrome.
+
+### Plugin hook fallback for account-usage warming
+
+- `crates/providers/src/usage_windows/hooks.rs` adds `HookUsageFetcher` (blocking
+  `UsageFetcher` adapter over the async `AccountUsageHookRunner`, using a private current-thread
+  runtime and hopping to an OS thread when called from an async context),
+  `plugin_route_credentials` (profile credentials first, then registered plugin profile base
+  URL/`key_env`) and `hook_error_name` (non-secret failure token). `hermes usage` reuses the
+  shared credential/error helpers.
+- `UsageWarmer::with_hook_fetcher` attaches the plugin hook fallback. Built-in providers always
+  use the primary `BuiltinUsageFetcher` (hook never overrides a built-in), providers without a
+  built-in fetcher use the hook fallback, and hook failures count as a throttled try without
+  erasing the last cached snapshot. `has_account_usage` now reports built-ins or registered
+  plugin profiles; dashboard provider selection and pooled request building use it.
+- Dashboard production wiring (`DashboardState::configure_refresh_warmers` +
+  `crates/gateway/src/api_server/dashboard/usage_hooks.rs`) builds the warmer with
+  `BuiltinUsageFetcher` plus a `HookUsageFetcher` over `ProfilePluginUsageHooks`, which loads the
+  profile plugin host lazily on the background worker and dispatches through
+  `PluginHost::fetch_account_usage_hook` (fail-open when discovery fails).
+
+### Tests (slice 5)
+
+- `crates/providers/src/pricing.rs`: display/basis sanitization (ANSI/OSC/controls/Unicode tags,
+  emoji flag preservation, 64-char cap, malformed drops) and cache basis retention/expiry/
+  credential isolation/clear-on-replacement.
+- `crates/providers/src/live_pricing.rs`: Nous catalog stores a sanitized basis, expires it with
+  the catalog TTL, clears it on a refresh without a basis, caps long names, and never retains one
+  for non-Nous catalogs.
+- `crates/providers/tests/provider_refresh_depth.rs`: `UsageWarmer` plugin hook fallback with
+  injected runner/worker/clock, credential resolution, built-in precedence, cache persistence and
+  throttled failure without storing error text/secrets.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: seeded Nous plan chrome
+  exposes `usage_basis`/`usage_basis_name`; non-refresh model options warm a registered plugin
+  provider through the injected hook fetcher and serve the warmed usage windows on the next read.
+
+### Remaining pricing/usage gaps (slice 5)
+
+- Provider actual cost capture remains response-usage based (`usage.cost` / `usage.total_cost`);
+  OpenRouter generation reconciliation, provider cost APIs and plugin/profile `get_usage_cost`
+  hooks are still unported.
+- Dashboard `/api/model/options` still does not materialize Python plugin provider rows (see
+  `crates/gateway/DASHBOARD_PARITY.md`); the warmer hook fallback is wired and tested through
+  configured provider rows/registered plugin profiles.
+- Portal org-policy gating is wired on dashboard model options/recommended-default and the
+  auxiliary ladder helper; CLI interactive/JSON pickers keep their existing async HTTP allowlist
+  read. Cached-only dashboard policy fails open on a cold cache.
+- Cross-process pricing cache disk mirroring (advisory locks/stale TTL for live pricing catalogs),
+  Claude plan limits on DirectSDK, and Codex/Anthropic 401 credential repair retries on the
+  interactive path remain unported.

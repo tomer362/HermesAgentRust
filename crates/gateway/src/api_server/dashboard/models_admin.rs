@@ -303,8 +303,26 @@ fn row_metadata_fields(
             "usage_multipliers".to_owned(),
             json!(chrome.usage_multipliers),
         );
-        row.insert("usage_basis".to_owned(), Value::Null);
-        row.insert("usage_basis_name".to_owned(), Value::Null);
+        let basis = if !chrome.usage_multipliers.is_empty()
+            && catalog::normalize_provider(provider) == "nous"
+        {
+            let (base_url, key) = live_provider_credentials(root, "nous");
+            live_pricing::peek_provider_usage_basis("nous", &base_url, &key, now)
+        } else {
+            None
+        };
+        row.insert(
+            "usage_basis".to_owned(),
+            basis
+                .as_ref()
+                .map_or(Value::Null, |basis| Value::String(basis.model_id.clone())),
+        );
+        row.insert(
+            "usage_basis_name".to_owned(),
+            basis
+                .as_ref()
+                .map_or(Value::Null, |basis| Value::String(basis.name.clone())),
+        );
     }
     let has_plan_usage = usage
         .as_ref()

@@ -26,6 +26,10 @@ use super::client::{ClientOptions, ListedPrompt, ListedResource, ListedTool, Mcp
 use super::config::ServerConfig;
 use super::identity::adoption_identity;
 use super::ownership::{ConnectionOwnership, OwnershipError, OwnershipLedger};
+use super::response_cache::{
+    FileResponseCache, McpResponseCache, MemoryResponseCache, ResponseCacheConfig,
+    response_cache_config_for_profile,
+};
 use super::snapshot_hub::{
     SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,
 };
@@ -217,6 +221,31 @@ fn write_cache_for(name: &str, config: &ServerConfig, client: &McpClient, tools:
         client.last_tools_list_meta().ttl_ms,
         client.last_tools_list_meta().cache_scope.as_deref(),
     );
+}
+
+/// Attach a response cache to base client options for a server with `response_cache` enabled
+/// unless the caller already injected one. Uses a durable profile cache when a profile path is
+/// known, else an in-memory cache for standalone/in-memory supervisors.
+fn options_with_response_cache(
+    base: &ClientOptions,
+    server: &ServerConfig,
+    cache_config: &ResponseCacheConfig,
+    profile: Option<&std::path::Path>,
+) -> ClientOptions {
+    let mut options = base.clone();
+    if options.response_cache.is_some() || !server.response_cache {
+        return options;
+    }
+    let resolved = server
+        .response_cache_config
+        .clone()
+        .unwrap_or_else(|| cache_config.clone());
+    let cache: Arc<dyn McpResponseCache> = match profile.or(server.hermes_home.as_deref()) {
+        Some(root) => Arc::new(FileResponseCache::new(root, resolved)),
+        None => Arc::new(MemoryResponseCache::new(resolved)),
+    };
+    options.response_cache = Some(cache);
+    options
 }
 
 fn snapshot_from_inner(name: &str, inner: &SupervisedInner) -> SupervisedServerSnapshot {
@@ -1410,9 +1439,28 @@ struct SupervisorInner {
     hub: Arc<SnapshotHub>,
     owner_profile: Mutex<Option<PathBuf>>,
     ownership: Arc<OwnershipLedger>,
+    /// Explicit supervisor response-cache bounds; `None` reads `mcp.response_cache` from the
+    /// owner profile's config.yaml (falling back to defaults).
+    response_cache_config: Mutex<Option<ResponseCacheConfig>>,
 }
 
 impl SupervisorInner {
+    fn effective_response_cache_config(
+        &self,
+        profile: Option<&std::path::Path>,
+    ) -> ResponseCacheConfig {
+        if let Some(explicit) = self
+            .response_cache_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return explicit;
+        }
+        profile
+            .map(response_cache_config_for_profile)
+            .unwrap_or_default()
+    }
     fn connect_cooldown_remaining(&self, name: &str) -> Option<Duration> {
         let state = self
             .connect_state
@@ -1498,6 +1546,7 @@ impl McpSupervisor {
                 hub,
                 owner_profile: Mutex::new(None),
                 ownership,
+                response_cache_config: Mutex::new(None),
             }),
         }
     }
@@ -1580,6 +1629,39 @@ impl McpSupervisor {
             .options
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = options;
+    }
+
+    /// Override response-cache bounds for supervisor connections (`None` clears the override and
+    /// reads `mcp.response_cache` from the owner profile's config.yaml again).
+    pub fn set_response_cache_config(&self, config: Option<ResponseCacheConfig>) {
+        *self
+            .inner
+            .response_cache_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    /// Response-cache bounds used for servers with `response_cache: true` and no per-server
+    /// mapping: explicit override, then `mcp.response_cache` from the owner profile.
+    pub fn response_cache_config(&self) -> ResponseCacheConfig {
+        let profile = self.owner_profile();
+        self.inner
+            .effective_response_cache_config(profile.as_deref())
+    }
+
+    /// Resolve the effective client options for one server, attaching a cache when the server
+    /// opts in (`response_cache: true`/mapping) and options carry no explicit cache.
+    fn options_for_server(
+        &self,
+        base: &ClientOptions,
+        config: &ServerConfig,
+        profile: Option<&std::path::Path>,
+    ) -> ClientOptions {
+        let cache_config = config
+            .response_cache_config
+            .clone()
+            .unwrap_or_else(|| self.inner.effective_response_cache_config(profile));
+        options_with_response_cache(base, config, &cache_config, profile)
     }
 
     pub fn add_server(&self, name: impl Into<String>, config: ServerConfig) {
@@ -1671,6 +1753,7 @@ impl McpSupervisor {
         let timers = Arc::clone(&self.inner.timers);
         let hub = Arc::clone(&self.inner.hub);
         let profile = self.owner_profile();
+        let options = self.options_for_server(&options, &config, profile.as_deref());
         let identity = adoption_identity(name, &config);
         if let Some(old) = self.server(name) {
             old.shutdown().await;
@@ -1718,7 +1801,7 @@ impl McpSupervisor {
             .iter()
             .map(|(name, config)| (name.clone(), config.clone()))
             .collect();
-        let options = self
+        let base_options = self
             .inner
             .options
             .lock()
@@ -1747,10 +1830,10 @@ impl McpSupervisor {
             }
             let semaphore = Arc::clone(&semaphore);
             let inner = Arc::clone(&self.inner);
-            let options = options.clone();
             let policy = policy.clone();
             let timers = Arc::clone(&timers);
             let profile = self.owner_profile();
+            let options = self.options_for_server(&base_options, &config, profile.as_deref());
             let hub = Arc::clone(&self.inner.hub);
             let identity = adoption_identity(&name, &config);
             handles.push(tokio::spawn(async move {
@@ -1948,6 +2031,166 @@ impl McpSupervisor {
         }
         if let Some(profile) = self.owner_profile().as_deref() {
             let _ = self.inner.ownership.remove_profile(profile);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::{InMemoryServer, InMemoryTransport};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn next_message(server: &InMemoryServer) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), server.recv_json())
+            .await
+            .expect("timed out waiting for client frame")
+            .expect("client closed before sending frame")
+    }
+
+    fn respond(server: &InMemoryServer, request: &Value, result: Value) {
+        server.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": result,
+        }));
+    }
+
+    #[test]
+    fn supervisor_cache_config_reads_profile_yaml_and_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "mcp:\n  response_cache:\n    ttl_secs: 45\n    max_entries: 12\n    max_value_chars: 4096\n",
+        )
+        .unwrap();
+        let supervisor = McpSupervisor::new();
+        assert_eq!(
+            supervisor.response_cache_config(),
+            ResponseCacheConfig::default()
+        );
+        supervisor.set_owner_profile(Some(profile.to_path_buf()));
+        assert_eq!(
+            supervisor.response_cache_config(),
+            ResponseCacheConfig {
+                ttl_secs: 45.0,
+                max_entries: 12,
+                max_value_chars: 4096,
+            }
+        );
+        let explicit = ResponseCacheConfig {
+            ttl_secs: 3.0,
+            max_entries: 2,
+            max_value_chars: 100,
+        };
+        supervisor.set_response_cache_config(Some(explicit.clone()));
+        assert_eq!(supervisor.response_cache_config(), explicit);
+        supervisor.set_response_cache_config(None);
+        assert_eq!(supervisor.response_cache_config().ttl_secs, 45.0);
+
+        let mut config = ServerConfig::for_command("in-memory");
+        assert!(
+            options_with_response_cache(
+                &ClientOptions::default(),
+                &config,
+                &explicit,
+                Some(profile)
+            )
+            .response_cache
+            .is_none()
+        );
+        config.response_cache = true;
+        let options =
+            supervisor.options_for_server(&ClientOptions::default(), &config, Some(profile));
+        assert!(options.response_cache.is_some());
+        let explicit_cache: Arc<dyn McpResponseCache> =
+            Arc::new(MemoryResponseCache::new(explicit));
+        let base = ClientOptions {
+            response_cache: Some(Arc::clone(&explicit_cache)),
+            ..ClientOptions::default()
+        };
+        let untouched =
+            options_with_response_cache(&base, &config, &ResponseCacheConfig::default(), None);
+        assert!(Arc::ptr_eq(
+            untouched.response_cache.as_ref().unwrap(),
+            &explicit_cache
+        ));
+    }
+
+    #[tokio::test]
+    async fn supervisor_cache_options_cache_resource_reads_with_memory_and_profile_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let cases: [Option<&std::path::Path>; 2] = [None, Some(directory.path())];
+        for profile in cases {
+            let mut config = ServerConfig::for_command("in-memory");
+            config.response_cache = true;
+            config.connect_timeout = Duration::from_secs(2);
+            config.tool_timeout = Duration::from_secs(2);
+            let cache_config = ResponseCacheConfig {
+                ttl_secs: 30.0,
+                max_entries: 8,
+                max_value_chars: 4096,
+            };
+            let options = options_with_response_cache(
+                &ClientOptions::default(),
+                &config,
+                &cache_config,
+                profile,
+            );
+            assert!(options.response_cache.is_some());
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (transport, server) = InMemoryTransport::pair();
+            let server_task = tokio::spawn({
+                let server = Arc::clone(&server);
+                let calls = Arc::clone(&calls);
+                async move {
+                    let init = next_message(&server).await;
+                    assert_eq!(init["method"], "initialize");
+                    respond(
+                        &server,
+                        &init,
+                        json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"resources": {}},
+                            "serverInfo": {"name": "cache-fake"}
+                        }),
+                    );
+                    let initialized = next_message(&server).await;
+                    assert_eq!(initialized["method"], "notifications/initialized");
+                    while let Some(message) = server.recv_json().await {
+                        if message["method"] == "resources/read" {
+                            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let uri = message["params"]["uri"].as_str().unwrap_or("");
+                            respond(
+                                &server,
+                                &message,
+                                json!({"contents": [{"uri": uri, "text": format!("call-{call}")}]}),
+                            );
+                        }
+                    }
+                }
+            });
+            let mut client =
+                McpClient::connect_with_transport("cache-srv", &config, transport, options)
+                    .await
+                    .unwrap();
+            let first = client.read_resource("file:///doc").await.unwrap();
+            let second = client.read_resource("file:///doc").await.unwrap();
+            assert_eq!(
+                first.render_for_model("cache-srv"),
+                second.render_for_model("cache-srv")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "profile={profile:?}");
+            client.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("server task did not finish");
+            if let Some(profile) = profile {
+                assert!(profile.join("cache/mcp_response_cache.json").is_file());
+            }
         }
     }
 }

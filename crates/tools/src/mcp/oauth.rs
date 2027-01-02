@@ -2604,6 +2604,11 @@ async fn login_browser_inner(
     };
     let used_cimd = cimd_url.is_some() && port.is_some_and(|port| CIMD_PORTS.contains(&port));
     let cimd_url = cimd_url.filter(|_| used_cimd);
+    if cimd_url.is_some() {
+        // Self-hosted deployments serve the saved document from their own origin; publish the
+        // matching document automatically whenever a login actually presents CIMD.
+        let _ = super::cimd::publish_profile_document_for_config(&storage.profile_home(), oauth);
+    }
     let cached_uri = if oauth.redirect_port.is_none() && oauth.redirect_uri.is_none() {
         cached_redirect.0
     } else {

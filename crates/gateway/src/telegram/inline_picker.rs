@@ -147,6 +147,7 @@ impl TelegramPlatform {
         if user_id.is_empty() {
             return false;
         }
+        self.refresh_live_config();
         let mut source = SessionSource::new(PlatformId::new("telegram"), user_id);
         source.chat_type = ChatType::Dm;
         source.user_id = Some(user_id.to_owned());
@@ -157,7 +158,7 @@ impl TelegramPlatform {
             &super::authz_names(),
             pairing.as_ref(),
             &|name| self.env_for_authz(name),
-            self.config.as_ref(),
+            self.live_authz_config().as_ref(),
         )
     }
 
