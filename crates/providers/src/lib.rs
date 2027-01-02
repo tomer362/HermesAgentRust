@@ -33,6 +33,7 @@ pub mod model_normalize;
 pub mod model_picker_usage;
 pub mod models_dev;
 pub mod native;
+pub mod nous_account;
 pub mod oauth;
 pub mod picker;
 pub mod pool;
