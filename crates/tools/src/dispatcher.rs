@@ -215,6 +215,30 @@ pub fn platform_default_toolsets_for_profile(
             toolsets.push(Toolset::CONNECTIONS);
         }
     }
+    if selected.is_some() {
+        let mut enabled_names: Vec<String> = toolsets
+            .iter()
+            .map(|toolset| toolset.name().to_owned())
+            .collect();
+        let composite_tools: Vec<&'static str> = toolsets
+            .iter()
+            .flat_map(|toolset| crate::toolset_scope::tool_names_for_toolset(toolset.name()))
+            .collect();
+        crate::toolset_scope::enable_recently_shipped_toolsets(
+            &mut enabled_names,
+            source,
+            platform,
+            crate::toolset_scope::RECENTLY_SHIPPED_TOOLSETS,
+            &composite_tools,
+        );
+        for name in enabled_names {
+            if let Some(toolset) = Toolset::from_name(&name)
+                && !toolsets.contains(&toolset)
+            {
+                toolsets.push(toolset);
+            }
+        }
+    }
     toolsets.retain(|toolset| !disabled.is_disabled(toolset.name()));
     Ok(toolsets)
 }
@@ -673,6 +697,9 @@ pub struct Tools {
     /// Paths of successful file-tool writes in the current turn (upstream
     /// `_turn_file_mutation_paths`), consumed by the verify-on-stop guard.
     turn_mutated_paths: Mutex<Vec<String>>,
+    /// Finite one-shot footprint: drop interactive-only tools and swap `delegate_task` for its
+    /// joined schema variant (`agent/oneshot_footprint.py`).
+    oneshot: bool,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -748,6 +775,7 @@ impl Tools {
             project_cwd: None,
             skill_secret_capture: None,
             turn_mutated_paths: Mutex::new(Vec::new()),
+            oneshot: false,
         };
         tools.refresh_media_seams();
         tools
@@ -756,6 +784,32 @@ impl Tools {
     /// Enable Tool Search deferral (load schemas on demand through the three bridge tools).
     pub fn with_tool_search(mut self, config: ToolSearchConfig) -> Self {
         self.tool_search = Some(config);
+        self
+    }
+
+    /// Apply the finite one-shot footprint (`agent/oneshot_footprint.py`): drop the `clarify`
+    /// toolset (nobody can answer) and serve the joined `delegate_task` schema without live
+    /// control parameters.
+    pub fn with_oneshot_footprint(mut self) -> Self {
+        if self.oneshot {
+            return self;
+        }
+        self.oneshot = true;
+        self.tools
+            .retain(|tool| tool.name() != crate::clarify::TOOL);
+        for name in crate::toolset_scope::ONESHOT_DISABLED_TOOLSETS {
+            self.toolsets.retain(|toolset| toolset.name() != *name);
+        }
+        let enabled: Vec<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        for tool in &mut self.tools {
+            if let Tool::ExecuteCode(execute) = tool {
+                execute.set_enabled_tools(enabled.clone());
+            }
+        }
         self
     }
 
@@ -1730,6 +1784,10 @@ impl Tools {
                     let updated = current.as_ref().clone().with_plugin_skills(skills.clone());
                     *current = Arc::new(updated);
                 }
+                Tool::SetupBeat(current) => {
+                    let updated = current.with_plugin_skills(skills.clone());
+                    *current = Arc::new(updated);
+                }
                 _ => {}
             }
         }
@@ -2125,10 +2183,13 @@ impl Tools {
     }
 
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
-        let base = match &self.wire_definitions {
+        let mut base = match &self.wire_definitions {
             Some(definitions) => definitions.clone(),
             None => self.raw_definitions()?,
         };
+        if self.oneshot {
+            base = crate::delegate_task::oneshot_tool_schemas(base);
+        }
         match self.active_catalog() {
             Some(catalog) => Ok(catalog.assemble(&base, None)),
             None => Ok(base),

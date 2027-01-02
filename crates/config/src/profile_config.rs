@@ -345,10 +345,7 @@ pub fn write_config_text(root: &Path, content: &str) -> Result<()> {
             .as_file()
             .set_permissions(fs::Permissions::from_mode(mode))?;
     }
-    staged
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("replace profile config")?;
+    persist_replacing(staged, &path)?;
     Ok(())
 }
 
@@ -529,6 +526,39 @@ fn edit_block(
     Ok(())
 }
 
+fn persist_replacing(staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        staged
+            .persist(path)
+            .map_err(|error| error.error)
+            .context("replace profile config")?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Windows rename of a staged file over an existing config can transiently fail with a
+        // sharing/access violation while another thread or scanner has `config.yaml` open.
+        let mut staged = staged;
+        let mut attempt = 0;
+        loop {
+            match staged.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if attempt < 20
+                        && (matches!(error.error.kind(), io::ErrorKind::PermissionDenied)
+                            || matches!(error.error.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    staged = error.file;
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error.error).context("replace profile config"),
+            }
+        }
+    }
+}
+
 fn write_config(root: &Path, lines: &[String]) -> Result<()> {
     let mut updated = lines.join("\n");
     updated.push('\n');
@@ -541,10 +571,7 @@ fn write_config(root: &Path, lines: &[String]) -> Result<()> {
     }
     let mut staged = tempfile::NamedTempFile::new_in(root).context("stage profile config")?;
     io::Write::write_all(&mut staged, updated.as_bytes()).context("write profile config")?;
-    staged
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("replace profile config")?;
+    persist_replacing(staged, &path)?;
     Ok(())
 }
 

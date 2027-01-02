@@ -359,10 +359,36 @@ struct QueuedDelivery {
     delivery: OutboundDelivery,
     secret: Option<String>,
     queue_id: Option<i64>,
+    /// Restored durable rows re-resolve their secret/target from the current profile config at
+    /// send time so rotated secrets apply and removed targets are dropped.
+    restored: bool,
 }
 
 static REGISTERED_DISPATCHERS: LazyLock<Mutex<Vec<Weak<OutboundWebhookDispatcher>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Number of live dispatchers currently registered for process-exit draining (diagnostics/tests).
+pub fn registered_dispatcher_count() -> usize {
+    let mut registered = REGISTERED_DISPATCHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registered.retain(|weak| weak.strong_count() > 0);
+    registered.len()
+}
+
+/// Resolve `(url, event)` against the profile's current `hooks.outbound` config, returning
+/// `Some(secret)` when still configured and `None` when removed. Secrets are never read from the
+/// durable queue row.
+pub fn target_secret_from_profile(
+    profile_root: &Path,
+    url: &str,
+    event: &str,
+) -> Option<Option<String>> {
+    iter_profile_targets(profile_root)
+        .into_iter()
+        .find(|target| target.url == url && target.events.iter().any(|name| name == event))
+        .map(|target| target.secret)
+}
 
 fn now_epoch() -> f64 {
     std::time::SystemTime::now()
@@ -400,7 +426,32 @@ impl OutboundWebhookDispatcher {
         let worker_notify = Arc::clone(&notify);
         let worker_queue_root = queue_root.clone();
         tokio::spawn(async move {
-            while let Some(queued) = receiver.recv().await {
+            while let Some(mut queued) = receiver.recv().await {
+                if queued.restored
+                    && let Some(root) = worker_queue_root.as_deref()
+                {
+                    match target_secret_from_profile(
+                        root,
+                        &queued.delivery.url,
+                        &queued.delivery.event,
+                    ) {
+                        Some(secret) => {
+                            queued.delivery.signed = secret.is_some();
+                            queued.secret = secret;
+                        }
+                        None => {
+                            // Target removed since the row was persisted: drop it rather than
+                            // sending an unsigned stale delivery.
+                            if let Some(id) = queued.queue_id {
+                                let queue = hermes_sqlite::SqliteOutboundWebhookQueue::open(root);
+                                let _ = queue.delete(id);
+                            }
+                            worker_pending.fetch_sub(1, Ordering::SeqCst);
+                            worker_notify.notify_waiters();
+                            continue;
+                        }
+                    }
+                }
                 let outcome =
                     deliver_with_client(&worker_client, &queued.delivery, queued.secret.as_deref())
                         .await;
@@ -437,12 +488,15 @@ impl OutboundWebhookDispatcher {
         &self.targets
     }
 
-    /// Register this dispatcher for process-exit draining (`flush_registered`).
+    /// Register this dispatcher for process-exit draining (`flush_registered`). Registration is
+    /// idempotent per dispatcher instance (plugin force-reloads/duplicate registrations must not
+    /// append the same weak reference twice).
     pub fn register(self: &Arc<Self>) {
         let mut registered = REGISTERED_DISPATCHERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registered.retain(|weak| weak.strong_count() > 0);
+        let pointer = Arc::as_ptr(self);
+        registered.retain(|weak| weak.strong_count() > 0 && weak.as_ptr() != pointer);
         registered.push(Arc::downgrade(self));
     }
 
@@ -474,10 +528,26 @@ impl OutboundWebhookDispatcher {
             return;
         };
         for row in rows {
-            let Some(secret) = self.target_secret(&row.url, &row.event) else {
-                // Target no longer configured: drop the stale durable row.
-                let _ = queue.delete(row.id);
-                continue;
+            let fresh = target_secret_from_profile(&root, &row.url, &row.event);
+            let secret = match (fresh, self.queue_root.as_deref()) {
+                (Some(secret), _) => secret,
+                (None, Some(_))
+                    if !self.targets.iter().any(|target| {
+                        target.url == row.url
+                            && target.events.iter().any(|name| name.as_str() == row.event)
+                    }) =>
+                {
+                    // Target no longer configured: drop the stale durable row.
+                    let _ = queue.delete(row.id);
+                    continue;
+                }
+                (None, _) => match self.target_secret(&row.url, &row.event) {
+                    Some(secret) => secret,
+                    None => {
+                        let _ = queue.delete(row.id);
+                        continue;
+                    }
+                },
             };
             let delivery = OutboundDelivery {
                 url: row.url,
@@ -493,6 +563,7 @@ impl OutboundWebhookDispatcher {
                     delivery,
                     secret,
                     queue_id: Some(row.id),
+                    restored: true,
                 })
                 .is_err()
             {
@@ -550,6 +621,7 @@ impl OutboundWebhookDispatcher {
                 delivery,
                 secret: target.secret.clone(),
                 queue_id,
+                restored: false,
             }) {
                 Ok(()) => count += 1,
                 Err(_) => {

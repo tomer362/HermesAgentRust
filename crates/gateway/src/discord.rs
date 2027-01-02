@@ -216,6 +216,8 @@ pub struct DiscordConfig {
     pub max_attachment_bytes: u64,
     pub allow_bots: AllowBots,
     pub auto_thread: bool,
+    pub free_response_auto_thread: bool,
+    pub no_thread_channels: Vec<String>,
     pub approval_mentions: bool,
     pub history_backfill: bool,
     pub history_backfill_limit: usize,
@@ -239,6 +241,8 @@ impl Default for DiscordConfig {
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             allow_bots: AllowBots::None,
             auto_thread: false,
+            free_response_auto_thread: false,
+            no_thread_channels: Vec::new(),
             approval_mentions: false,
             history_backfill: true,
             history_backfill_limit: 50,
@@ -387,6 +391,25 @@ impl DiscordConfig {
             configured_value(env, "DISCORD_AUTO_THREAD", extra, "auto_thread").as_ref(),
             defaults.auto_thread,
         );
+        let free_response_auto_thread = bool_value(
+            configured_value(
+                env,
+                "DISCORD_FREE_RESPONSE_AUTO_THREAD",
+                extra,
+                "free_response_auto_thread",
+            )
+            .as_ref(),
+            defaults.free_response_auto_thread,
+        );
+        let no_thread_channels = channel_list(
+            configured_value(
+                env,
+                "DISCORD_NO_THREAD_CHANNELS",
+                extra,
+                "no_thread_channels",
+            )
+            .as_ref(),
+        );
         let approval_mentions = bool_value(
             configured_value(env, "DISCORD_APPROVAL_MENTIONS", extra, "approval_mentions").as_ref(),
             defaults.approval_mentions,
@@ -475,6 +498,8 @@ impl DiscordConfig {
             max_attachment_bytes,
             allow_bots,
             auto_thread,
+            free_response_auto_thread,
+            no_thread_channels,
             approval_mentions,
             history_backfill,
             history_backfill_limit,
@@ -1608,6 +1633,28 @@ impl DiscordPlatform {
             || event.reply_to_message_id.is_some()
             || event.source.parent_chat_id.is_some()
         {
+            return;
+        }
+        let source_channel = event.source.chat_id.clone();
+        let parent_channel = event
+            .source
+            .parent_chat_id
+            .clone()
+            .or_else(|| id_text(message.get("channel_id")));
+        if self
+            .config
+            .no_thread_channels
+            .iter()
+            .any(|channel| *channel == source_channel || Some(channel) == parent_channel.as_ref())
+        {
+            return;
+        }
+        let is_free_response = self
+            .config
+            .free_response_channels
+            .iter()
+            .any(|channel| channel == "*" || *channel == source_channel);
+        if is_free_response && !self.config.free_response_auto_thread {
             return;
         }
         let bot_id = self.bot().map(|bot| bot.id).unwrap_or_default();

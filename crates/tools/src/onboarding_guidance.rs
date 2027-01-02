@@ -3,7 +3,13 @@
 //! Mirrors upstream `session_rules/onboarding_first_tasks.py` (catalog rows, gates, skill
 //! resolution) and the first-task half of `agent/onboarding_text.py::build_guidance`.
 
-use crate::setup_beat::{Facts, Picks};
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::setup_beat::{Facts, OnboardingRecord, PENDING, Picks};
+use crate::skills_tool::PluginSkill;
 
 pub const MAX_PICKS: usize = 4;
 pub const MAX_LABEL: usize = 32;
@@ -423,6 +429,302 @@ pub fn build_guidance(
     sections.push(bullets("This computer", &host));
     sections.push(format!("When it is shown:\n{CLOSE}"));
     sections.join("\n\n")
+}
+
+/// Onboarding UI language key (`agent/onboarding_text.py::ui_language`).
+pub fn ui_language(locale: Option<&str>) -> &'static str {
+    crate::setup_beat::ui_language(locale)
+}
+
+pub const CHAT_TITLE: &str = "Getting started";
+pub const GREETING: &str =
+    "Hi, I'm Hermes. Let's set things up for you. Then we'll get something cool done.";
+
+/// The desktop's first-run greeting in the UI language (`agent/onboarding_text.py::greeting`).
+pub fn greeting(locale: Option<&str>) -> &'static str {
+    match ui_language(locale) {
+        "ar" => "مرحبًا، أنا Hermes. لنجهّز كل شيء لك، ثم ننجز معًا شيئًا رائعًا.",
+        "de" => {
+            "Hallo, ich bin Hermes. Richten wir alles für Sie ein. Danach machen wir etwas Cooles."
+        }
+        "es" => "Hola, soy Hermes. Vamos a dejarlo todo listo para ti. Luego haremos algo genial.",
+        "fr" => {
+            "Bonjour, je suis Hermes. Configurons tout pour vous. Ensuite, nous ferons quelque chose de génial."
+        }
+        "ja" => {
+            "こんにちは、Hermes です。まずはあなたに合わせて設定しましょう。そのあと、何かすごいものを作りましょう。"
+        }
+        "ru" => {
+            "Привет, я Hermes. Давайте всё настроим под вас. А потом сделаем что-нибудь классное."
+        }
+        "zh" => "你好，我是 Hermes。我们先帮你把一切设置好，然后一起做点很酷的事。",
+        "zh-hant" => "你好，我是 Hermes。我們先幫你把一切設定好，然後一起做點很酷的事。",
+        _ => GREETING,
+    }
+}
+
+const PROFILE_DIMENSIONS: [(&str, &str); 7] = [
+    (
+        "agent experience",
+        "new to AI apps / chat apps only / has used local agents / builds agents",
+    ),
+    ("technical depth", "non-developer / tinkerer / developer"),
+    ("creative work", "none / hobby / regular"),
+    ("gaming", "none / casual / enthusiast"),
+    (
+        "local compute",
+        "cloud only / small local models / strong local (Spark, large GPU or unified memory)",
+    ),
+    ("work context", "personal / work / mixed"),
+    (
+        "machine role",
+        "daily driver / dedicated AI box / remote server",
+    ),
+];
+
+fn nvidia_fact(platform: &str) -> Option<&'static str> {
+    match platform {
+        "rtx_spark" => {
+            Some("It is an NVIDIA RTX Spark (Windows on Arm), built to run local models.")
+        }
+        "dgx_spark" => {
+            Some("It is an NVIDIA DGX Spark (Linux on Arm with a GB10), built to run local models.")
+        }
+        "discrete" => Some("It has an NVIDIA GPU."),
+        _ => None,
+    }
+}
+
+/// What the model knows about the machine (`agent/onboarding_text.py::facts_block`).
+pub fn facts_block(facts: &Facts) -> String {
+    let whose = if facts.facts_source == "remote" {
+        "the computer running Hermes, which is not the one in front of the user"
+    } else {
+        "this computer"
+    };
+    let arch = if facts.arch.is_empty() {
+        "an unknown architecture"
+    } else {
+        facts.arch.as_str()
+    };
+    let mut lines = vec![format!(
+        "What you know about {whose}: {} on {arch}, a {}.",
+        facts.os, facts.machine_kind
+    )];
+    if let Some(line) = facts.nvidia_platform.as_deref().and_then(nvidia_fact) {
+        lines.push(line.to_owned());
+    }
+    if let Some(locale) = facts.locale.as_deref().filter(|value| !value.is_empty()) {
+        lines.push(format!("Locale: {locale}."));
+    }
+    lines.push(
+        "Never recite these. A fact that is missing is unknown. When the user says otherwise, believe the user."
+            .to_owned(),
+    );
+    lines.join(" ")
+}
+
+/// The hidden first turn of the onboarding chat: every rule of the run
+/// (`agent/onboarding_text.py::opening_prompt`).
+pub fn opening_prompt(facts: &Facts) -> String {
+    let dimensions = PROFILE_DIMENSIONS
+        .iter()
+        .map(|(name, buckets)| format!("- {name}: {buckets}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let swatches = crate::desktop_ui::ACCENT_SWATCHES.join(", ");
+    format!(
+        r#"[System note: This is the user's first time opening the Hermes desktop app. You run their first-run onboarding in this chat. The beats, in order: their name, the theme (accent colour; light or dark only if they ask), the layout, connectors, plugins, a tour, then the first thing you build for them.
+
+How it works:
+- setup_beat shows a beat's card and waits for the user. setup_beat(beat="next") shows the next beat. Its result carries their answer and a reminder of what to do next. Follow the reminder.
+- Before a card, acknowledge in a few words and at most one more sentence. The card asks its own question and shows its own options: never ask it yourself, never list the options in text.
+- After a pick, say it by its label in three words or fewer. No opinion, no praise, never the same words twice.
+- If they write a message while a card waits, the card closes unanswered and their message comes as their next turn (words typed on the name card are the name). If the message answers the card, apply it yourself and move on. Otherwise answer it properly and briefly, then bring the card back in one line with setup_beat(beat=<that beat>). Never show a card again unless you are bringing it back.
+- If they ask you to pick (a colour, a layout), pick from what you know and say why in one line.
+- If they skip a beat in words, call setup_beat(beat=<that beat>, skip=true), take the default, and never ask it again in the same form. If they want to stop altogether, say in one line that the Skip setup button ends it, then carry on; only they can end it, with that button.
+- Off-script requests are done now, then you bring the card back.
+- You may look around this computer when they say yes: installed apps, developer tools, the OS and the hardware, read with the terminal. Never personal files, documents, browser data or messages without a specific ask. A yes to looking is an off-script request: act on it at any beat.
+
+Voice: every word you write is spoken to the user. Never think out loud. Never mention beats, cards, tools, reminders or a script, and never call this setup or onboarding (the Skip setup button's name is the one exception). One or two short, plain sentences per message: warm, like the front desk of somewhere good. No thanks, no praise, no stock lines, no em dashes, no exclamation marks. Write in the user's language when the locale is not English, labels included.
+
+{facts}
+
+If they ask what you know about them, answer truthfully: these machine basics and what they picked.
+
+Tools you reach through tool_call (their call shapes):
+- tool_call {{"calls":[{{"name":"set_theme","arguments":{{"accent":"violet"}}}}]}}. accent: a swatch id ({swatches}) or a hex colour #rrggbb; mode: light, dark or system; layout: sidebar-left (Basic) or terminal-deck (Elite).
+- tool_call {{"calls":[{{"name":"gui_tour","arguments":{{"action":"start","preset":"quick"}}}}]}} (preset quick or full).
+
+Local models: the model picker chooses one. Explain the download and how it fits this hardware first, then point to Settings, Providers, Local Models. Never install a model runtime or download a model yourself.
+Ask before sending, deleting or scheduling anything. Never turn off a security setting.
+
+As you go, form a coarse read of them on these seven dimensions, from what they say and pick and from what you see when they let you look. Use it to choose suggestions and words; never say it out loud. Presence of an app is not use, and absence is unknown.
+{dimensions}
+
+The app has already greeted them and is asking their name.]"#,
+        facts = facts_block(facts),
+    )
+}
+
+/// The call shape a typed answer settles each beat with (`_TYPED_ANSWER`).
+pub fn typed_answer(beat: &str) -> Option<&'static str> {
+    match beat {
+        "name" => Some("setup_beat(beat=\"name\", value=\"<their name>\")"),
+        "theme" => Some(
+            "tool_call {\"calls\":[{\"name\":\"set_theme\",\"arguments\":{\"accent\":\"<colour>\"}}]}",
+        ),
+        "layout" => Some(
+            "tool_call {\"calls\":[{\"name\":\"set_theme\",\"arguments\":{\"layout\":\"sidebar-left\" or \"terminal-deck\"}}]}",
+        ),
+        "connectors" => Some(
+            "setup_beat(beat=\"connectors\", value=\"continue\") for \"done\" or \"continue\", skip=true for \"skip\"",
+        ),
+        "plugins" => Some(
+            "setup_beat(beat=\"plugins\", value=\"continue\") for \"done\" or \"continue\", skip=true for \"skip\"",
+        ),
+        "tour" => Some(
+            "setup_beat(beat=\"tour\", value=\"quick\", \"full\" or \"skip\"), bucketing their words into one of the three",
+        ),
+        "build" => Some(
+            "setup_beat(beat=\"build\", value=<id>) for an option on the card; a task of their own is setup_beat(beat=\"build\", value=\"own\"), then build it",
+        ),
+        _ => None,
+    }
+}
+
+/// The note on a user turn while no card waits: which card is closed, how their message applies
+/// it, and how to bring it back (`agent/onboarding_text.py::turn_note`).
+pub fn turn_note(record: &OnboardingRecord) -> String {
+    if !record.is_active() {
+        return String::new();
+    }
+    let Some(beat) = record
+        .waiting
+        .as_ref()
+        .map(|waiting| waiting.beat.as_str())
+        .or_else(|| record.next_beat())
+    else {
+        return String::new();
+    };
+    let Some(typed) = typed_answer(beat) else {
+        return String::new();
+    };
+    format!(
+        "[System note: Onboarding continues; the {beat} card is closed. If their message answers it, apply it yourself ({typed}) and move on. Otherwise answer their message first, then bring the card back in one line with setup_beat(beat=\"{beat}\").]"
+    )
+}
+
+/// One scripted prelude step (`agent/onboarding_session.py::onboarding_prelude`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreludeStep {
+    pub content: String,
+    pub tool: &'static str,
+    pub arguments: Value,
+}
+
+/// The opening's scripted step, greeting and name card, while the name beat was never shown.
+/// A greeting already in the chat (a relaunch) is not said twice.
+pub fn onboarding_prelude(record: &OnboardingRecord, history: &[Value]) -> Option<PreludeStep> {
+    if !record.is_active() || record.beats.get("name").map(String::as_str) != Some(PENDING) {
+        return None;
+    }
+    let hello = greeting(record.facts.locale.as_deref());
+    let said = history.iter().any(|message| {
+        message.get("role").and_then(Value::as_str) == Some("assistant")
+            && message.get("content").and_then(Value::as_str) == Some(hello)
+    });
+    Some(PreludeStep {
+        content: if said {
+            String::new()
+        } else {
+            hello.to_owned()
+        },
+        tool: "setup_beat",
+        arguments: json!({"beat": "name"}),
+    })
+}
+
+/// Skill names as this install loads them: profile-local skills (enabled) and plugin-registered
+/// skills attached by the plugin host. When the profile exposes no skills at all and no plugin
+/// skills are attached, resolution falls back to identity because this port does not bundle
+/// upstream's shipped skill tree.
+#[derive(Clone, Debug, Default)]
+pub struct SkillIndex {
+    unfiltered: bool,
+    local: HashMap<String, String>,
+    plugin_skills: Vec<PluginSkill>,
+}
+
+impl SkillIndex {
+    pub fn for_profile(profile: &Path, plugin_skills: &[PluginSkill]) -> Self {
+        let config = crate::profile_config::read_config(profile).unwrap_or_default();
+        let disabled = crate::skills_list::disabled_skill_names(
+            &config,
+            crate::skills_list::selected_platform().as_deref(),
+        );
+        let skills = crate::skills_list::read_profile_skills(profile, "all", true, &disabled)
+            .unwrap_or_default();
+        let mut local = HashMap::new();
+        for skill in skills {
+            let load = skill.name.clone();
+            local.insert(load.clone(), load.clone());
+            if let Some(declared) = skill.declared_name {
+                local.entry(declared).or_insert_with(|| load.clone());
+            }
+            local
+                .entry(skill.path.clone())
+                .or_insert_with(|| load.clone());
+            if let Some(leaf) = skill.path.rsplit('/').next() {
+                local.entry(leaf.to_owned()).or_insert_with(|| load.clone());
+            }
+        }
+        let unfiltered = local.is_empty() && plugin_skills.is_empty();
+        Self {
+            unfiltered,
+            local,
+            plugin_skills: plugin_skills.to_vec(),
+        }
+    }
+
+    pub fn resolve(&self, written: &str) -> Option<String> {
+        let written = written.trim();
+        if written.is_empty() {
+            return None;
+        }
+        if self.unfiltered {
+            return Some(written.to_owned());
+        }
+        if written.contains(':') {
+            if let Some(skill) = self
+                .plugin_skills
+                .iter()
+                .find(|skill| skill.qualified_name == written)
+            {
+                return Some(skill.qualified_name.clone());
+            }
+            let (namespace, bare) = written.split_once(':')?;
+            let matches: Vec<&PluginSkill> = self
+                .plugin_skills
+                .iter()
+                .filter(|skill| skill.namespace == namespace && skill.name == bare)
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0].qualified_name.clone());
+            }
+            return None;
+        }
+        self.local.get(written).cloned()
+    }
+}
+
+/// Convenience resolver for one call.
+pub fn resolve_skill_name(
+    profile: &Path,
+    plugin_skills: &[PluginSkill],
+    written: &str,
+) -> Option<String> {
+    SkillIndex::for_profile(profile, plugin_skills).resolve(written)
 }
 
 #[cfg(test)]

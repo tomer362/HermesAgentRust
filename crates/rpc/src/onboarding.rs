@@ -3,11 +3,12 @@
 //!
 //! `onboarding.run` / `onboarding.step` / `onboarding.seen.profile_build_offered` live in the
 //! profile's `config.yaml`; active chat runs reuse the shared `setup_beat` onboarding records
-//! under `<profile>/onboarding/session-*.json`. This port serves one profile root, so the launch
-//! profile is the root profile; opening-turn submission and free-tier trial claims are not ported.
+//! in `session_metadata.model_config` (with the legacy `<profile>/onboarding/session-*.json`
+//! fallback). This port serves one profile root, so the launch profile is the root profile;
+//! `onboarding.start` returns the opening prompt for a freshly created chat; hidden-turn submission
+//! and free-tier trial claims are not ported.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hermes_tools::setup_beat::{self, Facts, OnboardingRecord};
 use serde_json::{Map, Value, json};
@@ -45,42 +46,8 @@ fn eligible(profile_root: &Path) -> bool {
     crate::host::any_provider_configured(profile_root)
 }
 
-fn onboarding_dir(profile_root: &Path) -> PathBuf {
-    profile_root.join("onboarding")
-}
-
 fn active_record(profile_root: &Path) -> Option<(String, OnboardingRecord)> {
-    let dir = onboarding_dir(profile_root);
-    let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(String, OnboardingRecord)> = None;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Some(stem) = name
-            .strip_prefix("session-")
-            .and_then(|rest| rest.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<OnboardingRecord>(&text) else {
-            continue;
-        };
-        if !record.is_active() {
-            continue;
-        }
-        let session_id = stem.to_owned();
-        let replace = best.as_ref().is_none_or(|(_, current)| {
-            record.updated_at >= current.updated_at && record.started_at >= current.started_at
-        });
-        if replace {
-            best = Some((session_id, record));
-        }
-    }
-    best
+    setup_beat::active_record(profile_root)
 }
 
 fn run_state(profile_root: &Path, assume_fresh: bool, sessionless: bool) -> Value {
@@ -263,6 +230,12 @@ pub(crate) fn record_started(
     settings::set_value(profile_root, "onboarding.run", &json!(true))
         .map_err(|error| RpcError::new(E_ONBOARDING, error))?;
     Ok(record.run_id)
+}
+
+/// The hidden first turn for a freshly created onboarding chat (`opening_prompt`).
+pub(crate) fn opening_prompt_for(profile_root: &Path, session_id: &str) -> Option<String> {
+    setup_beat::load_record(profile_root, session_id)
+        .map(|record| hermes_tools::onboarding_guidance::opening_prompt(&record.facts))
 }
 
 pub(crate) fn retire_session(profile_root: &Path, session_id: &str) {

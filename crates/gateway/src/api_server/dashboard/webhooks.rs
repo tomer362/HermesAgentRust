@@ -4,7 +4,9 @@
 //! Secrets are redacted on read and surfaced exactly once on create; a re-POST preserves an
 //! existing route's signature pin unless an explicit scheme is sent.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -18,6 +20,12 @@ use super::scope;
 use super::{json_error, state_write_lock};
 use crate::webhook::subscriptions::{self, ReplaceError};
 
+/// Coalescing window for repeated auto-restart spawns of the same profile (upstream
+/// `GATEWAY_RESTART_COOLDOWN_SECONDS`).
+pub(in crate::api_server::dashboard) const GATEWAY_RESTART_COOLDOWN_SECONDS: f64 = 10.0;
+const RESTART_LOG_MAX_BYTES: u64 = 256 * 1024;
+const RESTART_REASON_MAX_CHARS: usize = 300;
+
 /// Result of the best-effort post-enable gateway restart seam.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::api_server::dashboard) struct GatewayRestartOutcome {
@@ -28,13 +36,213 @@ pub(in crate::api_server::dashboard) struct GatewayRestartOutcome {
     pub busy: bool,
 }
 
-/// Injectable gateway restart launcher used by `POST /api/webhooks/enable`. The save stays
-/// authoritative: a failure is reported as `needs_restart` with `restart_error` instead of
-/// failing the enable request.
+/// Injectable gateway restart launcher used by `POST /api/webhooks/enable` and the gateway
+/// lifecycle routes. The save stays authoritative: a failure is reported as `needs_restart`
+/// with `restart_error` instead of failing the enable request.
 pub(in crate::api_server::dashboard) trait GatewayRestartLauncher:
     Send + Sync
 {
     fn restart(&self, profile: Option<&str>) -> GatewayRestartOutcome;
+
+    /// Profile-root-aware restart entry (live-session refusal, restart log path and in-flight
+    /// coalescing). Test launchers can keep implementing only `restart`.
+    fn restart_in(
+        &self,
+        profile: Option<&str>,
+        _profile_root: Option<&Path>,
+    ) -> GatewayRestartOutcome {
+        self.restart(profile)
+    }
+}
+
+/// Decision for one restart request against the last spawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api_server::dashboard) enum RestartDecision {
+    Spawn,
+    Reuse(u32),
+    ConflictProfile,
+}
+
+/// Pure coalescing state: a live/recent spawn for the same profile is reused inside the
+/// cooldown window; a concurrent request for another profile is refused.
+#[derive(Debug)]
+pub(in crate::api_server::dashboard) struct RestartCoalesce {
+    cooldown_seconds: f64,
+    last: Option<(String, f64, u32)>,
+}
+
+impl RestartCoalesce {
+    pub(in crate::api_server::dashboard) fn new(cooldown_seconds: f64) -> Self {
+        Self {
+            cooldown_seconds,
+            last: None,
+        }
+    }
+
+    fn profile_key(profile: Option<&str>) -> String {
+        profile
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    pub(in crate::api_server::dashboard) fn decide(
+        &self,
+        profile: Option<&str>,
+        now: f64,
+    ) -> RestartDecision {
+        let key = Self::profile_key(profile);
+        let Some((last_profile, spawned_at, pid)) = &self.last else {
+            return RestartDecision::Spawn;
+        };
+        if now - spawned_at >= self.cooldown_seconds {
+            return RestartDecision::Spawn;
+        }
+        if *last_profile == key {
+            RestartDecision::Reuse(*pid)
+        } else {
+            RestartDecision::ConflictProfile
+        }
+    }
+
+    pub(in crate::api_server::dashboard) fn record(
+        &mut self,
+        profile: Option<&str>,
+        now: f64,
+        pid: u32,
+    ) {
+        self.last = Some((Self::profile_key(profile), now, pid));
+    }
+}
+
+static PROCESS_RESTART_COALESCE: OnceLock<Mutex<RestartCoalesce>> = OnceLock::new();
+
+fn process_restart_coalesce() -> &'static Mutex<RestartCoalesce> {
+    PROCESS_RESTART_COALESCE
+        .get_or_init(|| Mutex::new(RestartCoalesce::new(GATEWAY_RESTART_COOLDOWN_SECONDS)))
+}
+
+fn live_session_count(root: &Path) -> Option<String> {
+    let record = crate::continuity::read_runtime_status(root)?;
+    let pid = record
+        .get("owner_pid")
+        .or_else(|| record.get("pid"))
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())?;
+    if !hermes_config::gateway_pid::is_alive(pid) {
+        return None;
+    }
+    let active_turns = record
+        .get("active_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_sessions = record
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|sessions| {
+            sessions
+                .iter()
+                .filter(|session| session.get("active").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let count = active_turns.max(active_sessions);
+    if count == 0 {
+        return None;
+    }
+    let _ = record.get("gateway_state");
+    Some(format!(
+        "Refusing to restart the gateway: {count} live session(s) would be interrupted. Let them finish, or interrupt them deliberately: POST /api/gateway/restart?interrupt=true"
+    ))
+}
+
+/// Refusal text when the profile gateway has live sessions, matching upstream
+/// `live_session_refusal` (the dashboard reports `restart_busy` instead of spawning).
+pub(in crate::api_server::dashboard) fn live_session_refusal(
+    profile_root: &Path,
+    _profile: Option<&str>,
+) -> Option<String> {
+    live_session_count(profile_root)
+}
+
+fn restart_log_path(profile_root: &Path) -> PathBuf {
+    profile_root.join("logs").join("gateway-restart.log")
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Last non-empty log line from the `gateway-restart` section started for `pid`, bounded to 300
+/// chars (upstream `_restart_log_last_line`).
+pub(in crate::api_server::dashboard) fn restart_log_last_line(
+    log_text: &str,
+    pid: u32,
+) -> Option<String> {
+    let marker = format!("=== gateway-restart started pid {pid}");
+    let start = log_text
+        .rfind(&marker)
+        .or_else(|| log_text.rfind("=== gateway-restart started"))?;
+    let section = &log_text[start..];
+    let section = section.split_once('\n').map_or("", |(_, body)| body);
+    let section = section
+        .split("\n=== gateway-restart started")
+        .next()
+        .unwrap_or(section);
+    let last = section
+        .lines()
+        .map(|line| strip_ansi(line).trim().to_owned())
+        .rfind(|line| !line.is_empty())?;
+    Some(last.chars().take(RESTART_REASON_MAX_CHARS).collect())
+}
+
+fn read_restart_log_tail(profile_root: &Path) -> String {
+    let path = restart_log_path(profile_root);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(RESTART_LOG_MAX_BYTES as usize);
+    let slice = &bytes[start..];
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+fn append_restart_log(profile_root: &Path, line: &str) {
+    let path = restart_log_path(profile_root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 #[cfg(test)]
@@ -62,6 +270,52 @@ pub(in crate::api_server::dashboard) struct ProcessGatewayRestart;
 #[cfg(not(test))]
 impl GatewayRestartLauncher for ProcessGatewayRestart {
     fn restart(&self, profile: Option<&str>) -> GatewayRestartOutcome {
+        self.restart_in(profile, None)
+    }
+
+    fn restart_in(
+        &self,
+        profile: Option<&str>,
+        profile_root: Option<&Path>,
+    ) -> GatewayRestartOutcome {
+        if let Some(root) = profile_root
+            && let Some(refusal) = live_session_refusal(root, profile)
+        {
+            return GatewayRestartOutcome {
+                started: false,
+                pid: None,
+                action: "gateway-restart".to_owned(),
+                error: Some(refusal),
+                busy: true,
+            };
+        }
+        let now = now_secs();
+        let mut coalesce = process_restart_coalesce()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match coalesce.decide(profile, now) {
+            RestartDecision::Reuse(pid) => {
+                return GatewayRestartOutcome {
+                    started: true,
+                    pid: Some(pid),
+                    action: "gateway-restart".to_owned(),
+                    error: None,
+                    busy: false,
+                };
+            }
+            RestartDecision::ConflictProfile => {
+                return GatewayRestartOutcome {
+                    started: false,
+                    pid: None,
+                    action: "gateway-restart".to_owned(),
+                    error: Some(
+                        "gateway restart already in progress for another profile".to_owned(),
+                    ),
+                    busy: true,
+                };
+            }
+            RestartDecision::Spawn => {}
+        }
         let executable = match std::env::current_exe() {
             Ok(path) => path,
             Err(error) => {
@@ -83,24 +337,69 @@ impl GatewayRestartLauncher for ProcessGatewayRestart {
         command
             .arg("gateway")
             .arg("restart")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null());
+        if let Some(root) = profile_root {
+            let path = restart_log_path(root);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let profile_key = profile
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("default");
+            append_restart_log(
+                root,
+                &format!("=== gateway-restart started profile={profile_key} at={now}"),
+            );
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                && let Ok(clone) = file.try_clone()
+            {
+                command.stdout(std::process::Stdio::from(file));
+                command.stderr(std::process::Stdio::from(clone));
+            } else {
+                command
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+        } else {
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
         match command.spawn() {
-            Ok(child) => GatewayRestartOutcome {
-                started: true,
-                pid: Some(child.id()),
-                action: "gateway-restart".to_owned(),
-                error: None,
-                busy: false,
-            },
-            Err(error) => GatewayRestartOutcome {
-                started: false,
-                pid: None,
-                action: "gateway-restart".to_owned(),
-                error: Some(format!("spawn gateway restart: {error}")),
-                busy: false,
-            },
+            Ok(child) => {
+                let pid = child.id();
+                coalesce.record(profile, now, pid);
+                GatewayRestartOutcome {
+                    started: true,
+                    pid: Some(pid),
+                    action: "gateway-restart".to_owned(),
+                    error: None,
+                    busy: false,
+                }
+            }
+            Err(error) => {
+                let detail = if let Some(root) = profile_root {
+                    append_restart_log(root, &format!("spawn failed: {error}"));
+                    let tail = read_restart_log_tail(root);
+                    match restart_log_last_line(&tail, 0) {
+                        Some(last) => format!("spawn gateway restart: {error}: {last}"),
+                        None => format!("spawn gateway restart: {error}"),
+                    }
+                } else {
+                    format!("spawn gateway restart: {error}")
+                };
+                GatewayRestartOutcome {
+                    started: false,
+                    pid: None,
+                    action: "gateway-restart".to_owned(),
+                    error: Some(detail),
+                    busy: false,
+                }
+            }
         }
     }
 }
@@ -159,9 +458,10 @@ pub(super) async fn enable_webhooks(State(state): State<GatewayState>, uri: Uri)
         Ok(root) => root,
         Err(response) => return response,
     };
+    let enable_root = root.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _guard = state_write_lock();
-        subscriptions::enable_platform(&root)
+        subscriptions::enable_platform(&enable_root)
     })
     .await;
     match result {
@@ -173,7 +473,16 @@ pub(super) async fn enable_webhooks(State(state): State<GatewayState>, uri: Uri)
                 .map(str::to_owned)
                 .or_else(|| state.profile_name.clone());
             let launcher = state.dashboard.gateway_restart_launcher();
-            let outcome = launcher.restart(requested_profile.as_deref());
+            let outcome = match live_session_refusal(&root, requested_profile.as_deref()) {
+                Some(refusal) => GatewayRestartOutcome {
+                    started: false,
+                    pid: None,
+                    action: "gateway-restart".to_owned(),
+                    error: Some(refusal),
+                    busy: true,
+                },
+                None => launcher.restart_in(requested_profile.as_deref(), Some(&root)),
+            };
             let mut payload = json!({
                 "ok": true,
                 "platform": "webhook",
@@ -494,5 +803,111 @@ pub(super) async fn set_webhook_enabled(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to update webhook subscription",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_coalesce_reuses_same_profile_and_refuses_another() {
+        let mut coalesce = RestartCoalesce::new(GATEWAY_RESTART_COOLDOWN_SECONDS);
+        assert!(now_secs() > 0.0);
+        {
+            let guard = process_restart_coalesce().lock().unwrap();
+            assert_eq!(guard.decide(None, 0.0), RestartDecision::Spawn);
+        }
+        assert_eq!(coalesce.decide(None, 100.0), RestartDecision::Spawn);
+        coalesce.record(Some("ops"), 100.0, 4242);
+        assert_eq!(
+            coalesce.decide(Some("ops"), 104.0),
+            RestartDecision::Reuse(4242)
+        );
+        assert_eq!(
+            coalesce.decide(Some("work"), 104.0),
+            RestartDecision::ConflictProfile
+        );
+        assert_eq!(coalesce.decide(Some("ops"), 110.0), RestartDecision::Spawn);
+        assert_eq!(coalesce.decide(Some("work"), 120.0), RestartDecision::Spawn);
+    }
+
+    #[test]
+    fn restart_log_last_line_reads_pid_section_and_falls_back_to_latest() {
+        let log = "=== gateway-restart started pid 11\nstarting old\nold last line\n\
+=== gateway-restart started pid 22\n\x1b[31mERROR\x1b[0m spawn failed: boom\n\n";
+        assert_eq!(
+            restart_log_last_line(log, 22).as_deref(),
+            Some("ERROR spawn failed: boom")
+        );
+        assert_eq!(
+            restart_log_last_line(log, 11).as_deref(),
+            Some("old last line")
+        );
+        // Pid-less header (written before spawn with profile/time) resolves as the latest section.
+        let profile_log = "=== gateway-restart started profile=ops at=1\nRefusing: live session\n";
+        assert_eq!(
+            restart_log_last_line(profile_log, 99).as_deref(),
+            Some("Refusing: live session")
+        );
+        assert!(restart_log_last_line("no header\n", 1).is_none());
+        let long = format!("=== gateway-restart started pid 1\n{}\n", "x".repeat(400));
+        assert_eq!(
+            restart_log_last_line(&long, 1).unwrap().chars().count(),
+            RESTART_REASON_MAX_CHARS
+        );
+        let directory = tempfile::tempdir().unwrap();
+        append_restart_log(
+            directory.path(),
+            "=== gateway-restart started pid 22\nlog line from disk\n",
+        );
+        let tail = read_restart_log_tail(directory.path());
+        assert_eq!(
+            restart_log_last_line(&tail, 22).as_deref(),
+            Some("log line from disk")
+        );
+        assert_eq!(
+            restart_log_path(directory.path()),
+            directory.path().join("logs/gateway-restart.log")
+        );
+        let _ = RESTART_LOG_MAX_BYTES;
+    }
+
+    #[test]
+    fn live_session_refusal_reads_fresh_runtime_status_and_rejects_dead_pid() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        assert!(live_session_refusal(root, None).is_none());
+        let pid = std::process::id();
+        std::fs::write(
+            root.join(crate::continuity::RUNTIME_STATUS_FILE),
+            json!({
+                "owner_pid": pid,
+                "gateway_state": "running",
+                "active_turns": 2,
+                "sessions": [{"session_key": "s1", "active": true}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refusal = live_session_refusal(root, Some("work")).unwrap();
+        assert!(refusal.contains("2 live session"), "{refusal}");
+        assert!(refusal.contains("interrupt=true"), "{refusal}");
+
+        // Idle runtime status allows the restart.
+        std::fs::write(
+            root.join(crate::continuity::RUNTIME_STATUS_FILE),
+            json!({"owner_pid": pid, "active_turns": 0, "sessions": []}).to_string(),
+        )
+        .unwrap();
+        assert!(live_session_refusal(root, None).is_none());
+
+        // A stale record whose pid is gone is ignored.
+        std::fs::write(
+            root.join(crate::continuity::RUNTIME_STATUS_FILE),
+            json!({"owner_pid": 4_000_000u32, "active_turns": 3}).to_string(),
+        )
+        .unwrap();
+        assert!(live_session_refusal(root, None).is_none());
     }
 }

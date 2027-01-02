@@ -7,7 +7,8 @@ use std::sync::Arc;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hermes_tools::documents::{
-    DocumentConverter, ExtractionError, extract_document, extract_document_bytes,
+    DocumentConverter, ExtractionError, ExtractionOptions, OcrProvider, OcrRequest,
+    extract_document, extract_document_bytes, extract_document_with_options,
     is_binary_document_path, is_convertible_document, is_extractable_document,
 };
 use hermes_tools::workspace::Workspace;
@@ -758,6 +759,70 @@ fn converter_seam_and_unavailable_legacy_errors_are_offline_and_clear() {
     let converted_pdf = extract_document(b"%PDF-1.4\n", "fake.pdf", Some(&FakeConverter)).unwrap();
     assert_eq!(converted_pdf.text, "converted pdf: %PDF-1.4\n");
     assert_eq!(converted_pdf.metadata.converter, "fake-anydoc");
+}
+
+struct FakeOcr {
+    seen: std::sync::Mutex<Vec<(String, Vec<usize>)>>,
+    result: Result<String, ExtractionError>,
+}
+
+impl OcrProvider for FakeOcr {
+    fn name(&self) -> &str {
+        "fixture-ocr"
+    }
+    fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, ExtractionError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.path.to_owned(), request.pages.to_vec()));
+        self.result.clone()
+    }
+}
+
+#[test]
+fn ocr_seam_handles_blank_and_partial_scanned_pdf_pages() {
+    let blank = FakeOcr {
+        seen: std::sync::Mutex::new(Vec::new()),
+        result: Ok("Recovered scanned text".to_owned()),
+    };
+    let document = extract_document_with_options(
+        &pdf_pages(&["", ""], false),
+        "scan.pdf",
+        ExtractionOptions {
+            converter: None,
+            ocr: Some(&blank),
+        },
+    )
+    .unwrap();
+    assert_eq!(document.text, "Recovered scanned text\n");
+    assert!(document.metadata.notices.iter().any(|notice| {
+        notice.contains("OCR provider 'fixture-ocr' transcribed 2 scanned PDF page")
+    }));
+    assert_eq!(
+        *blank.seen.lock().unwrap(),
+        vec![("scan.pdf".to_owned(), vec![1, 2])]
+    );
+
+    let partial = FakeOcr {
+        seen: std::sync::Mutex::new(Vec::new()),
+        result: Ok("Second page recovered".to_owned()),
+    };
+    let document = extract_document_with_options(
+        &pdf_pages(&["Visible first page body text", ""], false),
+        "partial.pdf",
+        ExtractionOptions {
+            converter: None,
+            ocr: Some(&partial),
+        },
+    )
+    .unwrap();
+    assert!(document.text.contains("Visible first page body text"));
+    assert!(document.text.contains("# ── OCR: page(s) 2 ──"));
+    assert!(document.text.contains("Second page recovered"));
+    assert_eq!(
+        *partial.seen.lock().unwrap(),
+        vec![("partial.pdf".to_owned(), vec![2])]
+    );
 }
 
 #[tokio::test]

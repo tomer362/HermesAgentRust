@@ -15,16 +15,16 @@
 //! formatting, albums, webhooks, fallback IPs, the polling watchdog and document text inlining are
 //! implemented in `telegram/{format,album,webhook,network,watchdog}.rs`.
 //!
-//! Remaining gaps: rich-message (`sendRichMessage`) formatting, inbound `edited_message` /
-//! `message_reaction` platform-event triggers, DM topic creation/lane persistence, Telegram
-//! expensive-model confirmation/plan-usage suffix metadata, automatic projection of the CLI
-//! command registry into the configured/injected command menu, and pairing-store-backed callback
-//! authorization.
+//! Remaining gaps: rich-message (`sendRichMessage`) formatting, Telegram expensive-model
+//! confirmation/plan-usage suffix metadata, DM topic seed messages on creation, and live
+//! slash-confirm callback binding. Inbound `edited_message`/`message_reaction` platform-event
+//! triggers, DM topic creation/lane persistence, pairing-store callback authorization and CLI
+//! command-registry projection are implemented in `telegram/{events,topics,menu}.rs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use crate::authz::{AuthzNames, is_authorized_with_config};
 use crate::chunking::chunk_markdown_message_with;
 use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
+use crate::pairing::PairingStore;
 use crate::platform::{
     ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
     PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
@@ -43,6 +44,7 @@ use crate::platform::{
 use crate::registry::{PlatformEntry, PlatformSource};
 
 mod album;
+mod events;
 mod format;
 mod inline_picker;
 mod interactions;
@@ -50,6 +52,7 @@ mod menu;
 mod network;
 mod picker_labels;
 mod pickers;
+mod topics;
 mod vault_code;
 mod watchdog;
 mod webhook;
@@ -57,15 +60,21 @@ pub mod interactions_api {
     pub use super::interactions::*;
 }
 use album::{ALBUM_LIMIT, AlbumBuffer};
+pub use events::{PlatformEvent, platform_event_source};
 use format::markdown_to_markdown_v2;
 pub use inline_picker::{InlineCommand, InlineResult, build_inline_results, filter_catalog};
+pub use topics::dm_topics_path;
+/// Inbound platform-event hook (`edited_message`/`message_reaction` envelopes with an authorized
+/// source); ordinary message dispatch stays unchanged.
+pub type PlatformEventHandler = Arc<dyn Fn(PlatformEvent, SessionSource) + Send + Sync>;
 use interactions::{
     CallbackAction, CallbackQuery, approval_buttons_for, clarify_buttons, inline_keyboard,
     is_stale_query_error, parse_callback_query, slash_confirm_buttons, truncate_utf16,
 };
 pub use menu::{
     BotCommand, CommandMenuConfig, MenuCandidate, MenuSource, PriorityMode, TelegramMenuSummary,
-    build_menu_commands,
+    build_menu_commands, merge_menu_candidates, process_command_catalog,
+    set_process_command_catalog,
 };
 pub use pickers::{
     ChoiceSelectedCallback, ChoiceSelectedFuture, ModelSelectedCallback, ModelSelectedFuture,
@@ -164,10 +173,14 @@ pub struct TelegramPlatform {
     vault_code_retired: Mutex<VecDeque<((String, String), String)>>,
     vault_clock_ms: VaultCodeClock,
     menu_commands_override: Mutex<Option<Vec<MenuCandidate>>>,
+    process_command_catalog: Mutex<Vec<MenuCandidate>>,
     command_menu_commands: Mutex<Vec<BotCommand>>,
     menu_fingerprint: Mutex<String>,
     forum_commands_registered: Mutex<HashSet<String>>,
     forum_commands_lock: tokio::sync::Mutex<()>,
+    platform_event_handler: Mutex<Option<PlatformEventHandler>>,
+    topic_lanes: Mutex<HashMap<String, i64>>,
+    pairing: Mutex<Option<PairingStore>>,
 }
 
 /// A Bot API failure: `error_code`, `description`, `parameters.retry_after`.
@@ -735,10 +748,14 @@ impl TelegramPlatform {
             vault_code_retired: Mutex::default(),
             vault_clock_ms: vault_code::default_vault_clock(),
             menu_commands_override: Mutex::default(),
+            process_command_catalog: Mutex::default(),
             command_menu_commands: Mutex::default(),
             menu_fingerprint: Mutex::default(),
             forum_commands_registered: Mutex::default(),
             forum_commands_lock: tokio::sync::Mutex::new(()),
+            platform_event_handler: Mutex::default(),
+            topic_lanes: Mutex::default(),
+            pairing: Mutex::default(),
         })
     }
 
@@ -986,6 +1003,59 @@ impl TelegramPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(menu::menu_override(commands));
         self
+    }
+
+    /// Project the CLI command registry into the Telegram menu and inline catalog (merged with
+    /// configured `command_menu.commands`, which keep precedence).
+    #[must_use]
+    pub fn with_process_command_catalog(self, commands: Vec<(String, String)>) -> Self {
+        *self
+            .process_command_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = menu::menu_override(commands);
+        self
+    }
+
+    /// Register the inbound platform-event hook (`edited_message`/`message_reaction`).
+    #[must_use]
+    pub fn with_platform_event_handler(
+        self,
+        handler: impl Fn(PlatformEvent, SessionSource) + Send + Sync + 'static,
+    ) -> Self {
+        *self
+            .platform_event_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(handler) as PlatformEventHandler);
+        self
+    }
+
+    /// Inject the profile pairing store consulted for callback/inline/vault authorization.
+    #[must_use]
+    pub fn with_pairing_store(self, store: PairingStore) -> Self {
+        *self
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+        self
+    }
+
+    fn pairing_store(&self) -> Option<PairingStore> {
+        if let Some(store) = self
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Some(store);
+        }
+        let root = self.profile.as_deref()?;
+        let store = PairingStore::open(root, None).ok()?;
+        *self
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
+        Some(store)
     }
 
     /// Override the clock used for vault-code prompt expiry (tests / deterministic hosts).
@@ -1384,10 +1454,11 @@ impl TelegramPlatform {
         if source.user_id.as_deref().is_none_or(str::is_empty) {
             return false;
         }
+        let pairing = self.pairing_store();
         is_authorized_with_config(
             &source,
             &authz_names(),
-            None,
+            pairing.as_ref(),
             &|name| self.env_for_authz(name),
             self.config.as_ref(),
         )
@@ -2284,6 +2355,10 @@ impl TelegramPlatform {
             self.handle_inline_query(update).await;
             return true;
         }
+        if update.get("edited_message").is_some() || update.get("message_reaction").is_some() {
+            self.emit_platform_event(update).await;
+            return true;
+        }
         let Some(message) = update.get("message") else {
             return true;
         };
@@ -2327,6 +2402,44 @@ impl TelegramPlatform {
             return true;
         }
         inbound.send(event).await.is_ok()
+    }
+
+    /// Authorize an inbound edited-message/reaction event fail-closed before the hook handler
+    /// sees the normalized envelope; without a handler the update stays ignored.
+    async fn emit_platform_event(&self, update: &Value) -> bool {
+        let Some(event) = events::normalize_platform_event(update) else {
+            return false;
+        };
+        let Some(source) = events::platform_event_source(update) else {
+            return true;
+        };
+        let handler = self
+            .platform_event_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(handler) = handler else {
+            return true;
+        };
+        let pairing = self.pairing_store();
+        if !is_authorized_with_config(
+            &source,
+            &authz_names(),
+            pairing.as_ref(),
+            &|name| self.env_for_authz(name),
+            self.config.as_ref(),
+        ) {
+            return true;
+        }
+        handler(event, source);
+        true
+    }
+
+    fn has_platform_event_handler(&self) -> bool {
+        self.platform_event_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     async fn flush_albums(
@@ -2806,6 +2919,9 @@ impl Platform for TelegramPlatform {
         if !candidates.is_empty() {
             let _ = self.set_command_menu_candidates(&candidates).await;
         }
+        if self.has_dm_topics_to_setup() {
+            let _ = self.setup_dm_topics().await;
+        }
         Ok(true)
     }
 
@@ -2835,11 +2951,21 @@ impl Platform for TelegramPlatform {
         let mut heartbeat = tokio::time::interval(watchdog.heartbeat_delay());
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
+        let event_updates = self.has_platform_event_handler();
         loop {
-            let allowed_updates = if self.callbacks {
-                json!(["message", "callback_query", "inline_query"])
-            } else {
-                json!(["message"])
+            let allowed_updates = match (self.callbacks, event_updates) {
+                (true, true) => {
+                    json!([
+                        "message",
+                        "callback_query",
+                        "inline_query",
+                        "edited_message",
+                        "message_reaction"
+                    ])
+                }
+                (true, false) => json!(["message", "callback_query", "inline_query"]),
+                (false, true) => json!(["message", "edited_message", "message_reaction"]),
+                (false, false) => json!(["message"]),
             };
             let mut body = json!({
                 "timeout": self.poll_timeout,
@@ -3240,6 +3366,10 @@ pub fn entry() -> PlatformEntry {
                             .with_profile(root);
                     }
                     platform = platform.with_config(config.clone());
+                    let catalog = process_command_catalog();
+                    if !catalog.is_empty() {
+                        platform = platform.with_process_command_catalog(catalog);
+                    }
                     Some(Box::new(platform) as Box<dyn Platform>)
                 }
                 Err(error) => {

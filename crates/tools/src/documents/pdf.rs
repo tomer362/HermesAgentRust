@@ -14,7 +14,7 @@ mod layout;
 
 use std::collections::BTreeMap;
 
-use cmap::{FontDecoder, parse_cmap};
+use cmap::{CMap, FontDecoder, parse_cmap_with_named};
 use filters::PredictorConfig;
 
 use super::{ExtractionError, comma_number, extraction_error, shell_quote};
@@ -35,9 +35,15 @@ pub(super) struct PdfExtraction {
     pub text: String,
     pub pages: usize,
     pub empty_pages: usize,
+    pub empty_page_numbers: Vec<usize>,
     pub truncated: bool,
     pub images: usize,
     pub tables: usize,
+    pub table_continuations: usize,
+    pub form_depth_limit_hits: usize,
+    pub form_invocation_limit_hits: usize,
+    pub form_cycle_skips: usize,
+    pub form_decode_failures: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -737,10 +743,96 @@ fn decode_stream(objects: &BTreeMap<u32, PdfObject>, object: &PdfObject) -> Opti
             }
             "ASCII85Decode" | "A85" => filters::ascii85_decode(&current),
             "RunLengthDecode" | "RL" => filters::run_length_decode(&current, limit),
+            "Crypt" => {
+                let identity = parm_dict.is_none_or(|dict| {
+                    dict.get("Name")
+                        .and_then(|value| resolve(objects, value))
+                        .and_then(Value::as_name)
+                        .is_none_or(|name| name == "Identity")
+                });
+                if identity {
+                    current
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         };
     }
     Some(current)
+}
+
+fn named_cmap_objects(objects: &BTreeMap<u32, PdfObject>) -> BTreeMap<String, u32> {
+    let mut named = BTreeMap::new();
+    for (number, object) in objects {
+        let Some(dict) = object.value.as_dict() else {
+            continue;
+        };
+        if dict
+            .get("Type")
+            .and_then(|value| resolve(objects, value))
+            .and_then(Value::as_name)
+            != Some("CMap")
+        {
+            continue;
+        }
+        if let Some(name) = dict
+            .get("CMapName")
+            .and_then(|value| resolve(objects, value))
+            .and_then(Value::as_name)
+        {
+            named.insert(name.to_owned(), *number);
+        }
+    }
+    named
+}
+
+fn named_cmap_bytes(
+    objects: &BTreeMap<u32, PdfObject>,
+    named: &BTreeMap<String, u32>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let number = named.get(name)?;
+    let object = objects.get(number)?;
+    decode_stream(objects, object)
+}
+
+fn parse_cmap_from_number(
+    objects: &BTreeMap<u32, PdfObject>,
+    named: &BTreeMap<String, u32>,
+    number: u32,
+    depth: usize,
+) -> Option<CMap> {
+    if depth > 4 {
+        return None;
+    }
+    let object = objects.get(&number)?;
+    let dict = object.value.as_dict()?;
+    let data = decode_stream(objects, object)?;
+    let mut cmap = parse_cmap_with_named(&data, &|name| named_cmap_bytes(objects, named, name));
+    if let Some(base) = dict.get("UseCMap") {
+        let base_cmap = match base {
+            Value::Ref(reference) => parse_cmap_from_number(objects, named, *reference, depth + 1),
+            Value::Name(name) => {
+                if matches!(name.as_str(), "Identity-H" | "Identity-V") {
+                    Some(parse_cmap_with_named(
+                        b"begincmap\n/Identity-H usecmap\nendcmap\n",
+                        &|_| None,
+                    ))
+                } else {
+                    let name = name.clone();
+                    named.get(&name).copied().and_then(|number| {
+                        parse_cmap_from_number(objects, named, number, depth + 1)
+                    })
+                }
+            }
+            _ => None,
+        };
+        if let Some(base_cmap) = base_cmap {
+            cmap.merge_base(&base_cmap);
+        }
+    }
+    Some(cmap)
 }
 
 fn parse_page_fonts(
@@ -757,6 +849,7 @@ fn parse_page_fonts(
     else {
         return fonts;
     };
+    let named_cmaps = named_cmap_objects(objects);
     for (name, value) in font_dict {
         let Some(font) = resolve_dict(objects, value) else {
             continue;
@@ -766,14 +859,10 @@ fn parse_page_fonts(
             .and_then(|value| resolve(objects, value))
             .and_then(Value::as_name)
             == Some("Type0");
-        let cmap = font
-            .get("ToUnicode")
-            .and_then(|value| match value {
-                Value::Ref(number) => objects.get(number),
-                _ => None,
-            })
-            .and_then(|object| decode_stream(objects, object))
-            .map(|data| parse_cmap(&data));
+        let cmap = font.get("ToUnicode").and_then(|value| match value {
+            Value::Ref(number) => parse_cmap_from_number(objects, &named_cmaps, *number, 0),
+            _ => None,
+        });
         fonts.insert(name.clone(), FontDecoder::new(cmap, two_byte));
     }
     fonts
@@ -978,6 +1067,121 @@ fn gap_map(counts: &[usize], texts: &[String], empty: &[usize]) -> String {
     lines.join("\n")
 }
 
+fn table_header_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|')?.strip_suffix('|')?;
+    Some(
+        inner
+            .split('|')
+            .map(|cell| cell.trim().replace("\\|", "|"))
+            .collect(),
+    )
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let Some(cells) = table_header_cells(trimmed) else {
+        return false;
+    };
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let cell = cell.trim();
+            !cell.is_empty()
+                && cell
+                    .chars()
+                    .all(|character| matches!(character, '-' | ':' | ' '))
+                && cell.contains('-')
+        })
+}
+
+struct PageTableInfo {
+    leading_header: Option<Vec<String>>,
+    last_header: Option<Vec<String>>,
+    ends_table_row: bool,
+}
+
+fn page_table_info(text: &str) -> PageTableInfo {
+    let lines: Vec<&str> = text.lines().collect();
+    let leading_header = if lines.len() >= 2
+        && is_table_separator(lines[1])
+        && let Some(header) = table_header_cells(lines[0])
+    {
+        Some(header)
+    } else {
+        None
+    };
+    let mut last_header = None;
+    let mut index = 0usize;
+    while index < lines.len() {
+        if index + 1 < lines.len()
+            && is_table_separator(lines[index + 1])
+            && let Some(header) = table_header_cells(lines[index])
+        {
+            last_header = Some(header);
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    let last_line = lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim())
+        .unwrap_or("");
+    let ends_table_row =
+        last_line.starts_with('|') && !is_table_separator(last_line) && last_header.is_some();
+    PageTableInfo {
+        leading_header,
+        last_header,
+        ends_table_row,
+    }
+}
+
+fn render_pages_with_table_continuations(pages: &[content::PageExtraction]) -> (String, usize) {
+    let mut body = String::new();
+    let mut previous_header: Option<Vec<String>> = None;
+    let mut previous_ended_table = false;
+    let mut continuations = 0usize;
+    for page in pages {
+        let trimmed = page.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let info = page_table_info(trimmed);
+        let continues_table = previous_ended_table
+            && info.leading_header.as_ref().is_some_and(|header| {
+                previous_header
+                    .as_ref()
+                    .is_some_and(|previous| previous == header)
+            });
+        if continues_table {
+            let rest: Vec<&str> = trimmed.lines().skip(2).collect();
+            let rest = rest.join("\n");
+            if !rest.trim().is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(rest.trim_end());
+            }
+            continuations += 1;
+        } else {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(trimmed);
+        }
+        if info.last_header.is_some() {
+            previous_header = info.last_header;
+        }
+        previous_ended_table = info.ends_table_row;
+    }
+    (body, continuations)
+}
+
 fn coverage_note(display_path: &str, pages: &[content::PageExtraction]) -> (String, usize) {
     if pages.len() < 2 {
         let blank = pages.iter().filter(|page| page.text_chars == 0).count();
@@ -1032,6 +1236,10 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
     let mut output_truncated = false;
     let mut total_images = 0usize;
     let mut total_tables = 0usize;
+    let mut form_depth_limit_hits = 0usize;
+    let mut form_invocation_limit_hits = 0usize;
+    let mut form_cycle_skips = 0usize;
+    let mut form_decode_failures = 0usize;
     for page in &pages {
         if used_chars >= MAX_PDF_OUTPUT_CHARS {
             output_truncated = true;
@@ -1044,6 +1252,12 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
         used_chars = used_chars.saturating_add(extraction.text.chars().count());
         total_images = total_images.saturating_add(extraction.images);
         total_tables = total_tables.saturating_add(extraction.tables);
+        form_depth_limit_hits =
+            form_depth_limit_hits.saturating_add(extraction.form_depth_limit_hits);
+        form_invocation_limit_hits =
+            form_invocation_limit_hits.saturating_add(extraction.form_invocation_limit_hits);
+        form_cycle_skips = form_cycle_skips.saturating_add(extraction.form_cycle_skips);
+        form_decode_failures = form_decode_failures.saturating_add(extraction.form_decode_failures);
         output_truncated |= extraction.truncated;
         page_texts.push(extraction);
     }
@@ -1054,6 +1268,12 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
     let total_pages = total_pages.max(extracted_pages);
     let truncated = output_truncated || total_pages > extracted_pages;
     let (note, empty_pages) = coverage_note(display_path, &page_texts);
+    let empty_page_numbers: Vec<usize> = page_texts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, page)| (page.text_chars < PDF_EMPTY_PAGE_CHARS).then_some(index + 1))
+        .collect();
+    let (rendered_body, table_continuations) = render_pages_with_table_continuations(&page_texts);
     let all_empty = page_texts
         .iter()
         .all(|page| page.text_chars == 0 || page.text.trim().is_empty());
@@ -1069,28 +1289,23 @@ pub(super) fn extract(data: &[u8], display_path: &str) -> Result<PdfExtraction, 
 If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
         );
-        let mut body = String::new();
-        for page in &page_texts {
-            let trimmed = page.text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !body.is_empty() {
-                body.push_str("\n\n");
-            }
-            body.push_str(trimmed);
-        }
-        if !body.is_empty() {
-            text.push_str(&body);
+        if !rendered_body.is_empty() {
+            text.push_str(&rendered_body);
             text.push('\n');
         }
         return Ok(PdfExtraction {
             text,
             pages: total_pages,
             empty_pages,
+            empty_page_numbers,
             truncated,
             images: total_images,
             tables: total_tables,
+            table_continuations,
+            form_depth_limit_hits,
+            form_invocation_limit_hits,
+            form_cycle_skips,
+            form_decode_failures,
         });
     }
     let mut text = String::new();
@@ -1103,17 +1318,7 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
     if !note.is_empty() {
         text.push_str(&note);
     }
-    let mut body = String::new();
-    for page in &page_texts {
-        let trimmed = page.text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !body.is_empty() {
-            body.push_str("\n\n");
-        }
-        body.push_str(trimmed);
-    }
+    let mut body = rendered_body;
     if output_truncated {
         body.push_str(&format!(
             "\n\n… [PDF extraction truncated at {} characters]",
@@ -1128,9 +1333,15 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
         text,
         pages: total_pages,
         empty_pages,
+        empty_page_numbers,
         truncated,
         images: total_images,
         tables: total_tables,
+        table_continuations,
+        form_depth_limit_hits,
+        form_invocation_limit_hits,
+        form_cycle_skips,
+        form_decode_failures,
     })
 }
 
@@ -1397,5 +1608,181 @@ mod tests {
         assert!(result.text.contains("[Image: 10x20]"), "{}", result.text);
         assert_eq!(result.empty_pages, 1);
         assert_eq!(result.images, 1);
+    }
+
+    #[test]
+    fn resolves_named_usecmap_and_dict_usecmap_for_to_unicode_fonts() {
+        // F1 uses the operator form `/Base usecmap`; F2 uses the stream-dict `/UseCMap /Base`.
+        let base_cmap = b"begincmap\n1 begincodespacerange <00> <ff> endcodespacerange\n1 beginbfchar <41> <0041> endbfchar\nendcmap\n";
+        let operator_cmap =
+            b"begincmap\n/Base usecmap\n1 beginbfchar <42> <0042> endbfchar\nendcmap\n";
+        let dict_cmap = b"begincmap\n1 beginbfchar <43> <0043> endbfchar\nendcmap\n";
+        let content = b"BT /F1 12 Tf (AB) Tj /F2 12 Tf (C) Tj ET";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        data.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 8 0 R >> >> /Contents 4 0 R >> endobj\n",
+        );
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                content.len(),
+                String::from_utf8_lossy(content)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            b"5 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >> endobj\n",
+        );
+        data.extend_from_slice(
+            format!(
+                "6 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                operator_cmap.len(),
+                String::from_utf8_lossy(operator_cmap)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            format!(
+                "7 0 obj << /Type /CMap /CMapName /Base /Length {} >> stream\n{}\nendstream endobj\n",
+                base_cmap.len(),
+                String::from_utf8_lossy(base_cmap)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            b"8 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 9 0 R >> endobj\n",
+        );
+        data.extend_from_slice(
+            format!(
+                "9 0 obj << /Type /CMap /CMapName /Current /UseCMap /Base /Length {} >> stream\n{}\nendstream endobj\n",
+                dict_cmap.len(),
+                String::from_utf8_lossy(dict_cmap)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(b"%%EOF\n");
+        let result = extract(&data, "usecmap.pdf").unwrap();
+        assert!(result.text.contains("ABC"), "{}", result.text);
+    }
+
+    #[test]
+    fn form_xobject_cycle_and_depth_caps_are_counted_as_diagnostics() {
+        let page_content = b"q /Fm1 Do Q";
+        let form1 = b"BT (Cycle one) Tj ET q /Fm1 Do Q";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        data.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >> endobj\n",
+        );
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                page_content.len(),
+                String::from_utf8_lossy(page_content)
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(
+            format!(
+                "5 0 obj << /Type /XObject /Subtype /Form /Resources << /XObject << /Fm1 5 0 R >> >> /Length {} >> stream\n{}\nendstream endobj\n%%EOF\n",
+                form1.len(),
+                String::from_utf8_lossy(form1)
+            )
+            .as_bytes(),
+        );
+        let result = extract(&data, "cycle.pdf").unwrap();
+        assert!(result.text.contains("Cycle one"), "{}", result.text);
+        assert_eq!(result.form_cycle_skips, 1);
+        assert!(result.form_depth_limit_hits + result.form_invocation_limit_hits <= 1);
+
+        // Nine nested forms: invocation depth 8 is the cap, so the ninth reference is counted.
+        let mut nested = Vec::new();
+        nested.extend_from_slice(b"%PDF-1.4\n");
+        nested.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        nested.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        nested.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 5 0 R >> >> /Contents 4 0 R >> endobj\n",
+        );
+        let root_content = b"q /F1 Do Q";
+        nested.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                root_content.len(),
+                String::from_utf8_lossy(root_content)
+            )
+            .as_bytes(),
+        );
+        for level in 1..=9u32 {
+            let object_number = 4 + level;
+            let next_ref = if level < 9 {
+                format!("/XObject << /F{} {} 0 R >>", level + 1, object_number + 1)
+            } else {
+                String::new()
+            };
+            let content = format!("BT (Depth {level}) Tj ET q /F{} Do Q", (level % 9) + 1);
+            nested.extend_from_slice(
+                format!(
+                    "{} 0 obj << /Type /XObject /Subtype /Form /Resources << {} >> /Length {} >> stream\n{}\nendstream endobj\n",
+                    object_number,
+                    next_ref,
+                    content.len(),
+                    content
+                )
+                .as_bytes(),
+            );
+        }
+        nested.extend_from_slice(b"%%EOF\n");
+        let result = extract(&nested, "depth.pdf").unwrap();
+        assert!(result.form_depth_limit_hits >= 1, "{:?}", result.text);
+        assert!(result.text.contains("Depth 1"), "{}", result.text);
+    }
+
+    #[test]
+    fn multi_page_table_continuations_merge_matching_headers() {
+        let page_content = |rows: &str| -> String {
+            format!(
+                "BT /F1 10 Tf 1 0 0 1 72 720 Tm (Name) Tj 1 0 0 1 200 720 Tm (Score) Tj {rows} ET"
+            )
+        };
+        let first = page_content("1 0 0 1 72 700 Tm (Alice) Tj 1 0 0 1 200 700 Tm (95) Tj");
+        let second = page_content("1 0 0 1 72 700 Tm (Bob) Tj 1 0 0 1 200 700 Tm (88) Tj");
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        data.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >> endobj\n");
+        data.extend_from_slice(b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n");
+        data.extend_from_slice(
+            format!(
+                "4 0 obj << /Length {} >> stream\n{}\nendstream endobj\n",
+                first.len(),
+                first
+            )
+            .as_bytes(),
+        );
+        data.extend_from_slice(b"5 0 obj << /Type /Page /Parent 2 0 R /Contents 6 0 R >> endobj\n");
+        data.extend_from_slice(
+            format!(
+                "6 0 obj << /Length {} >> stream\n{}\nendstream endobj\n%%EOF\n",
+                second.len(),
+                second
+            )
+            .as_bytes(),
+        );
+        let result = extract(&data, "continued.pdf").unwrap();
+        assert_eq!(
+            result.text.matches("| Name | Score |").count(),
+            1,
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains("| Alice | 95 |"), "{}", result.text);
+        assert!(result.text.contains("| Bob | 88 |"), "{}", result.text);
+        assert_eq!(result.table_continuations, 1);
+        assert_eq!(result.tables, 2);
     }
 }

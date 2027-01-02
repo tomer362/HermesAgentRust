@@ -172,17 +172,31 @@ pub fn retain_session_platform_tools(names: &mut Vec<String>, platform: Option<&
     }
 }
 
+/// Toolsets a finite one-shot session never gets (`agent/oneshot_footprint.py::
+/// ONESHOT_DISABLED_TOOLSETS`): nobody is present to answer `clarify`.
+pub const ONESHOT_DISABLED_TOOLSETS: &[&str] = &["clarify"];
+
+/// Whether this process is a finite one-shot run (`HERMES_SINGLE_QUERY_SESSION=1`).
+pub fn is_single_query_session() -> bool {
+    std::env::var("HERMES_SINGLE_QUERY_SESSION")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
 /// `session_disabled_toolsets`: `disabled` plus every platform-gated toolset a session on
-/// `platform` does not get, mirroring `tools/toolsets.py` (the oneshot footprint list is not
-/// ported, so `oneshot` is accepted for call-site parity only).
+/// `platform` does not get, and for a one-shot session `ONESHOT_DISABLED_TOOLSETS`.
 pub fn session_disabled_toolsets(
     disabled: Option<Vec<String>>,
     platform: Option<&str>,
-    _oneshot: bool,
+    oneshot: bool,
 ) -> Option<Vec<String>> {
     let mut out = disabled.unwrap_or_default();
+    let mut gated = hermes_config::toolsets::session_gated_toolsets(platform);
+    if oneshot {
+        gated.extend(ONESHOT_DISABLED_TOOLSETS.iter().copied());
+    }
     let mut added = false;
-    for name in hermes_config::toolsets::session_gated_toolsets(platform) {
+    for name in gated {
         if !out.iter().any(|existing| existing == name) {
             out.push(name.to_owned());
             added = true;
@@ -192,6 +206,65 @@ pub fn session_disabled_toolsets(
         None
     } else {
         Some(out)
+    }
+}
+
+/// Toolsets young enough that absence from a saved `platform_toolsets` list means "never
+/// offered", not "declined" (`tools/toolsets.py::_RECENTLY_SHIPPED_TOOLSETS`). Upstream ships an
+/// empty set at the pinned commit; this seam lets a release add entries and keeps the decline /
+/// composite-subset rules testable.
+pub const RECENTLY_SHIPPED_TOOLSETS: &[&str] = &[];
+
+/// Parse `known_builtin_toolsets.<platform>`: the built-in list a picker save offered.
+pub fn known_builtin_toolsets(document: &str, platform: &str) -> Option<Vec<String>> {
+    let config = hermes_config::document::parse_document(document).ok()?;
+    let value =
+        hermes_config::document::get_path(&config, &format!("known_builtin_toolsets.{platform}"))
+            .ok()
+            .flatten()?;
+    match value {
+        serde_json::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ),
+        serde_json::Value::String(text) => hermes_config::toolsets::parse_list_literal(text),
+        _ => None,
+    }
+}
+
+/// Turn on recently shipped toolsets whose tools are a subset of the platform composite and that
+/// the user did not decline in `known_builtin_toolsets` (`_enable_recently_shipped_toolsets`).
+pub fn enable_recently_shipped_toolsets(
+    enabled: &mut Vec<String>,
+    config_document: &str,
+    platform: &str,
+    recently_shipped: &[&str],
+    composite_tools: &[&str],
+) {
+    let declined: HashSet<String> = known_builtin_toolsets(config_document, platform)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut candidates: Vec<&str> = recently_shipped.to_vec();
+    candidates.sort_unstable();
+    candidates.dedup();
+    for name in candidates {
+        if enabled.iter().any(|existing| existing == name)
+            || declined.contains(name)
+            || !hermes_config::toolsets::toolset_allowed_for_platform(name, platform)
+        {
+            continue;
+        }
+        let tools = tool_names_for_toolset(name);
+        if tools.is_empty() || !tools.iter().all(|tool| composite_tools.contains(tool)) {
+            continue;
+        }
+        enabled.push(name.to_owned());
     }
 }
 
@@ -419,5 +492,42 @@ mod tests {
         assert!(!all.contains(&"catalog".to_owned()));
         assert!(all.contains(&"todo".to_owned()));
         assert_eq!(onboarding_chat_toolsets(None, false), None);
+    }
+
+    #[test]
+    fn recently_shipped_toolsets_follow_decline_list_and_composite_subset() {
+        assert!(RECENTLY_SHIPPED_TOOLSETS.is_empty());
+        let mut enabled = vec!["web".to_owned()];
+        enable_recently_shipped_toolsets(
+            &mut enabled,
+            "",
+            "cli",
+            &["memory", "search"],
+            &["web_search"],
+        );
+        assert_eq!(enabled, ["web", "search"]);
+
+        let declined = "known_builtin_toolsets:\n  cli: [search]\n";
+        let mut enabled = Vec::new();
+        enable_recently_shipped_toolsets(
+            &mut enabled,
+            declined,
+            "cli",
+            &["search", "memory"],
+            &["web_search", "web_extract"],
+        );
+        // `search` was declined by name; `memory` is not within the composite subset.
+        assert!(enabled.is_empty(), "{enabled:?}");
+        assert_eq!(
+            known_builtin_toolsets(declined, "cli"),
+            Some(vec!["search".to_owned()])
+        );
+        assert_eq!(
+            known_builtin_toolsets("known_builtin_toolsets:\n  cli: '[\"web\"]'\n", "cli"),
+            Some(vec!["web".to_owned()])
+        );
+        let mut enabled = vec!["search".to_owned()];
+        enable_recently_shipped_toolsets(&mut enabled, "", "telegram", &["discord"], &[]);
+        assert_eq!(enabled, ["search"]);
     }
 }

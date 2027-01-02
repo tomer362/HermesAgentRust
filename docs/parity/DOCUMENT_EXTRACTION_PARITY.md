@@ -8,24 +8,32 @@ Source: pinned upstream `tools/read_extract.py`, `tools/file_tools.py`,
 with `pdf/{filters,cmap,content,layout}.rs`, `legacy_office.rs` with
 `legacy_office/xls.rs`, `odf.rs`, `rtf.rs`, `epub.rs`, `pptx.rs`), wired
 through `read_file.rs`, `search_files/content.rs`, `directory.rs` and
-`dispatcher.rs`.
+`dispatcher.rs`. This slice extended `documents.rs`, `documents/pdf.rs`,
+`documents/pdf/{cmap,content,filters}.rs`, `documents/pptx.rs` and
+`crates/tools/tests/document_extraction.rs`; no new files were added.
 
 ## Ported offline conversions
 
 - PDF text layer (`documents/pdf.rs` + `documents/pdf/`): tolerant object scan
   and object streams (`/ObjStm`), Flate/raw-deflate/LZW/ASCIIHex/ASCII85/
-  RunLength filters with bounded PNG (Sub/Up/Average/Paeth) and TIFF
-  predictors via `DecodeParms`, page tree traversal, font `ToUnicode` CMaps
-  (multi-byte codespace, `bfchar`, `bfrange` arrays/ranges), positioned
-  content operators (`Tj`/`TJ`/`'`/`"`/`Td`/`TD`/`Tm`/`T*/TL`), visual line
-  layout with aligned multi-column Markdown table reconstruction, bounded
-  form XObject recursion (resources/matrix/depth/cycle/invocation caps), image
-  and inline-image text placeholders, encrypted-PDF refusal, scanned-page
-  `EXTRACTION COVERAGE WARNING` gap map (placeholders do not hide coverage
-  gaps), all-blank `NEEDS OCR` warning, bounded pages (2,000) and output
-  characters (8M), and per-line redaction through `read_file`.
+  RunLength/Crypt-identity filters with bounded PNG (Sub/Up/Average/Paeth) and
+  TIFF predictors (including packed 1/2/4-bit samples) via `DecodeParms`, page
+  tree traversal, font `ToUnicode` CMaps (multi-byte codespace, `bfchar`,
+  `bfrange` arrays/ranges, named `usecmap` and stream-dict `/UseCMap` base
+  resolution from built-in `Identity-H`/`Identity-V` or document `/CMap` streams,
+  `cidchar`/`cidrange` CID maps parsed with bounded recursion/cycle guards),
+  positioned content operators (`Tj`/`TJ`/`'`/`"`/`Td`/`TD`/`Tm`/`T*/TL`), visual
+  line layout with aligned multi-column Markdown table reconstruction, matching
+  table headers continued across page breaks merged into one Markdown table,
+  bounded form XObject recursion (resources/matrix/depth/cycle/invocation caps)
+  with diagnostic counters/notices for cycle skips, depth/invocation caps and
+  decode failures, image and inline-image text placeholders, encrypted-PDF
+  refusal, scanned-page `EXTRACTION COVERAGE WARNING` gap map (placeholders do
+  not hide coverage gaps), all-blank `NEEDS OCR` warning, bounded pages (2,000)
+  and output characters (8M), and per-line redaction through `read_file`.
 - PPTX/PPTM/PPSX/PPSM (`documents/pptx.rs`): numeric slide order and OOXML
-  paragraph/run text.
+  paragraph/run text, with the 1,000-slide cap surfaced as truncation metadata
+  and a notice.
 - ODT/ODS/ODP (`documents/odf.rs`): `content.xml` paragraphs, headings,
   tables/cells (`text:s` spacing, repeated rows/columns, covered cells, spans),
   presentation slides, note/comment skipping, and bounded table/output limits
@@ -62,7 +70,14 @@ through `read_file.rs`, `search_files/content.rs`, `directory.rs` and
 
 `DocumentConverter` is the injectable seam for optional/legacy converters.
 When supplied it handles upstream's anydoc extension set; without one the
-built-in pure-Rust path is used. `.xlsb` is converter-only and returns a clear
+built-in pure-Rust path is used. `OcrProvider` (`OcrRequest` + `ExtractionOptions`)
+is the injectable OCR seam: scanned/blank PDF page numbers are handed to the
+provider, successful text replaces the all-blank `NEEDS OCR` body (or is
+appended as a labeled OCR section for partial gaps), and success/empty/failure
+and non-offline capability are surfaced as conversion notices through
+`extract_document_with_options`; the existing `extract_document` path remains
+provider-free and offline. No OCR provider is bundled or wired into `read_file`
+by default. `.xlsb` is converter-only and returns a clear
 offline unavailable error (`optional anydoc converter ... no automatic network
 conversion or install`). `read_file` extracted results include a `conversion`
 object (`format`, `converter`, `offline`, PDF `pages`/`empty_pages`/`truncated`,
@@ -109,13 +124,22 @@ preserved notebook/DOCX/XLSX/SQLite/binary behavior.
 ## Bounded gaps
 
 PDF layout/table reconstruction is a bounded heuristic over positioned text
-runs (it does not parse tagged PDF structure, vector graphics, charts, or
-arbitrary multi-page table continuations); form XObjects recurse to a fixed
-depth/invocation cap and image/vector content is represented by placeholders
-only; some exotic CMaps (named `usecmap`/CID-to-GID maps) and unsupported
-stream filters are skipped; pages with fewer than 20 text characters count as
-coverage gaps (matching the upstream threshold). Legacy Office extraction is
-best-effort text/grid output (no styles, charts, macros or full formula
-evaluation), `.xlsb` remains converter-only, EPUB/OOXML/ODF packages have
-bounded part/output sizes, and no network conversion or hosted OCR is
-attempted.
+runs; tagged PDF structure (`/StructTreeRoot`), vector graphics and charts are
+not parsed, and multi-page table continuation only merges consecutive pages
+whose leading table header exactly repeats the preceding page's last header
+and ends on a table row (changed/repeated headers without a leading table, or
+pages with intervening text, stay separate). Form XObjects recurse to a fixed
+depth/invocation cap; caps now emit diagnostic counters/notices, and
+image/vector content is represented by placeholders only. Named `usecmap` and
+CID char/range mappings are parsed with depth/cycle caps, but glyph-level
+CID-to-GID rendering and arbitrary external predefined CMap resources are not
+modeled; image codecs (`DCTDecode`/`JPXDecode`/`CCITTFaxDecode`/`JBIG2Decode`)
+and non-identity `Crypt` filters remain unsupported/skipped, and pages with
+fewer than 20 text characters count as coverage gaps (matching the upstream
+threshold). Legacy Office extraction is still best-effort text/grid output (no
+styles, charts, macros or full formula evaluation), `.xlsb` remains
+converter-only, and EPUB/OOXML/ODF packages have bounded part/output sizes
+(PPTX slide truncation now carries a notice; DOCX/XLSX/ODF caps keep their
+existing bounded-truncation behavior). OCR is an injectable seam only: no
+hosted/network OCR provider is bundled or wired into `read_file`, and
+conversion remains offline by default.
