@@ -6,7 +6,7 @@
 //! one reaction per row and resolves the live callback when an authorized reactor taps one of
 //! them. Requester binding, room scoping, lazy expiry and bounded state all fail closed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::MatrixPlatform;
+use crate::approval::ApprovalAuthority;
 use crate::platform::{Platform, SendErrorKind, SendResult};
 
 /// Keycap 1-9 + 🔟; model pickers expose at most ten choices.
@@ -96,6 +97,7 @@ pub(super) struct MatrixPickerPrompt {
     pub choices: HashMap<String, PickerSelection>,
     pub callback: PickerCallback,
     pub requester_id: Option<String>,
+    pub authority: Option<ApprovalAuthority>,
     pub expires_at: Option<Instant>,
     pub bot_reactions: Vec<String>,
 }
@@ -115,6 +117,82 @@ impl MatrixPlatform {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
+        })
+    }
+
+    fn picker_id_list(value: Option<&Value>) -> Vec<String> {
+        match value {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) => Some(text.trim().to_owned()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .filter(|item| !item.is_empty())
+                .collect(),
+            Some(Value::String(text)) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::Number(number)) => vec![number.to_string()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Upstream `opener_authority` / `picker_refusal` metadata: `prompt_authority` (or
+    /// `authority`) carries the opener, optional approvers, chat type and `approvers_only`.
+    /// Platform `allow_admin_from` / `group_allow_admin_from` admins answer any card of that chat
+    /// scope. An absent or empty object keeps the existing open behavior.
+    pub(super) fn picker_authority(
+        metadata: Option<&Value>,
+        extra: &BTreeMap<String, Value>,
+    ) -> Option<ApprovalAuthority> {
+        let metadata = metadata?;
+        let raw = metadata
+            .get("prompt_authority")
+            .or_else(|| metadata.get("authority"))?;
+        let object = raw.as_object()?;
+        if object.is_empty() {
+            return None;
+        }
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let requester_id = text("requester_id")
+            .or_else(|| text("requester_user_id"))
+            .or_else(|| text("user_id"))
+            .unwrap_or_default();
+        let requester_name = text("requester_name").unwrap_or_else(|| requester_id.clone());
+        let chat_type = text("chat_type").unwrap_or_else(|| "group".to_owned());
+        let approvers = if object.contains_key("approvers") {
+            Self::picker_id_list(object.get("approvers"))
+        } else {
+            Vec::new()
+        };
+        let admin_key = if chat_type == "dm" {
+            "allow_admin_from"
+        } else {
+            "group_allow_admin_from"
+        };
+        let admin_ids = Self::picker_id_list(extra.get(admin_key));
+        Some(ApprovalAuthority {
+            requester_id,
+            requester_name,
+            chat_type,
+            approvers,
+            approvers_only: false,
+            admin_ids,
+            allowed_commands: Vec::new(),
+            slash_gated: false,
         })
     }
 
@@ -156,6 +234,7 @@ impl MatrixPlatform {
             choices: emoji_choices,
             callback,
             requester_id: Self::picker_requester(metadata),
+            authority: Self::picker_authority(metadata, &self.extra),
             expires_at,
             bot_reactions: bot_reactions.clone(),
         };
@@ -424,7 +503,13 @@ impl MatrixPlatform {
                 .await;
             return true;
         }
-        if let Some(requester) = prompt.requester_id.as_deref()
+        if let Some(authority) = prompt.authority.as_ref() {
+            if let Err(refusal) = authority.check_picker(sender) {
+                self.send_picker_feedback(&prompt.room_id, target, &refusal.text())
+                    .await;
+                return true;
+            }
+        } else if let Some(requester) = prompt.requester_id.as_deref()
             && requester != sender
         {
             self.send_picker_feedback(&prompt.room_id, target, PICKER_NOT_REQUESTER)

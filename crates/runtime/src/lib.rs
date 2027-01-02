@@ -37,6 +37,7 @@ use async_trait::async_trait;
 use hermes_contracts::{
     EffectDisposition, Message, ModelReply, SessionId, TokenUsage, ToolCall, TurnEvent,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
@@ -147,6 +148,12 @@ async fn summarize_on_route(
     Ok(result.map(|(summary, _)| summary))
 }
 
+struct StreamHookTarget<'a> {
+    hooks: &'a dyn TurnHooks,
+    base: crate::native_hooks::StreamHookBase,
+    reasoning_deltas: bool,
+}
+
 /// Collects live text deltas while forwarding them to the turn renderer.
 pub struct TextOutput<'a> {
     events: &'a mpsc::Sender<TurnEvent>,
@@ -157,13 +164,26 @@ pub struct TextOutput<'a> {
     usage: Option<TokenUsage>,
     /// Whether the adapter already streamed a reasoning delta for this reply.
     reasoning_emitted: bool,
+    /// Streaming observer hooks (`on_stream_delta`) for this provider attempt.
+    stream: Option<StreamHookTarget<'a>>,
 }
 
 impl TextOutput<'_> {
     pub async fn push(&mut self, delta: String) -> Result<(), TurnError> {
         if !delta.is_empty() {
             self.response.push_str(&delta);
-            emit(self.events, TurnEvent::Text { delta }).await?;
+            emit(
+                self.events,
+                TurnEvent::Text {
+                    delta: delta.clone(),
+                },
+            )
+            .await?;
+            if let Some(stream) = self.stream.as_ref() {
+                let payload =
+                    crate::native_hooks::build_stream_delta_payload(&stream.base, &delta, "text");
+                let _ = stream.hooks.invoke_hook("on_stream_delta", payload).await;
+            }
         }
         Ok(())
     }
@@ -173,7 +193,23 @@ impl TextOutput<'_> {
     pub async fn push_reasoning(&mut self, delta: String) -> Result<(), TurnError> {
         if !delta.is_empty() {
             self.reasoning_emitted = true;
-            emit(self.events, TurnEvent::Reasoning { delta }).await?;
+            emit(
+                self.events,
+                TurnEvent::Reasoning {
+                    delta: delta.clone(),
+                },
+            )
+            .await?;
+            if let Some(stream) = self.stream.as_ref()
+                && stream.reasoning_deltas
+            {
+                let payload = crate::native_hooks::build_stream_delta_payload(
+                    &stream.base,
+                    &delta,
+                    "reasoning",
+                );
+                let _ = stream.hooks.invoke_hook("on_stream_delta", payload).await;
+            }
         }
         Ok(())
     }
@@ -206,6 +242,7 @@ pub async fn complete_text(
         prompt_tokens: None,
         usage: None,
         reasoning_emitted: false,
+        stream: None,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
@@ -257,6 +294,7 @@ pub async fn complete_model_reply(
         prompt_tokens: None,
         usage: None,
         reasoning_emitted: false,
+        stream: None,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
@@ -357,6 +395,11 @@ pub trait ToolDispatcher: Sync + Send {
         "native".to_owned()
     }
 
+    /// Whether `on_stream_delta` receives reasoning deltas (`plugins.stream_reasoning_deltas`).
+    fn stream_reasoning_deltas(&self) -> bool {
+        false
+    }
+
     /// Description of the approval request this call would raise, for
     /// `pre_approval_request` / `post_approval_response` observer hooks.
     fn approval_hook_details(
@@ -409,6 +452,25 @@ pub trait TurnHooks: Send + Sync {
     /// payload. The default leaves the payload unchanged.
     async fn apply_middleware(&self, _kind: &str, payload: serde_json::Value) -> serde_json::Value {
         payload
+    }
+
+    /// Whether reasoning deltas are forwarded to `on_stream_delta` (`plugins.stream_reasoning_deltas`,
+    /// upstream default false; text deltas are always observed).
+    fn stream_reasoning_deltas(&self) -> bool {
+        false
+    }
+
+    /// Resolved `ctx.register_session_env` values for one session (`None` unsets the name).
+    async fn resolve_session_env(
+        &self,
+        _session_id: &str,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
+        std::collections::BTreeMap::new()
+    }
+
+    /// Every `ctx.register_session_env` name declared in the profile (snapshot exclusion set).
+    async fn session_env_names(&self) -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::new()
     }
 }
 
@@ -544,6 +606,43 @@ fn input_budget_exhausted(limits: &TurnLimits, used: u64) -> bool {
 pub enum TurnInput {
     New(String),
     Retry,
+}
+
+/// One scripted prelude step played before the first model call
+/// (`agent/turn_scripted_prelude.py`): the assistant text and the tool call parsed
+/// from the onboarding opening prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreludeStep {
+    pub content: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Per-turn ephemeral inputs injected by the host: a turn note appended to the user
+/// message for the API request (not persisted) and an optional scripted prelude step.
+#[derive(Clone, Debug, Default)]
+pub struct TurnInjection {
+    pub turn_note: Option<String>,
+    pub prelude: Option<PreludeStep>,
+}
+
+/// Deterministic call id for a scripted prelude step (`deterministic_call_id`):
+/// seeded by session, tool name, sorted JSON arguments and message index so no two
+/// chats share an id and a replay is byte-stable.
+pub fn prelude_call_id(
+    session_id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    index: usize,
+) -> String {
+    let encoded = serde_json::to_string(arguments).unwrap_or_default();
+    let seed = format!("{name}:{session_id}:{encoded}:{index}");
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut id = String::from("call_");
+    for byte in &digest[..6] {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
 }
 
 enum ModelStep {
@@ -741,6 +840,35 @@ pub async fn run_turn_steered_with_policy(
     steer: Option<&SteerQueue>,
     policy: reliability::ReliabilityPolicy,
 ) -> Result<CommittedTurn, TurnError> {
+    run_turn_steered_with_policy_and_injection(
+        session,
+        model,
+        tools,
+        input,
+        events,
+        cancel,
+        limits,
+        steer,
+        policy,
+        TurnInjection::default(),
+    )
+    .await
+}
+
+/// `run_turn_steered_with_policy` with host-injected per-turn note/prelude inputs.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_steered_with_policy_and_injection(
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    steer: Option<&SteerQueue>,
+    policy: reliability::ReliabilityPolicy,
+    injection: TurnInjection,
+) -> Result<CommittedTurn, TurnError> {
     let hooks = tools.turn_hooks();
     let session_id = session.id().as_str().to_owned();
     let result = run_turn_core(
@@ -754,6 +882,7 @@ pub async fn run_turn_steered_with_policy(
         steer,
         hooks,
         &policy,
+        &injection,
     )
     .await;
     if let Some(hooks) = hooks {
@@ -806,6 +935,7 @@ async fn run_turn_core(
     steer: Option<&SteerQueue>,
     hooks: Option<&dyn TurnHooks>,
     policy: &reliability::ReliabilityPolicy,
+    injection: &TurnInjection,
 ) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
@@ -985,6 +1115,55 @@ async fn run_turn_core(
             content.push_str("\n\n");
             content.push_str(&contexts.join("\n\n"));
         }
+    }
+    if let Some(note) = injection
+        .turn_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        && let Some(Message::User { content }) = transcript.last_mut()
+    {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(note);
+    }
+    if let Some(prelude) = injection.prelude.as_ref() {
+        let call = ToolCall {
+            id: prelude_call_id(
+                session.id().as_str(),
+                &prelude.name,
+                &prelude.arguments,
+                transcript.len(),
+            ),
+            name: prelude.name.clone(),
+            arguments: prelude.arguments.clone(),
+        };
+        if !call_ids.insert(call.id.clone()) {
+            return Err(TurnError::InvalidCall);
+        }
+        let intent = Message::AssistantToolCalls {
+            calls: vec![call.clone()],
+            content: Some(prelude.content.clone()),
+            reasoning: Vec::new(),
+        };
+        let prepared = prepare_tools(vec![call], tools)?;
+        session
+            .append(std::slice::from_ref(&intent))
+            .await
+            .map_err(adapter("save prelude intent"))?;
+        transcript.push(intent);
+        execute_tools(
+            prepared,
+            tools,
+            session,
+            &mut transcript,
+            &events,
+            &cancel,
+            deadline.as_mut(),
+            hooks,
+        )
+        .await?;
     }
 
     // A structural no-op is a verdict about one transcript shape: a grown one is new evidence.
@@ -1287,6 +1466,14 @@ async fn run_turn_core(
                 api_started_at,
                 request.len(),
             );
+            let stream_base = hooks.map(|_| {
+                crate::native_hooks::StreamHookBase::new(
+                    session.id().as_str(),
+                    &tools.hook_platform(),
+                    route.as_ref(),
+                    api_calls,
+                )
+            });
             if let Some(hooks) = hooks {
                 let payload = crate::native_hooks::build_pre_api_request_payload(
                     &api_context,
@@ -1295,12 +1482,23 @@ async fn run_turn_core(
                 );
                 let _ = hooks.invoke_hook("pre_api_request", payload).await;
             }
+            if let (Some(hooks), Some(base)) = (hooks, stream_base.as_ref()) {
+                let payload = crate::native_hooks::build_stream_start_payload(base);
+                let _ = hooks.invoke_hook("on_stream_start", payload).await;
+            }
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
                 prompt_tokens: None,
                 usage: None,
                 reasoning_emitted: false,
+                stream: hooks
+                    .zip(stream_base.as_ref())
+                    .map(|(hooks, base)| StreamHookTarget {
+                        hooks,
+                        base: base.clone(),
+                        reasoning_deltas: tools.stream_reasoning_deltas(),
+                    }),
             };
             let reply_result = tokio::select! {
                 biased;
@@ -1320,6 +1518,19 @@ async fn run_turn_core(
                             ended_at,
                         );
                         let _ = hooks.invoke_hook("post_api_request", payload).await;
+                        if let Some(base) = stream_base.as_ref() {
+                            let (final_text, _, _) = crate::native_hooks::reply_content_and_calls(
+                                &reply,
+                                &output.response,
+                            );
+                            let payload = crate::native_hooks::build_stream_end_payload(
+                                base,
+                                &final_text,
+                                true,
+                                None,
+                            );
+                            let _ = hooks.invoke_hook("on_stream_end", payload).await;
+                        }
                     }
                     reply
                 }
@@ -1332,6 +1543,15 @@ async fn run_turn_core(
                             ended_at,
                         );
                         let _ = hooks.invoke_hook("api_request_error", payload).await;
+                        if let Some(base) = stream_base.as_ref() {
+                            let payload = crate::native_hooks::build_stream_end_payload(
+                                base,
+                                &output.response,
+                                false,
+                                Some(&error.to_string()),
+                            );
+                            let _ = hooks.invoke_hook("on_stream_end", payload).await;
+                        }
                     }
                     return Err(adapter("model")(error));
                 }
@@ -1480,6 +1700,17 @@ async fn run_turn_core(
                     } else {
                         final_content
                     };
+                    if let (Some(hooks), Some(base), Some(text)) =
+                        (hooks, stream_base.as_ref(), visible_content.as_deref())
+                        && !text.trim().is_empty()
+                    {
+                        let payload = crate::native_hooks::build_interim_message_payload(
+                            base,
+                            text,
+                            has_streamed,
+                        );
+                        let _ = hooks.invoke_hook("on_interim_message", payload).await;
+                    }
                     let prompt_tokens = output.prompt_tokens;
                     let usage = output.usage;
                     empty_ladder.reset();

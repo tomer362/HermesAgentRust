@@ -6,7 +6,7 @@
 //! configuration/scope selection (local, Docker, SSH and injectable cloud sandbox runners), and
 //! background processes managed by the `process` module's `process_manage` tool.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -421,6 +421,8 @@ pub struct Terminal {
     sudo_cache: hermes_exec::SudoPasswordCache,
     /// Injectable interactive sudo prompt seam (host CLI or tests); `None` is headless.
     sudo_prompt: Option<Arc<dyn hermes_exec::SudoPrompt>>,
+    /// Shared hook chain used to resolve plugin `ctx.register_session_env` values per session.
+    session_hooks: Mutex<Option<Arc<dyn hermes_runtime::TurnHooks>>>,
 }
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
@@ -553,7 +555,50 @@ impl Terminal {
             runners: Mutex::default(),
             sudo_cache: hermes_exec::SudoPasswordCache::new(),
             sudo_prompt: None,
+            session_hooks: Mutex::default(),
         }
+    }
+
+    /// Attach the profile's hook chain so plugin-registered session env is injected into every
+    /// command child process (`ctx.register_session_env`).
+    pub fn use_session_hooks(&self, hooks: Arc<dyn hermes_runtime::TurnHooks>) {
+        if let Ok(mut guard) = self.session_hooks.lock() {
+            *guard = Some(hooks);
+        }
+    }
+
+    async fn resolved_session_env(&self) -> (Vec<(String, String)>, Vec<String>, BTreeSet<String>) {
+        let hooks = self
+            .session_hooks
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(hooks) = hooks else {
+            return (Vec::new(), Vec::new(), BTreeSet::new());
+        };
+        let session_id = self.evidence_session_id();
+        let resolved = hooks.resolve_session_env(&session_id).await;
+        let declared = hooks.session_env_names().await;
+        let mut set = Vec::new();
+        let mut unset = Vec::new();
+        for (name, value) in resolved {
+            let valid = name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if !valid {
+                continue;
+            }
+            match value {
+                Some(value) if !value.contains(' ') => set.push((name, value)),
+                Some(_) => {}
+                None => unset.push(name),
+            }
+        }
+        (set, unset, declared)
     }
 
     /// Inject an interactive sudo password prompt (the CLI glue or a test double).
@@ -1144,10 +1189,33 @@ impl Terminal {
         } else {
             backend.map_cwd(&host_cwd)
         };
+        let (session_env, session_env_remove, session_env_names) =
+            self.resolved_session_env().await;
         if let Some(options) = &request.background {
-            return self.spawn_background(&backend, &request.command, &cwd, options, note);
+            return self.spawn_background(
+                &backend,
+                &request.command,
+                &cwd,
+                options,
+                note,
+                &session_env,
+                &session_env_remove,
+            );
         }
-        let shell = self.shell_state(&resolved.key, backend.name(), &config);
+        let shell_key = if session_env_names.is_empty() {
+            resolved.key.clone()
+        } else {
+            format!(
+                "{}\0{}",
+                resolved.key,
+                session_env_names
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let shell = self.shell_state(&shell_key, backend.name(), &config, &session_env_names);
         let cwd_string = cwd.display().to_string();
         let mut shell_ready = shell.is_ready();
         if !shell_ready {
@@ -1161,6 +1229,7 @@ impl Terminal {
                 command: bootstrap_command,
                 cwd: cwd.clone(),
                 env: Vec::new(),
+                env_remove: Vec::new(),
                 timeout: request.timeout.min(30),
                 pty: false,
                 login: true,
@@ -1232,7 +1301,8 @@ impl Terminal {
         let spec = CommandSpec {
             command,
             cwd: cwd.clone(),
-            env: Vec::new(),
+            env: session_env.clone(),
+            env_remove: session_env_remove.clone(),
             timeout: request.timeout,
             pty: false,
             login: false,
@@ -1348,6 +1418,7 @@ impl Terminal {
         key: &str,
         backend_name: &str,
         config: &TerminalConfig,
+        excluded_names: &BTreeSet<String>,
     ) -> Arc<ShellState> {
         if let Ok(mut guard) = self.shell.lock() {
             if let Some((cached_key, shell)) = guard.as_ref()
@@ -1396,6 +1467,7 @@ impl Terminal {
             };
             let mut shell = ShellState::new(id, snapshot_path, persist_env)
                 .with_durable(durable)
+                .with_excluded_names(excluded_names.iter().cloned())
                 .with_secret_names(
                     hermes_config::credentials::ProfileEnv::load(&self.profile)
                         .names()
@@ -1425,14 +1497,17 @@ impl Terminal {
             return shell;
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-        Arc::new(ShellState::new(
-            id.clone(),
-            std::env::temp_dir()
-                .join(format!("hermes-snap-{id}.sh"))
-                .display()
-                .to_string(),
-            false,
-        ))
+        Arc::new(
+            ShellState::new(
+                id.clone(),
+                std::env::temp_dir()
+                    .join(format!("hermes-snap-{id}.sh"))
+                    .display()
+                    .to_string(),
+                false,
+            )
+            .with_excluded_names(excluded_names.iter().cloned()),
+        )
     }
 
     fn new_spill_path(&self) -> Option<PathBuf> {
@@ -1626,6 +1701,7 @@ impl Terminal {
     /// `spawn_background_process`: start a tracked process and return its result. No
     /// notification can reach a later turn here, so `notify` and patterns are reported as
     /// unsupported, as upstream does for a session without async delivery.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_background(
         &self,
         backend: &Arc<dyn ExecBackend>,
@@ -1633,6 +1709,8 @@ impl Terminal {
         cwd: &Path,
         options: &Background,
         approval: Option<String>,
+        session_env: &[(String, String)],
+        session_env_remove: &[String],
     ) -> String {
         let pty_disabled = options.pty && command_requires_pipe_stdin(command);
         let effective_pty = options.pty && !pty_disabled;
@@ -1662,6 +1740,8 @@ impl Terminal {
             session_key: self.registry.session_key().to_owned(),
             parent_session_id: self.registry.parent_session_id(),
             route,
+            env: session_env.to_vec(),
+            env_remove: session_env_remove.to_vec(),
         };
         let process = match self.registry.spawn_with_options(
             backend,

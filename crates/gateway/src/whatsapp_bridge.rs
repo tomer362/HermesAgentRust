@@ -1133,6 +1133,7 @@ impl WhatsAppBridgePlatform {
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty()),
             reply_to_is_own_message: quoted && Self::message_is_reply_to_bot(data),
+            channel_prompt: None,
             timestamp: data
                 .get("timestamp")
                 .and_then(Value::as_f64)

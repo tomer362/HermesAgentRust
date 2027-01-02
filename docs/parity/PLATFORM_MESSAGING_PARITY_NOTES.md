@@ -1414,3 +1414,38 @@ adapters, CLI output shapes, delivery ledgers and tests.
 - CLI mirroring does not resolve Slack `user_name`/`user:` targets to DM conversation ids before
   mirroring (mirrors the configured pseudo-target if it is the resolved target), and cron/agent
   `send_message` tool callers beyond CLI are not present in this port beyond messenger helpers.
+
+---
+
+# Platform messaging depth slice 6 (bounded)
+
+Bounded follow-up across per-channel prompts, Discord live config, Matrix catch-up/picker
+authority and Slack saved-token metadata; full details, file list and tests live in
+`docs/parity/PLATFORM_EXTENSIONS_GAPS.md` ("Platform messaging depth slice 6").
+
+- Cross-platform prompts: `channel_config::resolve_channel_prompt` resolves
+  `platforms.<name>.extra.channel_prompts` (exact channel/topic id, then parent chat); Discord,
+  Slack, Telegram (topic thread id preferred over parent chat) and Mattermost attach the prompt as
+  `MessageEvent.channel_prompt`; the router forwards it in `TurnRequest.channel_prompt` and the
+  API-server runner layers it as the turn's ephemeral system prompt (not persisted).
+- Discord live config: `LiveConfigWatch` (`live_config.rs`) watches the profile `config.yaml`
+  identity and reloads only the platform's merged `extra` through the strict gateway settings
+  loader; malformed edits keep the last good snapshot while the same version is retried; Discord
+  re-derives channel/mention/bot gates, channel prompts, and interaction user/role allowlists on
+  the next event/interaction without reconnect (env precedence preserved, resolved username IDs
+  preserved).
+- Matrix catch-up: opt-in `catch_up_window_seconds` (0..86400) with atomic per-profile
+  `platforms/matrix/store/sync_token.json` checkpoint, saved-cursor `full_state=true` resume,
+  window/saved-at/own-join/cap replay selection, startup grace suppression with one-shot summary,
+  same-cursor retries with injectable delays/fake clock, rate-limited connect failure keeping the
+  cursor, tokenless fallback on rejected cursors, and send-only connect never touching the
+  checkpoint. Picker metadata `prompt_authority` binds opener/approvers/chat-scope admins through
+  the shared `ApprovalAuthority::check_picker` refusal semantics.
+- Slack: saved `slack_tokens.json` metadata (`team_id`, `team_name`, bot id/name) fills sparse
+  `auth.test` identity fields during multi-workspace connect; channel prompts resolve for inbound
+  messages and slash events.
+
+Remaining gaps: Matrix E2EE/encrypted media/cross-signing, choice-picker reaction redaction on
+this base, Discord voice playback and non-Discord live config watches, Slack native voice-note
+upload; Telegram rich-message/expensive-model warning/slash-confirm live binding and
+email/SMS/webhook gaps remain as documented in the branch-specific parity notes.

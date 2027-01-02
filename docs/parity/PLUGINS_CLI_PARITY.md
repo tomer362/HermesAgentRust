@@ -15,7 +15,7 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   non-interactive installs). Declared Python requirements are admitted and installed through the
   bounded PM (`crates/tools/src/plugins/pm.rs`); a decline, non-interactive refusal, invalid
   declaration or admission refusal leaves the plugin installed but disabled with a clear reason.
-- `hermes plugins update [name] [--yes-deps]` — local source refresh, archive refresh, Git autostash
+- `hermes plugins update [name] [--yes-deps] [--yes-node]` — local source refresh, archive refresh, Git autostash
   `git pull --ff-only`, catalog re-pin to the reviewed SHA (including annotated-tag pin peeling),
   feed updates (`artifacts.git` commit or `artifacts.bundle` ZIP with mandatory SHA-256 digest and
   version check), surface-widening consent gate, user-file carrying, tracked-edit backup under
@@ -25,8 +25,13 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   TTY; per-plugin lock/refusal failures continue and exit non-zero; records check results).
   Python dependencies added by an update pass the same admission/consent gate: `--yes-deps`
   installs new/changed requirements, interactive TTY prompts, and non-interactive updates without
-  consent disable the plugin with a warning instead of leaving it broken. `plugin_surface` tracks
-  effective pyproject/manifest Python requirements for widening-surface consent.
+  consent disable the plugin with a warning instead of leaving it broken. `--yes-node` (or an
+  interactive TTY prompt) refreshes a plugin-local Node sidecar (`package.json`) after the update;
+  non-interactive updates without consent warn and leave the Python path untouched.
+  `plugin_surface` tracks effective pyproject/manifest Python requirements for widening-surface
+  consent. Updating an authored `pyproject.toml` package that changed name or dropped packaging
+  uninstalls the stale distribution. `plugins remove` also uninstalls recorded PM requirements
+  and the plugin package (best effort).
 - Plugin update cadence (`plugin_cadence.rs`): clock-gated check with
   `plugins.auto_update_check_hours` (default 24, 0 disables), `last-run` marker, persisted
   results, `plugin-check` update receipt under `logs/update_receipts/` rotated to 20 entries,
@@ -89,7 +94,15 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   `plugins install --yes-node` (or interactive TTY prompt) runs `npm ci --no-audit --no-fund`
   when a regular `package-lock.json` exists, otherwise `npm install --no-audit --no-fund`, in the
   plugin directory with the scrubbed PM environment and `NPM_CONFIG_CACHE=<profile>/cache/pm/npm`;
-  failure warns without blocking the Python path and no ambient credentials cross.
+  failure warns without blocking the Python path and no ambient credentials cross. Authored
+  `pyproject.toml` packages record `plugin_package` in PM state/lock; remove and package-dropping
+  update plans include an `uninstall_plugin_package` step. PM/Node child envs forward a validated
+  allowlist of mirror settings (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_TRUSTED_HOST`,
+  `PIP_CERT`, `PIP_CLIENT_CERT`, `PIP_PROXY`, `PIP_TIMEOUT`, `PIP_RETRIES`, with `UV_INDEX_URL`
+  bridged to pip when unset; `NPM_CONFIG_REGISTRY` for npm) from the ambient env and
+  `plugins.pm.index_url`/`extra_index_url`/`trusted_host`/`npm_registry`.
+  `plugins.pm.release_age_days` / `HERMES_PM_RELEASE_AGE_DAYS` adds pip
+  `--uploaded-prior-to=<now - days>` to install/update resolution commands (1..=3650; 0 disables).
 
 - `hermes plugins search [term] [--json]`, `browse`, `info` — local `plugin-catalog/*.yaml`
   directory and live JSON catalog (`entries` + `removed`) with a disk cache
@@ -160,7 +173,9 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   `HERMES_PM_INTERPRETER` (interpreter used for pip/verify/uninstall, skipping venv creation),
   `HERMES_PM_PYTHON` (base interpreter for venv creation), `HERMES_PM_TIMEOUT_SECONDS` (default
   300, clamped to 3600), `HERMES_PM_OFFLINE` (`1` disables network resolution) and
-  `plugins.pm.offline: true`. The verification probe prints
+  `plugins.pm.offline: true`, `plugins.pm.index_url`/`extra_index_url`/`trusted_host`/
+  `npm_registry`, `plugins.pm.release_age_days` and `HERMES_PM_RELEASE_AGE_DAYS` (deterministic
+  `PmOptions::with_clock` unit seam). The verification probe prints
   `HERMES_PM_VERIFY_JSON:{"missing":[...],"present":[...]}`; tests inject a fake interpreter
   script that logs argv/env to a temp file and prints this sentinel. PM commands run in their own
   process group and timeouts terminate the group.
@@ -208,17 +223,32 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   confirmation, offline/network and safe-env gates.
 - `crates/runtime/tests/native_hook_fire_sites.rs`: native `pre_api_request`/`post_api_request`/
   `api_request_error` around turn provider attempts (success/failure payloads, route/session
-  fields), `pre_approval_request`/`post_approval_response` around external approval (denied choice
-  + tool result), `pre_verify` continue directives with changed paths/coding/attempts and
-  `agent.max_verify_nudges`-style bound, verify-on-stop precedence, and `post_compaction` on a
-  committed compaction. `crates/runtime/src/native_hooks.rs` unit tests cover directive parsing
+  fields), streaming `on_stream_start`/`on_stream_delta` (text + opt-in reasoning)/
+  `on_stream_end` (success/failure) and `on_interim_message`, `pre_approval_request`/
+  `post_approval_response` around external approval (denied choice + tool result), `pre_verify`
+  continue directives with changed paths/coding/attempts and `agent.max_verify_nudges`-style
+  bound, verify-on-stop precedence, and `post_compaction` on a committed compaction.
+  `crates/runtime/tests/subagent.rs` covers `subagent_start`/`subagent_stop` metadata and
+  redaction-safe payload wiring; `crates/tools/src/speech.rs` unit tests cover
+  `pre_transcription` overrides/payload. `crates/runtime/src/native_hooks.rs` unit tests cover directive parsing
   and bounded payload builders; `crates/tools/src/plugins/pm_receipt.rs` unit tests cover receipt
   round-trip/refusal fields and rotation. `crates/tools/src/plugins/pm.rs` unit tests add
   pyproject package install planning/execution, Node sidecar `ci`/`install` selection/scrubbed env/
   consent, and `doctor`/`gc` state-lock-temp integrity checks.
 - `crates/cli/tests/plugins_pm_depth.rs` additionally covers PM receipts + `pm status`/`doctor`/
   `gc`, gated refusal receipts, pyproject package-only install consent through the fake PM
-  interpreter, and Node sidecar consent/`npm ci`/`npm install` through a fake npm executable.
+  interpreter, Node sidecar consent/`npm ci`/`npm install` through a fake npm executable,
+  `plugins update --yes-node` sidecar refresh, `plugins remove` package uninstall, and
+  `plugins.pm` mirror/release-age policy forwarding. `crates/tools/src/plugins/pm.rs` unit tests
+  also cover plugin-package tracking/uninstall on remove/update, mirror env validation and
+  release-age cutoff/args.
+- `crates/tools/tests/plugins_host_depth4.rs` also covers dynamic `ctx.register_locale`/
+  `register_locale_dir` layers (path containment, broken-file diagnostics) and manifest-only
+  `provides_locales` packs; `crates/rpc/src/i18n.rs` unit tests cover merging dynamic host locale
+  layers into `i18n.languages`/`i18n.catalog`.
+- `crates/tools/tests/plugins_session_env.rs`: plugin session env resolution at spawn for terminal
+  foreground commands (set/unset values, per-spawn re-resolution and shell snapshot exclusion) and
+  `execute_code` kernel env passthrough/unset.
 - `crates/tools/tests/plugins_pm_inprocess.rs`: object-taking provider registrars + method calls +
   built-in collision validation, `ctx.state` host-backed durable JSON, host/worker event round
   trip, explicit in-process Python refusal without executing plugin code, zero-timeout disabled
@@ -275,13 +305,15 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   heuristic in `plugins_install_scan_context.py`.
 - Bounded PM: plugin Python dependency admission/installation is pip-based into
   `<profile>/pm/venv` with profile-local state; authored `pyproject.toml` plugin packages install
-  with `pip install --no-deps <plugin dir>`, Node sidecars run consent-gated `npm ci`/`npm install`
-  into the plugin's own `node_modules`, and PM sync receipts + `pm status`/`doctor`/`gc` are
-  implemented. Upstream uv workspace members/generation environments, core `uv.lock` closure sync,
-  plugin package uninstall on remove/update, Node sidecar refresh on update, PyPI mirror/
-  release-age policy, plugin eviction/rollback generations and PM bundle/env/repair/lock commands
-  remain gaps. The external worker uses the PM venv interpreter when it exists, but a running
-  process needs a restart before newly installed distributions become importable.
+  and uninstall with `pip install --no-deps <plugin dir>` / `pip uninstall -y <name>` tracked in
+  state/lock, Node sidecars run consent-gated `npm ci`/`npm install` and refresh on
+  `plugins update --yes-node`, PM sync receipts + `pm status`/`doctor`/`gc` are implemented, and
+  validated PyPI/npm mirror forwarding plus the bounded pip release-age policy
+  (`plugins.pm.release_age_days`) are enforced. Upstream uv workspace members/generation
+  environments, core `uv.lock` closure sync, plugin eviction/rollback generations and PM
+  bundle/env/repair/lock commands remain gaps. The external worker uses the PM venv interpreter
+  when it exists, but a running process needs a restart before newly installed distributions
+  become importable.
 - `plugins doctor` runs the staged subprocess probe and checks Python dependency satisfaction
   against the runtime interpreter's metadata plus bounded admission policy; `--install-deps`/
   `--yes-deps` prepare dependencies through the PM (non-interactive requires `--yes-deps`). Full
@@ -351,9 +383,13 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `pre_verify` verify-on-stop continuation, and committed-compaction `post_compaction` fire-sites
   (`crates/runtime/src/native_hooks.rs`); PM sync receipts + status/doctor/gc; pyproject plugin
   package installs; and consent-gated Node sidecar `npm ci`/`npm install` with the
-  `HERMES_PM_NPM` seam. Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (streaming,
-  kanban, cron, gateway platform events, human-input/session-prompt, room-member activity,
-  transcription, subagents, error-classification transform), child-spawn session env injection,
-  locale/dashboard APIs, top-level plugin CLI clap projection, manifest runtime Python dependency
-  admission/kind routing/sandbox descriptor and gateway API per-turn host reload remain bounded
-  gaps.
+  `HERMES_PM_NPM` seam. Depth slice 6 adds streaming/interim/subagent/`pre_transcription` hook
+  fire-sites, child-spawn session env injection (terminal/execute_code/shell snapshot exclusion),
+  dynamic `register_locale`/`register_locale_dir` plus manifest-only locale packs merged into RPC
+  i18n, PM plugin-package uninstall tracking on remove/update, Node sidecar refresh on
+  `plugins update --yes-node`, validated PyPI/npm mirror forwarding and pip release-age policy.
+  Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (kanban, cron, gateway platform
+  events, human-input/session-prompt, room-member activity, native error-classification provider
+  dispatch), dashboard APIs, top-level plugin CLI clap projection, manifest runtime Python
+  dependency admission/kind routing/sandbox descriptor, uv workspace/generation PM depth and
+  gateway API per-turn host reload remain bounded gaps.

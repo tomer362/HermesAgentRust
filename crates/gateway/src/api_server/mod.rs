@@ -1563,6 +1563,16 @@ fn gateway_tools(
     if explicitly("search") {
         toolsets.push(Toolset::SEARCH);
     }
+    // Saved legacy toolsets/composites reverse-map by tool membership.
+    if let Some(names) = &selected {
+        for toolset in
+            hermes_tools::toolset_scope::expand_saved_composite_toolsets(names, platform, &disabled)
+        {
+            if !toolsets.contains(&toolset) {
+                toolsets.push(toolset);
+            }
+        }
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = explicitly("web");
@@ -2151,6 +2161,7 @@ async fn prepare_gateway_turn_with_surfaces(
                 compaction: Some(compaction.clone()),
                 approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
                 process_registry: Some(process_view.clone()),
+                hooks: Some(Arc::clone(&plugin_runtime) as Arc<dyn hermes_runtime::TurnHooks>),
             },
         ));
     if let Some(subagents) = surfaces.subagents.as_ref() {
@@ -2685,7 +2696,7 @@ impl AgentTurnRunner {
     ) -> Result<String> {
         let steer = request.steer.clone();
         let turn = ChatTurn {
-            system_prompt: None,
+            system_prompt: request.channel_prompt.clone(),
             history: Vec::new(),
             user_message: request.text.clone(),
             first_user: request.text,

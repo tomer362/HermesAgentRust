@@ -1351,6 +1351,7 @@ mod tests {
             cancel: None,
             interrupt_reason: None,
             env_passthrough: std::collections::BTreeMap::new(),
+            env_unset: std::collections::BTreeSet::new(),
         }
     }
 

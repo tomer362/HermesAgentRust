@@ -35,6 +35,7 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod catch_up;
 mod html;
 mod picker;
 pub use html::{markdown_to_matrix_html, render_matrix_html, sanitize_matrix_html};
@@ -98,6 +99,8 @@ pub struct MatrixConfig {
     pub allowed_rooms: HashSet<String>,
     pub free_response_rooms: HashSet<String>,
     pub sync_timeout_ms: u64,
+    /// Opt-in startup catch-up replay window (0 disables; clamped to 86400 seconds).
+    pub catch_up_window_seconds: u64,
 }
 
 impl Default for MatrixConfig {
@@ -119,6 +122,7 @@ impl Default for MatrixConfig {
             allowed_rooms: HashSet::new(),
             free_response_rooms: HashSet::new(),
             sync_timeout_ms: DEFAULT_SYNC_TIMEOUT_MS,
+            catch_up_window_seconds: 0,
         }
     }
 }
@@ -282,6 +286,7 @@ impl MatrixConfig {
             sync_timeout_ms: extra_text(extra, "sync_timeout_ms", "MATRIX_SYNC_TIMEOUT_MS", env)
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(defaults.sync_timeout_ms),
+            catch_up_window_seconds: catch_up::resolve_catch_up_window(extra),
         }
     }
 
@@ -409,6 +414,8 @@ pub struct MatrixPlatform {
     approval_prompts: Mutex<HashMap<String, MatrixApprovalPrompt>>,
     picker_prompts: Mutex<HashMap<String, picker::MatrixPickerPrompt>>,
     picker_timeout: Duration,
+    catch_up_clock: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
+    catch_up_retry_delays: Vec<Duration>,
     authz_env: Option<AuthzEnv>,
     stop: Mutex<Option<CancellationToken>>,
 }
@@ -447,6 +454,12 @@ impl MatrixPlatform {
             approval_prompts: Mutex::default(),
             picker_prompts: Mutex::default(),
             picker_timeout: Duration::from_secs(300),
+            catch_up_clock: None,
+            catch_up_retry_delays: vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+            ],
             authz_env: None,
             stop: Mutex::default(),
         })
@@ -457,6 +470,45 @@ impl MatrixPlatform {
     pub fn with_picker_timeout(mut self, timeout: Duration) -> Self {
         self.picker_timeout = timeout;
         self
+    }
+
+    /// Inject the wall clock used for Matrix catch-up windows/checkpoints (tests).
+    #[must_use]
+    pub fn with_clock_secs(mut self, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.catch_up_clock = Some(std::sync::Arc::new(clock));
+        self
+    }
+
+    /// Override the catch-up sync retry delays (tests use empty/zero delays).
+    #[must_use]
+    pub fn with_catch_up_retry_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.catch_up_retry_delays = delays;
+        self
+    }
+
+    fn now_secs(&self) -> f64 {
+        self.catch_up_clock.as_ref().map_or_else(
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0)
+            },
+            |clock| clock(),
+        )
+    }
+
+    fn catch_up_window(&self) -> u64 {
+        let configured = self
+            .extra
+            .get("catch_up_window_seconds")
+            .and_then(|value| match value {
+                Value::Number(number) => number.as_i64(),
+                Value::String(text) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+            .map(|seconds| seconds.clamp(0, catch_up::MAX_CATCH_UP_WINDOW_SECONDS as i64) as u64);
+        configured.unwrap_or(self.config.catch_up_window_seconds)
     }
 
     fn approval_require_sender(&self) -> bool {
@@ -1380,11 +1432,11 @@ impl MatrixPlatform {
         }
     }
 
-    async fn run_sync_once(
+    async fn fetch_sync(
         &self,
         since: Option<&str>,
-        inbound: &InboundSender,
-    ) -> Result<Option<String>, MatrixError> {
+        full_state: bool,
+    ) -> Result<Value, MatrixError> {
         let mut url = reqwest::Url::parse(&format!("{}/_matrix/client/v3/sync", self.homeserver()))
             .map_err(|error| MatrixError::transport(error.to_string()))?;
         {
@@ -1392,6 +1444,9 @@ impl MatrixPlatform {
             query.append_pair("timeout", &self.config.sync_timeout_ms.to_string());
             if let Some(since) = since {
                 query.append_pair("since", since);
+            }
+            if full_state {
+                query.append_pair("full_state", "true");
             }
             query.append_pair("filter", r#"{"room":{"timeline":{"limit":50}}}"#);
         }
@@ -1420,10 +1475,64 @@ impl MatrixPlatform {
                 retry_after: None,
             });
         }
+        Ok(payload)
+    }
+
+    #[cfg(test)]
+    async fn run_sync_once(
+        &self,
+        since: Option<&str>,
+        inbound: &InboundSender,
+    ) -> Result<Option<String>, MatrixError> {
+        let payload = self.fetch_sync(since, false).await?;
+        self.process_sync_payload(&payload, inbound, None, false)
+            .await
+    }
+
+    async fn run_sync_once_with(
+        &self,
+        since: Option<&str>,
+        inbound: &InboundSender,
+        catch_up: &mut catch_up::CatchUpRuntime,
+        persist: bool,
+    ) -> Result<Option<String>, MatrixError> {
+        let payload = self.fetch_sync(since, false).await?;
+        self.process_sync_payload(&payload, inbound, Some(catch_up), persist)
+            .await
+    }
+
+    async fn process_sync_payload(
+        &self,
+        payload: &Value,
+        inbound: &InboundSender,
+        mut catch_up: Option<&mut catch_up::CatchUpRuntime>,
+        persist: bool,
+    ) -> Result<Option<String>, MatrixError> {
         let next_batch = payload
             .get("next_batch")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if persist
+            && let Some(runtime) = catch_up.as_deref()
+            && runtime.window > 0
+            && !runtime.user_id.is_empty()
+            && let Some(profile) = self.profile.as_deref()
+            && let Some(token) = next_batch.as_deref()
+            && let Err(error) =
+                catch_up::save_checkpoint(profile, &runtime.user_id, token, self.now_secs())
+        {
+            eprintln!(
+                "[matrix] could not save catch-up checkpoint {}: {error}",
+                catch_up::checkpoint_path(profile).display()
+            );
+        }
+        let limited = catch_up::limited_timeline_rooms(payload);
+        if !limited.is_empty() {
+            eprintln!(
+                "[matrix] limited catch-up timelines (gaps not recovered): {}",
+                limited.join(", ")
+            );
+        }
         let bot_user_id = self.user_id().unwrap_or_default();
         let auto_join = match self.extra.get("auto_join_invites") {
             Some(Value::Bool(flag)) => *flag,
@@ -1434,7 +1543,7 @@ impl MatrixPlatform {
             _ => true,
         };
         if auto_join {
-            for invite in pending_invites(&payload, &bot_user_id) {
+            for invite in pending_invites(payload, &bot_user_id) {
                 if !self.inviter_authorized(&invite.inviter, &invite.room_id) {
                     eprintln!(
                         "[matrix] rejecting invite to {} from unauthorized inviter {}",
@@ -1454,8 +1563,8 @@ impl MatrixPlatform {
                 }
             }
         }
-        self.handle_reactions(&payload, &bot_user_id).await;
-        let events = parse_sync(&payload, &bot_user_id, &self.config, &self.extra);
+        self.handle_reactions(payload, &bot_user_id).await;
+        let events = parse_sync(payload, &bot_user_id, &self.config, &self.extra);
         for mut event in events {
             let event_id = event.message_id.clone().unwrap_or_default();
             {
@@ -1464,6 +1573,16 @@ impl MatrixPlatform {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !seen.insert(&event_id) {
+                    continue;
+                }
+            }
+            if let Some(runtime) = catch_up.as_deref_mut() {
+                let exempt = runtime.take_exemption(&event_id);
+                if !exempt
+                    && let Some(timestamp) = event.timestamp
+                    && timestamp < runtime.startup_ts - 5.0
+                {
+                    runtime.count_skip(runtime.startup_ts - timestamp);
                     continue;
                 }
             }
@@ -2206,7 +2325,109 @@ impl Platform for MatrixPlatform {
             .stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
+        let window = self.catch_up_window();
+        let user_id = self.user_id().unwrap_or_default();
+        let startup_ts = self.now_secs();
+        let mut runtime = catch_up::CatchUpRuntime::new(window, user_id.clone(), startup_ts);
+        let persist = window > 0 && self.profile.is_some() && !user_id.is_empty();
         let mut since: Option<String> = None;
+        let mut initial_reported = false;
+        if let Some(profile) = self.profile.as_deref() {
+            if window == 0 {
+                if let Err(error) = catch_up::remove_checkpoint(profile) {
+                    eprintln!(
+                        "[matrix] could not remove disabled catch-up checkpoint {}: {error}",
+                        catch_up::checkpoint_path(profile).display()
+                    );
+                }
+            } else if persist
+                && let Some((token, saved_at)) = catch_up::load_since(profile, &user_id)
+            {
+                let mut retries = 0usize;
+                loop {
+                    let fetched = tokio::select! {
+                        () = shutdown.cancelled() => return Ok(()),
+                        () = stop.cancelled() => return Ok(()),
+                        result = self.fetch_sync(Some(&token), true) => result,
+                    };
+                    match fetched {
+                        Ok(payload) if payload.is_object() => {
+                            let exemptions = catch_up::select_catch_up_ids(
+                                &payload, startup_ts, window, saved_at, &user_id,
+                            );
+                            runtime.set_exemptions(exemptions);
+                            let limited = catch_up::limited_timeline_rooms(&payload);
+                            if !limited.is_empty() {
+                                eprintln!(
+                                    "[matrix] limited catch-up timelines (gaps not recovered): {}",
+                                    limited.join(", ")
+                                );
+                            }
+                            let next = self
+                                .process_sync_payload(&payload, &inbound, Some(&mut runtime), true)
+                                .await?;
+                            if let Some(summary) = runtime.report_initial_sync() {
+                                eprintln!("{summary}");
+                            }
+                            initial_reported = true;
+                            if next.is_some() {
+                                since = next;
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "[matrix] saved catch-up cursor rejected; falling back to initial sync"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            if catch_up::cursor_rejected(Some(error.status)) {
+                                eprintln!(
+                                    "[matrix] saved catch-up cursor rejected; falling back to initial sync"
+                                );
+                                break;
+                            }
+                            let rate_limited = catch_up::is_rate_limited(
+                                Some(error.status),
+                                error.errcode.as_deref(),
+                            );
+                            if catch_up::should_fail_connect_rate_limited(
+                                rate_limited,
+                                retries,
+                                self.catch_up_retry_delays.len(),
+                            ) {
+                                bail!(
+                                    "Matrix catch-up sync still rate-limited; the saved cursor is kept and the reconnect retries it: {}",
+                                    self.redact(&error.to_string())
+                                );
+                            }
+                            if retries >= self.catch_up_retry_delays.len() {
+                                eprintln!(
+                                    "[matrix] catch-up sync failed {} times; falling back to initial sync, so messages sent while the gateway was offline are not replayed: {}",
+                                    retries + 1,
+                                    self.redact(&error.to_string())
+                                );
+                                break;
+                            }
+                            let delay = self
+                                .catch_up_retry_delays
+                                .get(retries)
+                                .copied()
+                                .unwrap_or_default();
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    () = shutdown.cancelled() => return Ok(()),
+                                    () = stop.cancelled() => return Ok(()),
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            retries += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut backoff = Duration::from_secs(1);
         loop {
             if shutdown.is_cancelled() || stop.is_cancelled() {
@@ -2215,10 +2436,16 @@ impl Platform for MatrixPlatform {
             let result = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 () = stop.cancelled() => return Ok(()),
-                result = self.run_sync_once(since.as_deref(), &inbound) => result,
+                result = self.run_sync_once_with(since.as_deref(), &inbound, &mut runtime, persist) => result,
             };
             match result {
                 Ok(next) => {
+                    if !initial_reported {
+                        if let Some(summary) = runtime.report_initial_sync() {
+                            eprintln!("{summary}");
+                        }
+                        initial_reported = true;
+                    }
                     if next.is_some() {
                         since = next;
                     }
