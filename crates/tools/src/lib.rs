@@ -92,6 +92,8 @@ pub mod speech_delivery;
 pub mod speech_local;
 pub mod speech_streaming;
 pub mod speech_tags;
+pub mod speech_text;
+pub mod speech_tts_streaming;
 pub mod terminal;
 pub mod threat_scan;
 pub mod todo;

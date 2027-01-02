@@ -264,6 +264,28 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `usage.cost`. External image providers now advertise declared `creative_controls` and
   `source_image_role: "style"` in the dynamic schema, and provider error types such as
   `no_model_available`/`missing_dependency` are preserved.
+- **Speech text normalization + streaming TTS seams** (`speech_text.rs`,
+  `speech_tts_streaming.rs`, `crates/config/src/media.rs`): the upstream deterministic
+  `speech/synthesis/text_normalize.py` pipeline is ported in full (canonical reasoning-tag
+  stripping, unterminated think tails, verifier footer, HTML-unescape/Markdown/Telegram markup,
+  MEDIA-path removal, unit/currency/percent/degree/emoji symbol expansion, identifier-dense
+  token silencing against the shared corpus, heading/sentence/whitespace smoothing, newline
+  flattening and capped `prepare_spoken_text`) and wired into `text_to_speech` and dashboard
+  `speak-stream`. `speech_tts_streaming.rs` ports `speech/synthesis/streaming.py`: think-aware
+  `SentenceChunker` honoring `tts.streaming.min_len` (floor 1), one-shot 120s interruption latch
+  with deterministic `mark_at`/`take_at` timestamps, per-sentence 16 MiB byte cap, OpenAI
+  sample-rate header parsing (`X-Audio-Sample-Rate` / `Content-Type` `rate=`), provider
+  resolution (`tts.streaming.provider` pin/`auto` priority `elevenlabs > gemini > openai > xai`,
+  never swapping away from the configured provider, explicit managed `nous` excluded) and the
+  OpenAI PCM (`response_format=pcm`, `consent_attestation`/`lang_code` extras, endpoint-reported
+  rate), Gemini SSE (`streamGenerateContent?alt=sse`, `x-goog-api-key`, base64 PCM parts),
+  ElevenLabs `pcm_24000` (`streaming_model_id` fallback) and xAI WebSocket
+  (`text.delta`/`text.done`, `audio.delta`/`audio.done`, error envelopes, cap, clean close)
+  wires behind injectable `StreamingTtsHttp` / `StreamingTtsWebSocketConnector` seams with a
+  bounded `reqwest` HTTP transport and an explicit no-connector default. Config parsing adds
+  `tts.streaming.{min_len,provider}`, `tts.openai.{consent_attestation,language,pcm_sample_rate}`,
+  `tts.elevenlabs.streaming_model_id` and `tts.xai.{optimize_streaming_latency,sample_rate,
+  bit_rate,text_normalization,streaming_url}`; OpenAI/xAI sync bodies forward the new extras.
 - **Tests**: loopback/sequence/fake-provider/fixture tests in
   `crates/tools/tests/media_tools.rs` (40 tests covering built-in OpenRouter/xAI/DeepInfra/Meta
   image wires and local result caching, Krea URL caching, transcription command normalize/.silk/
@@ -283,7 +305,8 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   all wire shapes, vision image converter crop/native-attach downscale and OpenRouter
   live-catalog clamping/cache/cost), plus module tests in `image_codec.rs`, `media.rs`,
   `vision_analyze.rs`, `vision_history.rs`, `video_generate.rs`,
-  `media_providers.rs`, `speech_audio.rs`, `speech_streaming.rs`, `deepinfra_catalog.rs`,
+  `media_providers.rs`, `speech_audio.rs`, `speech_streaming.rs`, `speech_text.rs`,
+  `speech_tts_streaming.rs`, `deepinfra_catalog.rs`,
   `video_output.rs`, `speech_command.rs`, `speech_delivery.rs`, `speech_local.rs`,
   `speech_tags.rs`, `video_xai.rs`,
   `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
@@ -331,7 +354,11 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   model caches); xAI/Gemini tag rewrites have seams + deterministic fallbacks; delivery/Opus
   conversion defaults to an `ffmpeg` command (no bundled encoder), and command/plugin voice
   opt-in conversions skip conversion on non-Opus platforms to preserve the legacy single-file
-  delivery contract.
+  delivery contract. Streaming TTS provider wires and sentence chunking/interruption seams are
+  ported, but no concrete WebSocket client is bundled for xAI streaming (hosts inject a
+  `StreamingTtsWebSocketConnector`), the managed Nous gateway has no streaming route, and the
+  default dashboard `speak-stream` runtime still uses the sync per-sentence TTS path with WAV
+  decoding only (no ffmpeg decode fallback wired into `DefaultAudioRuntime`).
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
   provides the local runtime seam), gateway voice-note integration, `pilk`-bundled `.silk`
   decoding (only the env-command seam is wired) and CAF-to-WAV conversion remain unported.
