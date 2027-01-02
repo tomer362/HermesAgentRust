@@ -519,15 +519,19 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
-        let config = BlockingWebSocketConfig {
-            connect_timeout: Duration::from_secs(2),
-            ..BlockingWebSocketConfig::default()
-        };
-        let error =
-            BlockingWebSocket::connect(&format!("ws://{address}/down"), &BTreeMap::new(), config)
-                .unwrap_err();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let error = BlockingWebSocket::connect(
+            &format!("ws://{address}/down"),
+            &BTreeMap::new(),
+            BlockingWebSocketConfig::default(),
+        )
+        .unwrap_err();
         assert!(error.contains("websocket connect failed"), "{error}");
+        server.join().unwrap();
 
         // A quiet server yields Empty on a zero-timeout poll, then Closed after the client drops.
         let (url, server, _) = spawn_server(|ws| {
