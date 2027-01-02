@@ -1505,6 +1505,9 @@ struct TurnSurfaces {
     project_cwd: Option<PathBuf>,
     /// Interactive secret-prompt callback; headless surfaces leave this `None` (fail closed).
     secret_capture: Option<hermes_tools::skills_readiness::SecretCapture>,
+    /// Finite one-shot session policy (`source: "oneshot"`): drop `clarify`/the whole one-shot
+    /// disabled toolset list and serve the joined `delegate_task` schema.
+    oneshot: bool,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1585,6 +1588,7 @@ fn gateway_tools(
     if surfaces.clarify.is_some()
         && (surfaces.clarify_default || explicitly("clarify"))
         && enabled("clarify")
+        && !surfaces.oneshot
         && !toolsets.contains(&Toolset::CLARIFY)
     {
         toolsets.push(Toolset::CLARIFY);
@@ -1660,8 +1664,13 @@ fn gateway_tools(
         .iter()
         .map(|toolset| toolset.name().to_owned())
         .collect();
-    let names =
+    let mut names =
         hermes_tools::toolset_scope::apply_session_toolset_folds(names, platform, &disabled, false);
+    if surfaces.oneshot {
+        names.retain(|name| {
+            !hermes_tools::toolset_scope::ONESHOT_DISABLED_TOOLSETS.contains(&name.as_str())
+        });
+    }
     toolsets = names
         .into_iter()
         .filter_map(|name| Toolset::from_name(&name))
@@ -1680,6 +1689,9 @@ fn gateway_tools(
             hermes_tools::hosted_connectors::PortalHostedConnectors::from_profile(profile_root),
         ))
         .on_unattended_platform();
+    if surfaces.oneshot {
+        tools = tools.with_oneshot_footprint();
+    }
     if let Some(capture) = surfaces.secret_capture.clone() {
         tools = tools.with_skill_secret_capture(capture);
     }
@@ -1873,6 +1885,20 @@ async fn prepare_gateway_turn_with_surfaces(
     surfaces: TurnSurfaces,
 ) -> Result<PreparedGatewayTurn> {
     let mut surfaces = surfaces;
+    if !surfaces.oneshot {
+        let requested_id = match &requested_session {
+            RequestedSession::Explicit(id)
+            | RequestedSession::Implicit(id)
+            | RequestedSession::Named(id) => id.as_str(),
+        };
+        if hermes_sqlite::get_session_api(profile_root, requested_id)
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.source.as_deref() == Some("oneshot"))
+        {
+            surfaces.oneshot = true;
+        }
+    }
     if surfaces.project_cwd.is_none() {
         let requested_id = match &requested_session {
             RequestedSession::Explicit(id)
@@ -3687,6 +3713,135 @@ mod tests {
         );
         assert_eq!(resolve_model_name(Some("coder"), None), "coder");
         assert_eq!(resolve_model_name(Some("default"), None), "hermes-agent");
+    }
+
+    #[test]
+    fn gateway_tools_oneshot_footprint_drops_clarify_and_joins_delegate_schema() {
+        struct FakeClarify;
+        #[async_trait]
+        impl hermes_tools::clarify::ClarifyPrompt for FakeClarify {
+            async fn ask(
+                &self,
+                _questions: &[hermes_tools::clarify::ClarifyQuestion],
+            ) -> hermes_tools::clarify::ClarifyReply {
+                hermes_tools::clarify::ClarifyReply::default()
+            }
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let surfaces = TurnSurfaces {
+            clarify: Some(Arc::new(FakeClarify)),
+            clarify_default: true,
+            oneshot: true,
+            ..TurnSurfaces::default()
+        };
+        let tools = super::gateway_tools(
+            temporary.path(),
+            "platform_toolsets:\n  api_server: [delegation, clarify]\n",
+            "api_server",
+            &surfaces,
+        )
+        .unwrap();
+        assert!(!tools.has_tool("clarify"));
+        assert!(
+            !tools
+                .selected_toolsets()
+                .contains(&hermes_tools::Toolset::CLARIFY)
+        );
+        let definitions = tools.definitions().unwrap();
+        let delegate = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "delegate_task")
+            .expect("delegate_task definition");
+        let properties = delegate["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!properties.contains_key("action"));
+        assert!(!properties.contains_key("background"));
+        assert!(!properties.contains_key("subagent_id"));
+        assert!(
+            !delegate["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("live background children")
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_prepare_detects_oneshot_session_source() {
+        struct FakeClarify;
+        #[async_trait]
+        impl hermes_tools::clarify::ClarifyPrompt for FakeClarify {
+            async fn ask(
+                &self,
+                _questions: &[hermes_tools::clarify::ClarifyQuestion],
+            ) -> hermes_tools::clarify::ClarifyReply {
+                hermes_tools::clarify::ClarifyReply::default()
+            }
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  provider: custom\n  base_url: http://127.0.0.1:1/v1\n  default: test-model\nplatform_toolsets:\n  api_server: [delegation, clarify]\n",
+        )
+        .unwrap();
+        hermes_sqlite::create_session_api(
+            &root,
+            hermes_sqlite::NewSession {
+                id: Some("oneshot-session".to_owned()),
+                source: "oneshot".to_owned(),
+                title: None,
+                system_prompt: None,
+                model: None,
+                model_config: None,
+                hidden: false,
+                parent_session_id: None,
+            },
+        )
+        .unwrap();
+        let processes = hermes_tools::terminal::background::Registry::for_profile(&root);
+        let reviews = super::GatewayReviews::default();
+        let memory = super::MemoryTurnContext {
+            sessions: None,
+            registry: None,
+            prompt_cache_sessions: None,
+        };
+        let turn = super::messages::ChatTurn {
+            system_prompt: None,
+            history: Vec::new(),
+            user_message: "hello".to_owned(),
+            first_user: "hello".to_owned(),
+        };
+        let prepared = super::prepare_gateway_turn_with_surfaces(
+            &root,
+            &processes,
+            &reviews,
+            memory,
+            super::RequestedSession::Explicit("oneshot-session".parse().unwrap()),
+            None,
+            &turn,
+            "api_server",
+            None,
+            super::TurnSurfaces {
+                clarify: Some(Arc::new(FakeClarify)),
+                clarify_default: true,
+                ..super::TurnSurfaces::default()
+            },
+        )
+        .await
+        .expect("prepare gateway turn");
+        assert!(!prepared.tools.inner.has_tool("clarify"));
+        let definitions = prepared.tools.inner.definitions().unwrap();
+        let delegate = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "delegate_task")
+            .expect("delegate_task definition");
+        let properties = delegate["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!properties.contains_key("action"));
+        assert!(!properties.contains_key("background"));
     }
 
     #[test]

@@ -4513,6 +4513,8 @@ mod routes_tests;
 #[cfg(test)]
 mod runtime_depth2_tests;
 #[cfg(test)]
+mod session_onboarding_tests;
+#[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod slice2_tests;

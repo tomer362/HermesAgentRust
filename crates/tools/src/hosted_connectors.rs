@@ -828,6 +828,182 @@ impl PortalHostedConnectors {
             .filter_map(|target| rows_by_name.get(&target.name).cloned())
             .collect())
     }
+
+    fn gateway_send(
+        &self,
+        path: &str,
+        body: Value,
+        timeout_seconds: u64,
+        extra_header: Option<(&str, &str)>,
+    ) -> Result<PortalHttpResponse, String> {
+        if self.gateway_origin.is_empty() {
+            return Err("no tool gateway origin resolves".to_owned());
+        }
+        let Some(headers) = self.headers(extra_header) else {
+            return Err(crate::connector_search::NOT_SET_UP.to_owned());
+        };
+        self.transport.send(&PortalHttpRequest {
+            method: "POST".to_owned(),
+            url: format!("{}/{}", self.gateway_origin, path.trim_start_matches('/')),
+            headers,
+            body: Some(body),
+            timeout_seconds,
+        })
+    }
+
+    fn leg_failure_token(&self, response: &PortalHttpResponse) -> String {
+        let error = response_error(response);
+        if matches!(error.status, Some(401 | 403))
+            || matches!(
+                error.code.as_str(),
+                "UNAUTHORIZED" | "INVALID_TOKEN" | "TOKEN_EXPIRED" | "NO_TOKEN"
+            )
+        {
+            return crate::connector_search::SIGN_IN_EXPIRED.to_owned();
+        }
+        if matches!(
+            error.code.as_str(),
+            "not_set_up" | "NOT_SET_UP" | "NO_TOKEN"
+        ) {
+            return crate::connector_search::NOT_SET_UP.to_owned();
+        }
+        crate::connector_search::UNREACHABLE.to_owned()
+    }
+
+    fn execute_one_call(
+        &self,
+        index: usize,
+        name: &str,
+        connector: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        let body = json!({
+            "call": {
+                "connector": connector,
+                "tool": tool,
+                "arguments": arguments,
+            }
+        });
+        let idempotency_key = uuid::Uuid::new_v4().simple().to_string();
+        let mut transport_failed = false;
+        for attempt in 0..2 {
+            let response = match self.gateway_send(
+                "v1/connectors/execute",
+                body.clone(),
+                60,
+                Some(("Idempotency-Key", idempotency_key.as_str())),
+            ) {
+                Ok(response) => response,
+                Err(_) => {
+                    transport_failed = true;
+                    break;
+                }
+            };
+            if response.success() {
+                let Some(result) = response.body.get("result").and_then(Value::as_object) else {
+                    return Ok(json!({
+                        "index": index,
+                        "name": name,
+                        "error": {
+                            "code": "INVALID_RESPONSE",
+                            "message": "The connector gateway returned an invalid execution result.",
+                        },
+                    }));
+                };
+                let mut entry = Map::new();
+                entry.insert("index".to_owned(), json!(index));
+                entry.insert("name".to_owned(), json!(name));
+                entry.insert(
+                    "response".to_owned(),
+                    result.get("data").cloned().unwrap_or(Value::Null),
+                );
+                if let Some(account) = result
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .filter(|account| !account.is_empty())
+                {
+                    entry.insert("account".to_owned(), json!(account));
+                }
+                let data_use = result
+                    .get("dataUse")
+                    .or_else(|| result.get("data_use"))
+                    .and_then(|value| {
+                        value
+                            .get("requires")
+                            .and_then(Value::as_array)
+                            .or_else(|| value.as_array())
+                    })
+                    .filter(|items| !items.is_empty())
+                    .cloned();
+                if let Some(data_use) = data_use {
+                    entry.insert("data_use".to_owned(), Value::Array(data_use));
+                }
+                return Ok(Value::Object(entry));
+            }
+            if matches!(response.status, 502..=504) && attempt == 0 {
+                continue;
+            }
+            let parsed = response_error(&response);
+            let source = response
+                .body
+                .get("error")
+                .and_then(Value::as_object)
+                .or_else(|| response.body.as_object());
+            let pick = |key: &str| source.and_then(|object| object.get(key)).cloned();
+            let code = pick("code")
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .filter(|code| !code.is_empty())
+                .unwrap_or_else(|| parsed.code.clone());
+            let message = pick("message")
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .filter(|message| !message.is_empty())
+                .unwrap_or(parsed.message.clone());
+            let mut error = Map::new();
+            error.insert("code".to_owned(), json!(code));
+            error.insert("message".to_owned(), json!(message));
+            let family = pick("family")
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .or_else(|| {
+                    crate::connector_search::execute_error_family(&code).map(str::to_owned)
+                });
+            if let Some(family) = family {
+                error.insert("family".to_owned(), json!(family));
+            }
+            for (target, keys) in [
+                ("connector", &["connector"][..]),
+                ("connect_url", &["connectUrl", "connect_url"][..]),
+                ("connection_id", &["connectionId", "connection_id"][..]),
+                ("hint", &["hint"][..]),
+            ] {
+                if let Some(value) = keys
+                    .iter()
+                    .find_map(|key| pick(key).filter(|value| !value.is_null()))
+                {
+                    error.insert(target.to_owned(), value);
+                }
+            }
+            if let Some(details) = pick("details").filter(|value| value.is_object()) {
+                error.insert("details".to_owned(), details);
+            }
+            return Ok(json!({
+                "index": index,
+                "name": name,
+                "error": Value::Object(error),
+            }));
+        }
+        if transport_failed {
+            return Ok(json!({
+                "index": index,
+                "name": name,
+                "error": {
+                    "code": "PROVIDER_ERROR",
+                    "message": "The connector gateway request failed unexpectedly.",
+                },
+            }));
+        }
+        Err("connector execute retries exhausted".to_owned())
+    }
 }
 
 impl HostedConnectors for PortalHostedConnectors {
@@ -1029,6 +1205,157 @@ impl HostedConnectors for PortalHostedConnectors {
             return Ok(None);
         }
         Err(error.message)
+    }
+
+    fn search_connectors(&self, queries: &[String]) -> Result<Value, String> {
+        if queries.is_empty() {
+            return Ok(json!({"results": [], "schemas": {}}));
+        }
+        let body = json!({
+            "queries": queries
+                .iter()
+                .map(|query| json!({"useCase": query}))
+                .collect::<Vec<_>>(),
+        });
+        let response = self
+            .gateway_send("v1/connectors/search", body, 30, None)
+            .map_err(|error| {
+                if error == crate::connector_search::NOT_SET_UP {
+                    error
+                } else {
+                    crate::connector_search::UNREACHABLE.to_owned()
+                }
+            })?;
+        if response.success() {
+            return Ok(response.body);
+        }
+        Err(self.leg_failure_token(&response))
+    }
+
+    fn describe_connectors(&self, names: &[String]) -> Result<Value, String> {
+        let mut wanted: Vec<(String, [String; 2])> = Vec::new();
+        let mut request_slugs: Vec<String> = Vec::new();
+        for name in names {
+            let Some(parsed) = crate::connector_search::parse_connector_name(name) else {
+                continue;
+            };
+            if wanted.iter().any(|(composed, _)| composed == name) {
+                continue;
+            }
+            let candidates =
+                crate::connector_search::vendor_slug_candidates(&parsed.connector, &parsed.tool);
+            for slug in &candidates {
+                if !request_slugs.contains(slug) {
+                    request_slugs.push(slug.clone());
+                }
+            }
+            wanted.push((name.clone(), candidates));
+        }
+        if wanted.is_empty() {
+            return Ok(json!({"tools": {}}));
+        }
+        let response = self
+            .gateway_send(
+                "v1/connectors/schemas",
+                json!({"tools": request_slugs}),
+                10,
+                None,
+            )
+            .map_err(|error| {
+                if error == crate::connector_search::NOT_SET_UP {
+                    error
+                } else {
+                    crate::connector_search::UNREACHABLE.to_owned()
+                }
+            })?;
+        if !response.success() {
+            return Err(self.leg_failure_token(&response));
+        }
+        let schemas = response
+            .body
+            .get("schemas")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut tools = Map::new();
+        for (composed, candidates) in wanted {
+            let Some(schema) = candidates
+                .iter()
+                .find_map(|slug| schemas.get(slug).and_then(Value::as_object))
+            else {
+                continue;
+            };
+            let description = schema
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let parameters = crate::connector_search::model_parameters(
+                schema
+                    .get("inputSchema")
+                    .or_else(|| schema.get("input_schema"))
+                    .unwrap_or(&Value::Null),
+            );
+            tools.insert(
+                composed,
+                json!({"description": description, "parameters": parameters}),
+            );
+        }
+        Ok(json!({"tools": tools}))
+    }
+
+    fn execute_connector_calls(&self, calls: &[Value]) -> Result<Value, String> {
+        let mut entries = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = call
+                .get("arguments")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let Some(parsed) = crate::connector_search::parse_connector_name(name) else {
+                let message = if crate::connector_search::is_connector_name(name) {
+                    "Malformed connector tool name; expected connectors__<connector>__{tool}."
+                } else {
+                    "Unknown tool: connectors are not available in this session."
+                };
+                entries.push(crate::connector_search::error_entry(
+                    index,
+                    name,
+                    "TOOL_NOT_FOUND",
+                    message,
+                ));
+                continue;
+            };
+            let candidates =
+                crate::connector_search::vendor_slug_candidates(&parsed.connector, &parsed.tool);
+            let primary = candidates[0].as_str();
+            let literal = candidates[1].as_str();
+            let mut entry =
+                self.execute_one_call(index, name, &parsed.connector, primary, &arguments)?;
+            let missing = entry
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                == Some("TOOL_NOT_FOUND");
+            if missing && primary != literal {
+                let fallback =
+                    self.execute_one_call(index, name, &parsed.connector, literal, &arguments)?;
+                let fallback_missing = fallback
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("TOOL_NOT_FOUND");
+                if !fallback_missing {
+                    entry = fallback;
+                }
+            }
+            entries.push(entry);
+        }
+        Ok(crate::connector_search::assemble_results(
+            calls.len(),
+            entries,
+        ))
     }
 }
 

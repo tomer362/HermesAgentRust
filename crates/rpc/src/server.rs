@@ -821,6 +821,43 @@ impl RpcServer {
         self.inner.runner.invoke_hook(name, payload).await
     }
 
+    /// Fire `on_session_delete` for a delete committed by another gateway surface (dashboard,
+    /// bulk/empty sweeps, gateway session routes), mirroring `session_retention.emit_session_deleted`:
+    /// sorted deduped ids, `session_id` falls back to the first deleted id, and `deleted_ids` rides
+    /// along only for multi-row deletes.
+    pub async fn notify_session_deleted(
+        &self,
+        session_id: &str,
+        deleted_ids: &[String],
+        reason: &str,
+        profile: &str,
+    ) {
+        let mut ids: Vec<String> = deleted_ids
+            .iter()
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        let primary = if ids.iter().any(|id| id == session_id) {
+            session_id.to_owned()
+        } else {
+            ids[0].clone()
+        };
+        let mut payload = json!({
+            "session_id": primary,
+            "reason": reason,
+            "profile": profile,
+        });
+        if ids.len() > 1 {
+            payload["deleted_ids"] = json!(ids);
+        }
+        let _ = self.invoke_plugin_hook("on_session_delete", payload).await;
+    }
+
     pub(crate) async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
         let _ = self
             .invoke_plugin_hook(
