@@ -800,6 +800,68 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   `ownership.rs`, `snapshot_delivery.rs`, `connector.rs` (device-flow authorize/install,
   rollback flag) and `oauth.rs` (humanizer extensions).
 
+## Implemented (CIMD self-hosted publishing, login-mode probes, supervisor cache knobs and HTTP/stream delivery)
+
+- **Self-hosted CIMD publishing** (`tools/src/mcp/cimd.rs`, `oauth.rs`, `cli/src/mcp_cmd.rs`,
+  `cli/src/main.rs`, `gateway/src/api_server/dashboard/mcp_oauth.rs`):
+  - `load_checkout_default_document` / `resolve_default_document` read and validate a checkout's
+    `website/static/oauth/client-metadata.json` (size/JSON/field validation, fail-closed fallback
+    to the built-in default); `CimdDocument::for_self_hosted` builds the pinned-port document
+    and verifies it against the server's `oauth` config.
+  - Profile publishing helpers (`profile_cimd_path`, `load_profile_document`,
+    `publish_profile_document`, `publish_profile_document_for_config`) write
+    `<profile>/oauth/client-metadata.json` atomically, skip identical rewrites, and treat
+    missing/corrupt/invalid saved documents as absent. Browser CIMD logins automatically publish
+    the matching document when CIMD is actually presented, and the public dashboard
+    `GET /oauth/client-metadata.json` serves a valid saved profile document before falling back
+    to the built-in default.
+  - CLI `hermes mcp cimd [--publish] [--client-id <url>] [--output <path>] [--checkout <dir>]
+    [--json]` reports the effective hosted document/source/saved state and publishes the
+    profile/config-derived, explicit-client-id or checkout-default document.
+- **Probe login-mode flag** (`tools/src/mcp/manage.rs`, `connector.rs`, `oauth_session.rs`,
+  `cli/src/mcp_cmd.rs`):
+  - New `ProbeOptions { login_mode }` and `probe_server_with_options` /
+    `probe_server_detailed_with_options` / `probe_configured_server_with_options`. In login mode
+    an OAuth server must have a cached token before connecting (failing closed with `initialized:
+    false`), so an anonymous `initialize`/`tools/list` server never passes as a successful login;
+    normal probes are unchanged.
+  - `ConnectorProbe::probe_with_mode` forwards the flag (custom probes default to `probe`;
+    `SystemConnectorProbe` calls the shared probe with `ProbeOptions::login()`). Card-install
+    post-login probes, flow-registry post-login discovery and the CLI `hermes mcp login`
+    verification probe use login mode.
+- **Supervisor response-cache YAML knobs and default caching**
+  (`tools/src/mcp/config.rs`, `response_cache.rs`, `session.rs`, `supervisor.rs`):
+  - `mcp_servers.<name>.response_cache` now accepts a bool or a mapping (`enabled`,
+    `ttl_secs`/`ttl_seconds`, `max_entries`, `max_value_chars`), clamped to safe bounds with
+    tolerant malformed-field fallback. Top-level `mcp.response_cache` supplies profile defaults
+    through `response_cache_config_from_yaml` / `response_cache_config_for_profile` /
+    `response_cache_config_for_server`; session connections use the per-server mapping or
+    profile defaults.
+  - `McpSupervisor::set_response_cache_config` / `response_cache_config` expose the effective
+    bounds (explicit override, else owner-profile YAML, else defaults). The standalone supervisor
+    now honors a server's `response_cache` opt-in by default (an explicitly injected
+    `ClientOptions.response_cache` still wins), building a durable `FileResponseCache` for a
+    profile/owner home or a bounded `MemoryResponseCache` when no home is known, for both
+    `connect` and `connect_all`.
+- **Built-in HTTP delivery transport and stream framing**
+  (`tools/src/mcp/snapshot_delivery.rs`):
+  - `ReqwestSnapshotTransport` implements `SnapshotHttpTransport` with a blocking reqwest client,
+    bounded timeout (default 15s, clamped), no redirect following, bounded response body/error
+    text, header name/value validation, redacted Debug and injectable `with_client`.
+  - `SnapshotStreamMode::{Sse, WebSocket}`, `encode_snapshot_frame` (SSE `event: mcp.snapshot` +
+    JSON `data`, or bare WebSocket JSON text frame) and `subscribe_snapshot_frames` (bounded
+    broadcast receiver plus RAII hub subscription) provide the framing seam for live SSE/WebSocket
+    server bindings.
+- **Tests**: `crates/tools/tests/mcp_probe_login_mode.rs` (anonymous normal probe vs login-mode
+  token gate and token-presence round trip), `crates/cli/tests/mcp_cimd_cli.rs` (profile publish,
+  config client-id selection, explicit output/client-id, checkout document loading, invalid URL),
+  `crates/gateway/src/api_server/dashboard/mcp_tests.rs` (saved profile document hosting and
+  corrupt fallback), unit tests in `cimd.rs` (checkout loading/fallback, profile publication
+  idempotence/corruption, eligibility-pinned configs), `response_cache.rs` (mapping bounds,
+  profile YAML defaults, per-server parsing), `supervisor.rs` (YAML/override config, memory and
+  durable profile cache hits through an in-memory transport) and `snapshot_delivery.rs` (SSE/WS
+  frames, loopback reqwest POST headers/body truncation, invalid URL/header failures).
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
@@ -820,12 +882,12 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   login`, dashboard/RPC flow start, `add --auth oauth`, `manage_connections authorize/install`)
   start authorization directly so they do not depend on a server's anonymous 401 challenge.
   Card `authorize`/OAuth `install` now honor `oauth.flow: device` (with an injectable starter
-  seam); there is still no separate probe login-mode flag. CIMD document generation/validation,
-  file/memory publication and the public dashboard hosting route are now ported (servers may
-  also still use a configured `client_metadata_url`), and pinned CIMD/cached ports take a
-  cross-process lease before binding; the default published document is currently generated in
-  code rather than loaded from a checkout `website/static/oauth/client-metadata.json`, and
-  self-hosted publishing is a library seam rather than an automatic profile write path.
+  seam). Probe login-mode is now a separate flag (`ProbeOptions { login_mode }`, `ConnectorProbe::
+  probe_with_mode`) used by post-login verification probes. CIMD document generation/validation,
+  checkout static-document loading, automatic profile publishing on CIMD login, the
+  `hermes mcp cimd` CLI and the public dashboard hosting route are ported; pinned CIMD/cached
+  ports take a cross-process lease before binding. There is still no live rebind of a profile's
+  saved CIMD document after config edits beyond the next login/CLI publish.
   Provider-specific token/registration humanizers cover the common
   invalid_grant/invalid_client/invalid_scope/invalid_token/login-required/device/registration-
   metadata classes above, and device flow remains deliberately atomic (failed grants preserve
@@ -842,18 +904,20 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   verification/terminated/gap/ignored control handling plus refresh-loop wake and route-removal
   release are ported, and resource subscription utilities plus binary blob/document-cache
   materialization are now implemented. Prompt/resource text response caching is opt-in bounded
-  TTL with notification invalidation and a durable profile `FileResponseCache`; the standalone
-  supervisor's default options stay uncached unless a caller injects `response_cache`, and there
-  is no explicit config/YAML knob for cache TTL/max entries (defaults apply). The experimental
+  TTL with notification invalidation and a durable profile `FileResponseCache`; per-server
+  `response_cache` mappings and top-level `mcp.response_cache` TTL/max-entry/value-size YAML
+  knobs now apply to sessions and the standalone supervisor (which honors the opt-in cache by
+  default with an injectable/profile `FileResponseCache` or memory fallback). The experimental
   delivery modes `poll`/`push` (unimplemented upstream as well) are not ported, and a subjective
   event-approval UI bridge remains injectable with a fail-closed default.
 - **Supervisor (remaining gaps)**: the standalone supervisor has a durable per-profile
   ownership/adoption ledger (`OwnershipStore`/`FileOwnershipStore`) and an injectable snapshot
   push hub with an HTTP/webhook delivery sink seam (retry/backoff/redaction/history) plus
-  `subscribe_snapshot_delivery`; there is no built-in reqwest transport or live SSE/WebSocket
-  server binding for those push events (callers inject a transport), and per-call in-flight
-  cancellation remains session-bound. Lifecycle decisions are available synchronously via
-  `run_maintenance(now)` and an optional background task driven by injectable timers.
+  `subscribe_snapshot_delivery`; a built-in `ReqwestSnapshotTransport` and SSE/WebSocket frame
+  broadcast seam (`encode_snapshot_frame`, `subscribe_snapshot_frames`) are provided, but no
+  dashboard HTTP/SSE/WebSocket route binding that receiver is mounted yet, and per-call
+  in-flight cancellation remains session-bound. Lifecycle decisions are available synchronously
+  via `run_maintenance(now)` and an optional background task driven by injectable timers.
 - **CLI/dashboard**: curses/arrow-key interaction remains unported (the numbered catalog picker,
   catalog install tool checklist and git-bootstrap catalog installs are now ported in
   `mcp_picker.rs` / `mcp_cmd.rs` / `catalog_install.rs`). Dashboard non-OAuth MCP server/catalog REST routes are

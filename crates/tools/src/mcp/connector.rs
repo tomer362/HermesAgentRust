@@ -93,6 +93,21 @@ pub trait ConnectorProbe: Send + Sync {
         entry: &Value,
         extra_env: &BTreeMap<String, String>,
     ) -> Result<ConnectorProbeResult, String>;
+
+    /// Probe after an interactive login (`login_mode = true`): OAuth servers must have a cached
+    /// token rather than passing on anonymous `initialize`/`tools/list`. Custom probes default
+    /// to the plain probe; [`SystemConnectorProbe`] forwards the flag to the shared probe.
+    fn probe_with_mode(
+        &self,
+        profile: &Path,
+        name: &str,
+        entry: &Value,
+        extra_env: &BTreeMap<String, String>,
+        login_mode: bool,
+    ) -> Result<ConnectorProbeResult, String> {
+        let _ = login_mode;
+        self.probe(profile, name, entry, extra_env)
+    }
 }
 
 /// Real probe: parse the entry with ephemeral env overrides on a dedicated runtime thread so a
@@ -107,6 +122,17 @@ impl ConnectorProbe for SystemConnectorProbe {
         name: &str,
         entry: &Value,
         extra_env: &BTreeMap<String, String>,
+    ) -> Result<ConnectorProbeResult, String> {
+        self.probe_with_mode(profile, name, entry, extra_env, false)
+    }
+
+    fn probe_with_mode(
+        &self,
+        profile: &Path,
+        name: &str,
+        entry: &Value,
+        extra_env: &BTreeMap<String, String>,
+        login_mode: bool,
     ) -> Result<ConnectorProbeResult, String> {
         let issues = crate::mcp::security::validate_mcp_server_entry(name, entry);
         if !issues.is_empty() {
@@ -127,7 +153,14 @@ impl ConnectorProbe for SystemConnectorProbe {
                     let config = manage::parse_entry_config_with_env(
                         &profile, &name, &entry, None, &extra_env,
                     )?;
-                    let report = manage::probe_server_async(&name, &config).await?;
+                    let options = if login_mode {
+                        manage::ProbeOptions::login()
+                    } else {
+                        manage::ProbeOptions::normal()
+                    };
+                    let report = manage::probe_server_with_options(&name, &config, options)
+                        .await
+                        .map_err(|failure| failure.message)?;
                     Ok(ConnectorProbeResult {
                         tools: report.tool_rows(),
                         prompts: report.prompts.len(),
@@ -591,10 +624,13 @@ impl FlowApprovalHandler for CardInstallApproval {
     ) -> FlowApprovalOutcome {
         // Probe the in-memory config with the approved secrets first: a failed install writes
         // nothing (no `.env` write, no config entry) and reports a redacted discovery error.
-        let probed = match self
-            .probe
-            .probe(profile_home, server_name, &self.config, &self.secrets)
-        {
+        let probed = match self.probe.probe_with_mode(
+            profile_home,
+            server_name,
+            &self.config,
+            &self.secrets,
+            true,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 return FlowApprovalOutcome {
