@@ -158,6 +158,7 @@ struct StubHost {
     spawn_fn: SpawnFn,
     requests: Arc<Mutex<Vec<RequestSnapshot>>>,
     spill: Option<String>,
+    hook_events: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl StubHost {
@@ -169,6 +170,7 @@ impl StubHost {
             spawn_fn,
             requests: Arc::new(Mutex::new(Vec::new())),
             spill: None,
+            hook_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -201,6 +203,22 @@ impl SubagentHost for StubHost {
 
     fn spill_summary(&self, _task_index: usize, _summary: &str) -> Option<String> {
         self.spill.clone()
+    }
+
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        self.hook_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((name.to_owned(), payload));
+        Vec::new()
+    }
+
+    fn parent_turn_id(&self) -> String {
+        "turn-1".to_owned()
+    }
+
+    fn parent_subagent_id(&self) -> String {
+        "parent-sa".to_owned()
     }
 
     async fn spawn(&self, request: ChildRequest) -> Result<ChildAgent, AdapterError> {
@@ -589,6 +607,7 @@ async fn over_budget_summary_is_trimmed_and_spilled() {
         },
         requests: Arc::new(Mutex::new(Vec::new())),
         spill: Some("/tmp/spilled.txt".to_owned()),
+        hook_events: Arc::new(Mutex::new(Vec::new())),
     });
     let result = run_delegation(
         host,
@@ -647,4 +666,49 @@ async fn leaf_prompt_has_no_delegation_capability() {
             .system_prompt
             .contains("CAN spawn your own subagents")
     );
+}
+#[tokio::test]
+async fn subagent_lifecycle_hooks_fire_start_and_stop_with_metadata() {
+    let host = single_host(
+        DelegationLimits::default(),
+        0,
+        ScriptModel::new(vec![Action::Reply(text("done work"))]),
+    );
+    let events = Arc::clone(&host.hook_events);
+    let host_dyn: Arc<dyn SubagentHost> = host.clone();
+    let result = run_delegation(
+        host_dyn,
+        vec![task("inspect alpha")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["results"][0]["status"], "completed");
+
+    let events = events.lock().unwrap().clone();
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["subagent_start", "subagent_stop"]);
+    let start = &events[0].1;
+    assert_eq!(start["parent_session_id"], "parent-session");
+    assert_eq!(start["parent_turn_id"], "turn-1");
+    assert_eq!(start["parent_subagent_id"], "parent-sa");
+    assert_eq!(start["child_session_id"], "child-session");
+    assert!(
+        start["child_subagent_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("sa-0-")
+    );
+    assert_eq!(start["child_role"], "leaf");
+    assert_eq!(start["child_goal"], "inspect alpha");
+
+    let stop = &events[1].1;
+    assert_eq!(stop["parent_session_id"], "parent-session");
+    assert_eq!(stop["parent_turn_id"], "turn-1");
+    assert_eq!(stop["child_session_id"], "child-session");
+    assert_eq!(stop["child_role"], "leaf");
+    assert_eq!(stop["child_summary"], "done work");
+    assert_eq!(stop["child_status"], "completed");
+    assert_eq!(stop["tool_call_history"], json!([]));
+    assert!(stop["duration_ms"].as_u64().is_some());
 }

@@ -119,7 +119,10 @@ pub(crate) enum PmAction {
 
 fn options(root: &Path, offline: bool, confirmed: bool) -> PmOptions {
     let offline = plugin_pm::offline_requested(offline) || plugin_pm::config_offline(root);
-    PmOptions::gated(confirmed, offline).with_env_timeout()
+    plugin_pm::apply_pm_policy(
+        root,
+        PmOptions::gated(confirmed, offline).with_env_timeout(),
+    )
 }
 
 fn combine_requirements(
@@ -426,6 +429,7 @@ pub(crate) fn run(root: &Path, action: PmAction) -> Result<()> {
                     pyproject: None,
                     pyproject_installs: false,
                     external: false,
+                    package_name: None,
                 };
                 pm::admit_requirements(None, &declaration, None)
             };

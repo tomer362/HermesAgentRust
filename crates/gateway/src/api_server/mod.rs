@@ -2161,6 +2161,7 @@ async fn prepare_gateway_turn_with_surfaces(
                 compaction: Some(compaction.clone()),
                 approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
                 process_registry: Some(process_view.clone()),
+                hooks: Some(Arc::clone(&plugin_runtime) as Arc<dyn hermes_runtime::TurnHooks>),
             },
         ));
     if let Some(subagents) = surfaces.subagents.as_ref() {

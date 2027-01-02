@@ -1821,6 +1821,17 @@ impl Tools {
 
     /// Attach lifecycle hooks (typically the plugin host) to the native turn loop.
     pub fn with_turn_hooks(mut self, hooks: Arc<dyn TurnHooks>) -> Self {
+        for tool in &mut self.tools {
+            if let Tool::TranscribeAudio(stt) = tool {
+                *stt = Arc::new(stt.with_hook_runtime(Arc::clone(&hooks)));
+            }
+            if let Tool::Terminal(terminal) = tool {
+                terminal.use_session_hooks(Arc::clone(&hooks));
+            }
+            if let Tool::ExecuteCode(execute) = tool {
+                execute.use_session_hooks(Arc::clone(&hooks));
+            }
+        }
         self.turn_hooks = Some(hooks);
         self
     }
@@ -2422,6 +2433,12 @@ impl ToolDispatcher for Tools {
 
     fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
         self.turn_hooks.as_deref()
+    }
+
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.turn_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.stream_reasoning_deltas())
     }
 
     fn supports_memory_pre_compress_checkpoint(&self) -> bool {

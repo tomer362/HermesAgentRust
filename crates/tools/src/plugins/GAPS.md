@@ -326,6 +326,63 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   separate `plugins install --yes-node` question (interactive TTY prompt otherwise), failures
   warn and never block the Python path, and `HERMES_PM_NPM` injects the npm executable for tests.
 
+### Host/hook/PM depth slice 6
+
+- **Streaming and subagent hook fire-sites** (`native_hooks.rs`, `runtime/src/lib.rs`,
+  `runtime/src/subagent.rs`): provider attempts fire `on_stream_start` before `Model::reply`,
+  `on_stream_delta` for each streamed text delta (and for reasoning deltas only when
+  `plugins.stream_reasoning_deltas` is enabled; `TurnHooks::stream_reasoning_deltas` propagates
+  through `ProfileHookRuntime`/`CompositeTurnHooks`), and `on_stream_end` with final text,
+  `finished` and bounded error text on success/failure. Tool-call content fires
+  `on_interim_message` (`already_streamed` reflects whether text was already streamed). Payloads
+  carry `turn_id`/`iteration`/`session_id`/`model`/`provider`/`surface` and are bounded.
+  Delegated children fire `subagent_start` (parent/child session and subagent ids, role, goal)
+  and `subagent_stop` (summary, status, metadata-only tool-call history, duration) through the
+  `SubagentHost::invoke_hook` seam; `DelegationHost` attaches the profile's shared hook chain
+  (wired from CLI/RPC/gateway options) and force-redacts `child_summary` and tool-input targets
+  before plugin callbacks.
+- **`pre_transcription` hook** (`speech.rs`): `TranscribeAudio::with_hook_runtime` receives the
+  shared hook chain from `Tools::with_turn_hooks`; after provider resolution and before any
+  backend, `pre_transcription` receives file path/provider/model/language/prompt/source and may
+  override `model`/`language`/`prompt` field-by-field in registration order (last writer wins;
+  `file_path` read-only, unknown/non-string fields ignored, empty language/prompt clear the
+  override). The `transform_api_error_classification` payload builder and run-all-then-pick-first
+  result sanitizer/`PluginHost::transform_api_error_classification` helper are implemented; the
+  provider credential-pool classifier call site still needs to invoke the hook.
+- **Child-spawn session env injection** (`TurnHooks::resolve_session_env`/`session_env_names`,
+  `terminal.rs`, `execute_code.rs`, `exec` crate): the shared hook chain resolves
+  `ctx.register_session_env` values at spawn time for terminal foreground/background commands
+  (`CommandSpec`/`SpawnOptions` `env`/`env_remove`, local/PTY/Docker/SSH env handling) and
+  `execute_code` session kernels (`CodeRequest.env_passthrough`/`env_unset`; inherited names are
+  removed after env scrubbing). Shell snapshots exclude declared plugin session-env names so a
+  shared session shell never restores a previous session's value; `None` values unset inherited
+  names.
+- **Locale registration APIs** (`worker_entry.py`, `host.rs`, `rpc/src/i18n.rs`):
+  `ctx.register_locale(lang, source, endonym=..., rtl=..., surface=...)` and
+  `ctx.register_locale_dir(path, metadata=...)` accept mappings or YAML files under the plugin
+  directory (canonical containment, regular-file/1 MiB cap, parse diagnostics), validate language
+  ids (`en`/`pt-br`/`zh-hant`) and `core`/`tui`/`desktop` surfaces, and merge layers in load
+  order. Manifest-only `provides_locales` packs load without Python/a worker (endonym/rtl from
+  `provides_locales` entries, missing declared files warn). `PluginHost::locale_registrations`/
+  `locale_messages` expose the merged catalogs and RPC `i18n.languages`/`i18n.catalog` merge the
+  loaded host's dynamic layers with static manifest packs and profile overlays.
+- **PM package lifecycle, Node refresh, mirror and release-age policy** (`pm.rs`,
+  `plugin_pm.rs`, `plugins_cmd.rs`): `PythonDeclaration.package_name` records the authored
+  `pyproject.toml` distribution (falling back to the manifest name); `PmOwnerState`/`PmLockOwner`
+  track `plugin_package` and doctor reports lock/state package drift. Remove (and `plugins remove`
+  cleanup) uninstalls recorded requirements and the plugin package; update uninstalls a stale
+  old package name or clears the package when packaging is dropped and refreshes the newly built
+  package. `plugins update --yes-node` (or an interactive TTY prompt) refreshes a plugin-local
+  Node sidecar after a successful update; non-interactive updates without consent warn and never
+  block the Python path. PM child envs forward a validated allowlist of PyPI mirror knobs
+  (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_TRUSTED_HOST`, `PIP_CERT`, `PIP_CLIENT_CERT`,
+  `PIP_PROXY`, `PIP_TIMEOUT`, `PIP_RETRIES`, with `UV_INDEX_URL` bridged when pip has no index)
+  and `NPM_CONFIG_REGISTRY` for Node; `plugins.pm.index_url`/`extra_index_url`/`trusted_host`/
+  `npm_registry` seed those values through the scrubbed env. `plugins.pm.release_age_days` /
+  `HERMES_PM_RELEASE_AGE_DAYS` (1..=3650; 0 disables) adds pip
+  `--uploaded-prior-to=<now - days>` to resolution commands (deterministic clock seam on
+  `PmOptions`).
+
 ## Port-specific policy extensions
 
 - `plugins.entries.<key>.allowed_tools` (list): when present, only listed plugin tools register;
@@ -372,12 +429,13 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `tool_execution`/`llm_execution` middleware plus `llm_request` middleware application to
   provider request bodies remain host APIs without a native provider call site (`tool_request`
   middleware is applied by the native turn loop).
-- **Other PluginContext registration surfaces**: locales, dashboard APIs, `register_locale_dir`
-  and top-level `hermes <plugin-command>` clap parser projection (CLI commands are host-registered
-  and executable via `execute_cli_command`), plus child-spawn wiring of resolved session env into
-  terminal/execute_code subprocesses (the host resolution seam is implemented), remain unported.
-  Portable skills/MCP, callable session prompt sections, CLI commands, automation blueprints and
-  session env registrations are ported in the slice above. Ported
+- **Other PluginContext registration surfaces**: dashboard API routes and top-level
+  `hermes <plugin-command>` clap parser projection (CLI commands are host-registered and
+  executable via `execute_cli_command`) remain unported; `ctx.register_locale` /
+  `register_locale_dir` and manifest-only `provides_locales` packs are ported (slice 6) and the
+  resolved session env is now injected into terminal/execute_code subprocesses. Portable
+  skills/MCP, callable session prompt sections, CLI commands, automation blueprints and session
+  env registrations are ported in the slice above. Ported
   registration surfaces include redaction patterns, `register_auxiliary_task`,
   `register_system_prompt_section`, middleware, commands, skills, data providers, object provider
   descriptors, `ctx.state`/events, `ctx.get_config`/`ctx.set_config`, `ctx.llm` and
@@ -400,13 +458,15 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   new/load/resume/fork, `pre_command` for local slash commands, `on_session_finalize` on
   disconnect) are wired. `transform_llm_output` and `transform_terminal_output` are wired to the
   native turn loop/dispatcher, and `pre_auxiliary_call`/`post_auxiliary_call` reach the hook chain
-  through the auxiliary observer bridge in CLI interactive and RPC clients. Remaining hooks such
-  as streaming (`on_stream_start`/`on_stream_delta`/`on_stream_end`/`on_interim_message`),
+  through the auxiliary observer bridge in CLI interactive and RPC clients. Streaming hooks
+  (`on_stream_start`/`on_stream_delta`/`on_stream_end`/`on_interim_message`), `subagent_start`/
+  `subagent_stop` and `pre_transcription` are wired to native call sites (slice 6), and
+  `transform_api_error_classification` has payload/selection helpers and a `PluginHost` method
+  but is not yet invoked from the provider credential-pool classifier. Remaining hooks such as
   gateway platform-event (`gateway_platform_event`), approval transport/human-input/session-prompt
-  variants, kanban task/worker/dispatch-tick events, cron events, `on_room_member_activity`,
-  `pre_transcription`, `subagent_start`/`subagent_stop` and
-  `transform_api_error_classification` are not wired to native call sites (host dispatch can be
-  called directly), and API-request hooks cover native turn attempts rather than auxiliary calls
+  variants, kanban task/worker/dispatch-tick events, cron events, `on_room_member_activity` and
+  API error-classification native provider dispatch are not wired to native call sites (host
+  dispatch can be called directly), and API-request hooks cover native turn attempts rather than auxiliary calls
   (which use `pre/post_auxiliary_call`). Gateway API server turns load the runtime per turn while
   the messaging runner shares one lazily; shell hooks re-sync config/allowlist on a 30-second
   cadence and `--accept-hooks` consent is persisted to the allowlist (the gateway itself has no
@@ -416,11 +476,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
   subset (declaration admission, plan/install/update/remove/list/admit/verify over
   `<profile>/pm/venv`, profile-local state + `lock.json` requirement hashes, offline/confirmation/
-  safe-env gates, pip-based commands, pyproject plugin package installs, PM sync receipts +
-  `pm status`/`doctor`/`gc`, and consent-gated Node sidecar `npm ci`/`npm install`) is
-  implemented; upstream uv workspace members/generation environments, core lock closure/`uv.lock`
-  sync, plugin package uninstall on remove/update, Node sidecar refresh on update,
-  PyPI mirror/release-age policy, eviction/rollback generations and PM bundle/env/repair/lock
+  safe-env gates, pip-based commands, pyproject plugin package installs/uninstalls, PM sync
+  receipts + `pm status`/`doctor`/`gc`, consent-gated Node sidecar `npm ci`/`npm install` with
+  update refresh, validated PyPI/npm mirror env forwarding and bounded pip release-age policy)
+  is implemented; upstream uv workspace members/generation environments, core lock
+  closure/`uv.lock` sync, plugin eviction/rollback generations and PM bundle/env/repair/lock
   commands remain gaps.
   Full upstream security scanner patterns, capability consent UI, auto-update gateway
   cadence/auto-apply ticks beyond the boot pass, full upstream scanner context heuristics, a
@@ -434,7 +494,9 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `python_dependencies` admission/install is still surfaced through PM/CLI rather than automatic
   at load, and `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not routed
   to dedicated loaders. Portable `plugin.json` skills/MCP adaptation now loads without the Python
-  worker; `locales` packs and desktop extension declarations beyond trust/timeout remain bounded.
+  worker; manifest-only `locales` packs and dynamic `register_locale`/`register_locale_dir`
+  catalogs are ported (slice 6), while desktop extension declarations beyond trust/timeout remain
+  bounded.
 - **OS isolation/sandboxing**: the worker receives a filtered env and can run under a configured
   launcher prefix; worker/shell-hook/PM cleanup now terminates Unix process groups (SIGTERM then
   SIGKILL) and Windows hard kills use `taskkill /T /F`, but this crate still does not create a

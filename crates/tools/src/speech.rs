@@ -1701,6 +1701,7 @@ pub struct TranscribeAudio {
     command_runner: Arc<dyn CommandRunner>,
     audio_processor: Arc<dyn SttAudioProcessor>,
     sleeper: Arc<dyn media::MediaSleeper>,
+    hooks: Option<Arc<dyn hermes_runtime::TurnHooks>>,
 }
 
 impl TranscribeAudio {
@@ -1712,6 +1713,7 @@ impl TranscribeAudio {
             command_runner: Arc::new(ProcessCommandRunner),
             audio_processor: Arc::new(FfmpegSttAudioProcessor),
             sleeper: Arc::new(media::TokioSleeper),
+            hooks: None,
         }
     }
 
@@ -1723,6 +1725,7 @@ impl TranscribeAudio {
             command_runner: Arc::clone(&self.command_runner),
             audio_processor: Arc::clone(&self.audio_processor),
             sleeper: Arc::clone(&self.sleeper),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1734,6 +1737,7 @@ impl TranscribeAudio {
             command_runner: Arc::clone(&self.command_runner),
             audio_processor: Arc::clone(&self.audio_processor),
             sleeper: Arc::clone(&self.sleeper),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1745,6 +1749,7 @@ impl TranscribeAudio {
             command_runner: runner,
             audio_processor: Arc::clone(&self.audio_processor),
             sleeper: Arc::clone(&self.sleeper),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1757,6 +1762,7 @@ impl TranscribeAudio {
             command_runner: Arc::clone(&self.command_runner),
             audio_processor: processor,
             sleeper: Arc::clone(&self.sleeper),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1769,6 +1775,7 @@ impl TranscribeAudio {
             command_runner: Arc::clone(&self.command_runner),
             audio_processor: Arc::clone(&self.audio_processor),
             sleeper,
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1785,7 +1792,71 @@ impl TranscribeAudio {
             command_runner,
             audio_processor: Arc::clone(&self.audio_processor),
             sleeper: Arc::clone(&self.sleeper),
+            hooks: self.hooks.clone(),
         }
+    }
+
+    /// Inject the shared hook chain so `pre_transcription` can adjust model/language/prompt
+    /// before any backend runs.
+    pub fn with_hook_runtime(&self, hooks: Arc<dyn hermes_runtime::TurnHooks>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+            audio_processor: Arc::clone(&self.audio_processor),
+            sleeper: Arc::clone(&self.sleeper),
+            hooks: Some(hooks),
+        }
+    }
+
+    /// Upstream `_apply_pre_transcription_hook`: fire `pre_transcription` after provider
+    /// resolution and apply string overrides for `model`/`language`/`prompt` field-by-field in
+    /// registration order (last writer wins); `file_path` and unknown/non-string fields are ignored.
+    async fn apply_pre_transcription_hook(
+        &self,
+        file_path: &str,
+        provider: &str,
+        model: Option<String>,
+        language: Option<String>,
+        prompt: Option<String>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(hooks) = &self.hooks else {
+            return (model, language, prompt);
+        };
+        let payload = json!({
+            "file_path": file_path,
+            "provider": provider,
+            "model": model,
+            "language": language,
+            "prompt": prompt,
+            "source": Value::Null,
+        });
+        let results = hooks.invoke_hook("pre_transcription", payload).await;
+        if results.is_empty() {
+            return (model, language, prompt);
+        }
+        let mut overrides: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for result in results {
+            let Some(object) = result.as_object() else {
+                continue;
+            };
+            for key in ["model", "language", "prompt"] {
+                if let Some(value) = object.get(key).and_then(Value::as_str) {
+                    overrides.insert(key.to_owned(), value.to_owned());
+                }
+            }
+        }
+        let model = overrides.remove("model").or(model);
+        let language = overrides
+            .remove("language")
+            .filter(|value| !value.is_empty());
+        let prompt = match overrides.remove("prompt") {
+            Some(value) => (!value.is_empty()).then_some(value),
+            None => prompt,
+        };
+        (model, language, prompt)
     }
 
     pub fn available(profile: &Path) -> bool {
@@ -1967,6 +2038,15 @@ impl TranscribeAudio {
         if provider == "none" {
             return Err("No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe, configure xAI OAuth or set XAI_API_KEY for xAI Grok STT, set ELEVENLABS_API_KEY for ElevenLabs Scribe, or set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY for the OpenAI Whisper API.".to_owned());
         }
+        let (model_override, language_override, prompt_override) = self
+            .apply_pre_transcription_hook(
+                raw_path,
+                &provider,
+                model_override,
+                language_override,
+                prompt_override,
+            )
+            .await;
         let enforce_basic_size = |len: u64| -> Result<(), String> {
             if len > MAX_AUDIO_UPLOAD {
                 return Err(format!(
@@ -3157,5 +3237,99 @@ mod tests {
     fn voice_id_pattern_matches_upstream() {
         assert!(VOICE_ID.is_match("pickedVoice0042"));
         assert!(!VOICE_ID.is_match("../v1/user"));
+    }
+
+    struct PreTranscriptionProbe {
+        events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        replies: Vec<serde_json::Value>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_runtime::TurnHooks for PreTranscriptionProbe {
+        async fn invoke_hook(
+            &self,
+            name: &str,
+            payload: serde_json::Value,
+        ) -> Vec<serde_json::Value> {
+            self.events.lock().unwrap().push((name.to_owned(), payload));
+            self.replies.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_transcription_hook_overrides_fields_and_ignores_read_only() {
+        let probe = Arc::new(PreTranscriptionProbe {
+            events: std::sync::Mutex::new(Vec::new()),
+            replies: vec![
+                json!({
+                    "model": "whisper-large",
+                    "language": "de",
+                    "prompt": "glossary",
+                    "file_path": "/evil",
+                    "unknown": "ignored",
+                }),
+                json!({"language": "", "prompt": "", "model": 7}),
+            ],
+        });
+        let hooks: Arc<dyn hermes_runtime::TurnHooks> = probe.clone();
+        let audio = TranscribeAudio::new(Path::new("/tmp/profile")).with_hook_runtime(hooks);
+        let (model, language, prompt) = audio
+            .apply_pre_transcription_hook(
+                "clip.mp3",
+                "openai",
+                Some("base".to_owned()),
+                Some("en".to_owned()),
+                Some("initial".to_owned()),
+            )
+            .await;
+        assert_eq!(model.as_deref(), Some("whisper-large"));
+        assert_eq!(language, None);
+        assert_eq!(prompt, None);
+        let events = probe.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "pre_transcription");
+        let payload = &events[0].1;
+        assert_eq!(payload["file_path"], "clip.mp3");
+        assert_eq!(payload["provider"], "openai");
+        assert_eq!(payload["model"], "base");
+        assert_eq!(payload["language"], "en");
+        assert_eq!(payload["prompt"], "initial");
+        assert!(payload["source"].is_null());
+    }
+
+    #[tokio::test]
+    async fn pre_transcription_hook_preserves_inputs_without_hooks_or_results() {
+        let audio = TranscribeAudio::new(Path::new("/tmp/profile"));
+        let (model, language, prompt) = audio
+            .apply_pre_transcription_hook(
+                "clip.mp3",
+                "openai",
+                Some("base".to_owned()),
+                Some("en".to_owned()),
+                Some("initial".to_owned()),
+            )
+            .await;
+        assert_eq!(model.as_deref(), Some("base"));
+        assert_eq!(language.as_deref(), Some("en"));
+        assert_eq!(prompt.as_deref(), Some("initial"));
+
+        let empty_probe = Arc::new(PreTranscriptionProbe {
+            events: std::sync::Mutex::new(Vec::new()),
+            replies: Vec::new(),
+        });
+        let hooks: Arc<dyn hermes_runtime::TurnHooks> = empty_probe;
+        let audio = TranscribeAudio::new(Path::new("/tmp/profile")).with_hook_runtime(hooks);
+        let (model, language, prompt) = audio
+            .apply_pre_transcription_hook(
+                "clip.mp3",
+                "openai",
+                Some("base".to_owned()),
+                Some("en".to_owned()),
+                Some("initial".to_owned()),
+            )
+            .await;
+        assert_eq!(model.as_deref(), Some("base"));
+        assert_eq!(language.as_deref(), Some("en"));
+        assert_eq!(prompt.as_deref(), Some("initial"));
     }
 }

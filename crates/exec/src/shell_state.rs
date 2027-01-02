@@ -57,6 +57,9 @@ pub struct ShellState {
     pending_generation: Mutex<Option<String>>,
     /// Keep the snapshot file on drop (disk-durable across restarts).
     durable: bool,
+    /// Plugin session-env names excluded from shell snapshots (`context.register_session_env`):
+    /// injected per command from process env, never persisted across sessions.
+    excluded_names: Vec<String>,
 }
 
 /// Resolve the shell init files sourced before the local login-shell bootstrap
@@ -247,6 +250,7 @@ impl ShellState {
             secrets: Arc::new(SecretHandoff::new()),
             pending_generation: Mutex::new(None),
             durable: false,
+            excluded_names: Vec::new(),
         }
     }
 
@@ -275,6 +279,30 @@ impl ShellState {
 
     pub fn secret_handoff(&self) -> Arc<SecretHandoff> {
         Arc::clone(&self.secrets)
+    }
+
+    /// Names that must be excluded from the shell snapshot dump (plugin session env).
+    pub fn with_excluded_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut cleaned: Vec<String> = names
+            .into_iter()
+            .map(|name| name.as_ref().trim().to_owned())
+            .filter(|name| crate::shell_secrets::valid_env_name(name))
+            .collect();
+        cleaned.sort();
+        cleaned.dedup();
+        self.excluded_names = cleaned;
+        self
+    }
+
+    fn excluded_unset_suffix(&self) -> String {
+        self.excluded_names
+            .iter()
+            .map(|name| format!(" {}", shell_quote(name)))
+            .collect::<String>()
     }
 
     fn set_pending_generation(&self, generation: String) {
@@ -352,6 +380,7 @@ impl ShellState {
         let generation_q = shell_quote(&generation);
         self.set_pending_generation(generation);
         let secret_fn = self.secret_dump();
+        let excluded_unset = self.excluded_unset_suffix();
         let script = format!(
             "umask 077\n\
              __hermes_snap_tmp=$(mktemp {tmp}) || exit 1\n\
@@ -359,7 +388,7 @@ impl ShellState {
              {secret_fn}\n\
              {{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
              HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION ${{!HERMES_RPC_*}} HERMES_KERNEL_DIR \
-             HERMES_UI_SESSION_ID 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
+             HERMES_UI_SESSION_ID{excluded_unset} 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
              export -p; ) || true; }} >> \"$__hermes_snap_tmp\"\n\
              __hermes_fns=$(declare -F | awk '{{print $3}}' | grep -vE '^_[^_]') || true\n\
              [ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns >> \"$__hermes_snap_tmp\" 2>/dev/null || true\n\
@@ -457,12 +486,13 @@ impl ShellState {
     fn export_dump_script(&self, target: &str, generation: &str) -> String {
         let generation_q = shell_quote(generation);
         let secret_fn = self.secret_dump();
+        let excluded_unset = self.excluded_unset_suffix();
         format!(
             "builtin printf '{GEN_PREFIX}%s\\n' {generation_q} >| {target}\n\
              {secret_fn}\n\
              {{ ( unset ${{!HERMES_SESSION_*}} ${{!HERMES_CRON_AUTO_DELIVER_*}} AI_AGENT HERMES_AGENT \
              HERMES_DELEGATED_CHILD_CONTEXT HERMES_CRON_SESSION ${{!HERMES_RPC_*}} HERMES_KERNEL_DIR \
-             HERMES_UI_SESSION_ID 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
+             HERMES_UI_SESSION_ID{excluded_unset} 2>/dev/null; builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; \
              export -p; ) || true; }} >> {target}"
         )
     }

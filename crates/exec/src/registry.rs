@@ -237,6 +237,10 @@ pub struct SpawnOptions {
     pub parent_session_id: String,
     /// Watcher/gateway route fields copied onto watch/heartbeat/completion events.
     pub route: WatcherRoute,
+    /// Child environment additions (plugin session env resolved at spawn time).
+    pub env: Vec<(String, String)>,
+    /// Inherited environment names to unset in the child.
+    pub env_remove: Vec<String>,
 }
 
 /// Wait/poll auto-notification policy (`terminal.process_wait_auto_notify`).
@@ -1480,6 +1484,8 @@ impl Registry {
             cwd: cwd.to_owned(),
             pty,
             output_log: output_log.clone(),
+            env: options.env.clone(),
+            env_remove: options.env_remove.clone(),
             ..CommandSpec::default()
         };
         let mut child = backend.spawn(&spec)?;

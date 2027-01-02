@@ -195,6 +195,19 @@ pub trait SubagentHost: Send + Sync {
     fn spill_summary(&self, _task_index: usize, _summary: &str) -> Option<String> {
         None
     }
+    /// Invoke one lifecycle hook (`subagent_start` / `subagent_stop`) across the host's hook
+    /// chain; default hosts without hooks return no results.
+    async fn invoke_hook(&self, _name: &str, _payload: Value) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Current parent turn id reported to `subagent_start` / `subagent_stop` (empty when unknown).
+    fn parent_turn_id(&self) -> String {
+        String::new()
+    }
+    /// Parent subagent id for nested orchestrators (empty for a root parent).
+    fn parent_subagent_id(&self) -> String {
+        String::new()
+    }
     async fn spawn(&self, request: ChildRequest) -> Result<ChildAgent, AdapterError>;
 }
 
@@ -365,9 +378,28 @@ async fn run_one_task(
         }
     };
 
+    let child_session_id = agent.session.id().as_str().to_owned();
+    let parent_session_id = host.parent_session_id();
+    let parent_turn_id = host.parent_turn_id();
+    let parent_subagent_id = host.parent_subagent_id();
+    let child_role = role.as_str();
+    let _ = host
+        .invoke_hook(
+            "subagent_start",
+            json!({
+                "parent_session_id": parent_session_id,
+                "parent_turn_id": parent_turn_id,
+                "parent_subagent_id": parent_subagent_id,
+                "child_session_id": child_session_id,
+                "child_subagent_id": subagent_id,
+                "child_role": child_role,
+                "child_goal": task.goal,
+            }),
+        )
+        .await;
     let model_name = agent.model_name.clone();
     if let Some(activity) = options.activity {
-        activity.set_child_session_id(agent.session.id().as_str());
+        activity.set_child_session_id(&child_session_id);
     }
     let billing = agent.model.billing_route();
     let mut usage = TokenUsage::default();
@@ -585,9 +617,95 @@ async fn run_one_task(
             map.insert(key.clone(), value.clone());
         }
     }
+    let tool_call_history = subagent_stop_tool_call_history(
+        entry
+            .get("tool_trace")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+    let child_summary = entry.get("summary").cloned().unwrap_or(Value::Null);
+    let child_status = entry.get("status").cloned().unwrap_or(Value::Null);
+    let duration_ms = entry
+        .get("duration_seconds")
+        .and_then(Value::as_f64)
+        .map(|seconds| (seconds.max(0.0) * 1000.0) as u64)
+        .unwrap_or(0);
+    let _ = host
+        .invoke_hook(
+            "subagent_stop",
+            json!({
+                "parent_session_id": parent_session_id,
+                "parent_turn_id": parent_turn_id,
+                "child_session_id": child_session_id,
+                "child_role": child_role,
+                "child_summary": child_summary,
+                "child_status": child_status,
+                "tool_call_history": tool_call_history,
+                "duration_ms": duration_ms,
+            }),
+        )
+        .await;
     host.release_child_processes(&subagent_id);
     host.release_child_worktree(&subagent_id);
     entry
+}
+
+/// Detached metadata-only tool history for `subagent_stop` (`_subagent_stop_tool_call_history`).
+fn subagent_stop_tool_call_history(tool_trace: &[Value]) -> Vec<Value> {
+    let mut history = Vec::new();
+    for item in tool_trace {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let status = object
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|status| status.trim().to_ascii_lowercase())
+            .filter(|status| matches!(status.as_str(), "ok" | "error"))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let input_summary = object
+            .get("input_summary")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let keys = input_summary
+            .get("argument_keys")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(64)
+                    .map(|key| json!(key.chars().take(128).collect::<String>()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let targets = input_summary
+            .get("targets")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let byte_count =
+            |key: &str| -> u64 { object.get(key).and_then(Value::as_u64).unwrap_or_default() };
+        history.push(json!({
+            "tool_name": object
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .chars()
+                .take(256)
+                .collect::<String>(),
+            "tool_input": {
+                "argument_keys": keys,
+                "targets": targets,
+            },
+            "input_bytes": byte_count("args_bytes"),
+            "output_bytes": byte_count("result_bytes"),
+            "status": status,
+        }));
+    }
+    history
 }
 
 fn usable_summary(summary: &str) -> bool {
