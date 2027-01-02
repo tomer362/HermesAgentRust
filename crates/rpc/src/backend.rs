@@ -27,8 +27,9 @@ use hermes_runtime::subagent::{
     AutoResumePolicy, BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost,
 };
 use hermes_runtime::{
-    AdapterError, ApprovalDecision, Model as _, Session, SteerQueue, SummaryRoute, ToolDispatcher,
-    ToolPreparation, TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
+    AdapterError, ApprovalDecision, Model as _, PreludeStep, Session, SteerQueue, SummaryRoute,
+    ToolDispatcher, ToolPreparation, TurnError, TurnInjection, TurnInput, TurnLimits,
+    run_turn_steered_with_policy_and_injection,
 };
 use hermes_sqlite::{SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
@@ -184,6 +185,9 @@ pub struct TurnRunRequest {
     pub attachments: Vec<TurnAttachment>,
     /// ACP edit-approval mode for this turn; `None` leaves ordinary host approval behavior.
     pub edit_approval: Option<EditApprovalPolicy>,
+    /// Whether a `setup_beat` card is currently open for this session (suppresses the
+    /// onboarding turn note while the card waits for its answer).
+    pub onboarding_card_waiting: bool,
 }
 
 /// Manual `session.compress` request passed to [`TurnRunner::compress`]. The transcript is the
@@ -598,6 +602,7 @@ impl TurnRunner for ProfileBackend {
             mcp_servers: Vec::new(),
             attachments: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting: false,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = self
@@ -857,6 +862,17 @@ impl TurnRunner for ProfileBackend {
                 timeout: clarify_timeout,
             }));
         }
+        let onboarding_history = session.load().await.unwrap_or_default();
+        let injection = if tools.has_tool("setup_beat") {
+            onboarding_turn_injection(
+                &self.profile_root,
+                request.session_id.as_str(),
+                &onboarding_history,
+                request.onboarding_card_waiting,
+            )
+        } else {
+            TurnInjection::default()
+        };
         tools.begin_turn();
         let approvals = match SqliteApprovalGrants::open(self.profile_root.clone()).await {
             Ok(grants) => SessionApprovals::with_shared_grants(
@@ -875,7 +891,7 @@ impl TurnRunner for ProfileBackend {
             cwd: request.cwd.clone(),
             edit_approval: request.edit_approval,
         };
-        let result = run_turn_steered_with_policy(
+        let result = run_turn_steered_with_policy_and_injection(
             &mut session,
             &mut model,
             &tools,
@@ -890,6 +906,7 @@ impl TurnRunner for ProfileBackend {
             },
             Some(&request.steer),
             reliability,
+            injection,
         )
         .await;
         let transcript = session.load().await.ok();
@@ -922,6 +939,44 @@ impl TurnRunner for ProfileBackend {
             }
         }
     }
+}
+
+/// Onboarding per-turn inputs for an onboarding chat: a turn note while a card is closed
+/// and history exists, and the scripted greeting/name-card prelude before the name beat
+/// was shown (`agent/onboarding_session.py::onboarding_prelude` / `onboarding_turn_note`).
+fn onboarding_turn_injection(
+    profile: &Path,
+    session_id: &str,
+    history: &[Message],
+    card_waiting: bool,
+) -> TurnInjection {
+    let Some(record) = hermes_tools::setup_beat::load_record(profile, session_id) else {
+        return TurnInjection::default();
+    };
+    if !record.is_active() {
+        return TurnInjection::default();
+    }
+    let history_json: Vec<Value> = history
+        .iter()
+        .map(|message| match message {
+            Message::User { content } => json!({"role": "user", "content": content}),
+            Message::Assistant { content, .. } => json!({"role": "assistant", "content": content}),
+            Message::AssistantToolCalls { content, .. } => {
+                json!({"role": "assistant", "content": content.clone().unwrap_or_default()})
+            }
+            Message::Tool { .. } => json!({"role": "tool", "content": ""}),
+        })
+        .collect();
+    let turn_note = (!history.is_empty() && !card_waiting)
+        .then(|| hermes_tools::onboarding_guidance::turn_note(&record))
+        .filter(|note| !note.trim().is_empty());
+    let prelude = hermes_tools::onboarding_guidance::onboarding_prelude(&record, &history_json)
+        .map(|step| PreludeStep {
+            content: step.content,
+            name: step.tool.to_owned(),
+            arguments: step.arguments,
+        });
+    TurnInjection { turn_note, prelude }
 }
 
 struct Prepared {
@@ -1193,7 +1248,11 @@ impl ProfileBackend {
                 && !disabled.is_disabled(name)
                 && selected.as_ref().is_none_or(|names| {
                     names.iter().any(|candidate| {
-                        candidate == name || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+                        candidate == name
+                            || hermes_config::toolsets::is_platform_meta_toolset(
+                                &self.platform,
+                                candidate,
+                            )
                     })
                 })
         };
@@ -1258,6 +1317,10 @@ impl ProfileBackend {
             .with_hosted_connectors(Arc::new(
                 hermes_tools::hosted_connectors::PortalHostedConnectors::from_profile(&root),
             ));
+        tools.scope_process_registry(&request.session_id);
+        if session_source == "oneshot" {
+            tools = tools.with_oneshot_footprint();
+        }
         if let Some(prompt) = request.prompts.as_ref() {
             tools =
                 tools.with_skill_secret_capture(prompt_secret_capture(&root, Arc::clone(prompt)));
@@ -1707,6 +1770,7 @@ def register(ctx):
             mcp_servers: Vec::new(),
             attachments: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting: false,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
@@ -1757,6 +1821,7 @@ def register(ctx):
             mcp_servers: Vec::new(),
             attachments: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting: false,
         };
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
         assert_eq!(prepared.model.service_tier(), Some("priority"));
@@ -1825,9 +1890,78 @@ def register(ctx):
             mcp_servers: Vec::new(),
             attachments: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting: false,
         };
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
         assert_eq!(prepared.model.service_tier(), None);
+    }
+
+    #[tokio::test]
+    async fn oneshot_source_swaps_delegate_schema_and_drops_clarify() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  default: fixture-model\nplatform_toolsets:\n  tui: [delegation, clarify]\n",
+        )
+        .unwrap();
+        let fixture = root.join("fixture.json");
+        std::fs::write(&fixture, "[]").unwrap();
+        let backend = ProfileBackend::new(root.clone()).with_fixture(fixture);
+        let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
+        let mut request = TurnRunRequest {
+            session_id: SessionId::new_interactive(),
+            cwd: root.display().to_string(),
+            source: "oneshot".to_owned(),
+            title: None,
+            text: "hello".to_owned(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            service_tier: None,
+            steer: SteerQueue::default(),
+            prompts: None,
+            mcp_servers: Vec::new(),
+            attachments: Vec::new(),
+            edit_approval: None,
+            onboarding_card_waiting: false,
+        };
+        let prepared = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert!(!prepared.tools.has_tool("clarify"));
+        let definitions = prepared.tools.definitions().unwrap();
+        let delegate = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "delegate_task")
+            .expect("delegate_task definition");
+        let properties = delegate["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!properties.contains_key("action"));
+        assert!(!properties.contains_key("background"));
+        assert!(!properties.contains_key("subagent_id"));
+        assert!(
+            !delegate["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("live background children")
+        );
+        drop(prepared);
+        // Interactive sources keep the full schema and clarify toolset.
+        request.source = "tui".to_owned();
+        let interactive = backend.prepare(&request, &mcp_context).await.unwrap();
+        assert!(interactive.tools.has_tool("clarify"));
+        let definitions = interactive.tools.definitions().unwrap();
+        let delegate = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "delegate_task")
+            .expect("delegate_task definition");
+        assert!(
+            delegate["function"]["parameters"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("action")
+        );
     }
 
     struct SecretPrompt {
@@ -1978,6 +2112,7 @@ def register(ctx):
             mcp_servers: Vec::new(),
             attachments: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting: false,
         };
         let mcp_context = Arc::new(hermes_tools::mcp::SessionInteractiveContext::new());
         let prepared = backend.prepare(&request, &mcp_context).await.unwrap();

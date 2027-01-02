@@ -150,7 +150,8 @@ pub fn platform_default_toolsets_for_profile(
         allowed(name)
             && selected.as_ref().is_none_or(|names| {
                 names.iter().any(|candidate| {
-                    candidate == name || matches!(candidate.as_str(), "hermes-cli" | "hermes")
+                    candidate == name
+                        || hermes_config::toolsets::is_platform_meta_toolset(platform, candidate)
                 })
             })
     };
@@ -193,11 +194,21 @@ pub fn platform_default_toolsets_for_profile(
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    // Saved legacy toolsets/composites (`debugging`, `safe`, `web_tools`) reverse-map by tool
+    // membership (`_explicit_toolsets` / `_configurable_subset_of`).
+    if let Some(names) = selected.as_ref() {
+        for toolset in
+            crate::toolset_scope::expand_saved_composite_toolsets(names, platform, &disabled)
+        {
+            if !toolsets.contains(&toolset) {
+                toolsets.push(toolset);
+            }
+        }
+    }
     let implicit_bundle = selected.as_ref().is_none_or(|names| {
-        names.iter().any(|candidate| {
-            matches!(candidate.as_str(), "hermes" | "hermes-cli")
-                || *candidate == format!("hermes-{}", platform.replace('_', "-"))
-        })
+        names
+            .iter()
+            .any(|candidate| hermes_config::toolsets::is_platform_meta_toolset(platform, candidate))
     });
     if implicit_bundle && let Some(profile) = profile {
         if allowed("x_search")

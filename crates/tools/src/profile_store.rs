@@ -107,3 +107,12 @@ pub fn session_ids_with_model_config_key(profile: &Path, key: &str) -> Vec<Strin
     }
     hermes_sqlite::session_ids_with_model_config_key(profile, key).unwrap_or_default()
 }
+
+/// The live compression tip of `session_id` (`get_compression_tip`), or `session_id` itself
+/// when the SQLite store or a continuation row is absent.
+pub fn resolve_session_tip(profile: &Path, session_id: &str) -> String {
+    if !profile.join("sessions.sqlite3").is_file() {
+        return session_id.to_owned();
+    }
+    hermes_sqlite::compression_tip(profile, session_id).unwrap_or_else(|_| session_id.to_owned())
+}
