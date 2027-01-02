@@ -35,8 +35,9 @@ use hermes_config::code_execution::{CodeExecutionConfig, ExecutionMode};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::terminal::TerminalConfig;
 use hermes_exec::{
-    CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, LocalPythonBackend,
-    MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge, filter_env_passthrough,
+    CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, GatewayPidOwnership,
+    LocalPythonBackend, MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge,
+    filter_env_passthrough,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -196,6 +197,7 @@ pub struct ExecuteCode {
     backend: std::sync::Arc<dyn CodeExecutionBackend>,
     owner_lock: Mutex<String>,
     sandbox_tools: BTreeSet<String>,
+    environment: Option<BTreeMap<String, String>>,
 }
 
 impl ExecuteCode {
@@ -216,7 +218,21 @@ impl ExecuteCode {
             backend,
             owner_lock: Mutex::new(String::new()),
             sandbox_tools: BTreeSet::new(),
+            environment: None,
         }
+    }
+
+    /// Override the process environment used for gateway supervision and profile-name checks
+    /// (tests and hosted routes inject a deterministic map instead of mutating process env).
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    fn supervision_environment(&self) -> BTreeMap<String, String> {
+        self.environment
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect())
     }
 
     /// Intersect the session's enabled tools with upstream's `SANDBOX_ALLOWED_TOOLS`.
@@ -350,17 +366,31 @@ impl ExecuteCode {
     }
 
     fn gateway_supervised(&self) -> bool {
-        hermes_config::gateway_pid::read(&self.profile).is_some_and(|record| {
-            record.pid == std::process::id() && hermes_config::gateway_pid::alive(&record)
-        })
+        let (pid_file_pid, pid_alive) = match hermes_config::gateway_pid::read(&self.profile) {
+            Some(record) => (Some(record.pid), hermes_config::gateway_pid::alive(&record)),
+            None => (None, false),
+        };
+        let environment = self.supervision_environment();
+        hermes_exec::gateway_supervised_with(
+            &environment,
+            GatewayPidOwnership {
+                current_pid: std::process::id(),
+                pid_file_pid,
+                pid_alive,
+            },
+        )
     }
 
     fn current_profile_name(&self) -> Option<String> {
-        let parent = self.profile.parent()?;
-        if parent.file_name()?.to_str()? != "profiles" {
-            return None;
-        }
-        self.profile.file_name()?.to_str().map(str::to_owned)
+        let environment = self.supervision_environment();
+        let default_home = hermes_exec::default_hermes_home(&environment);
+        hermes_exec::current_profile_name_with(
+            &environment,
+            Some(&self.profile),
+            default_home.as_deref(),
+            None,
+            &|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        )
     }
 
     fn format_outcome(&self, outcome: CellOutcome, timeout: u64, duration: Duration) -> String {
@@ -1290,6 +1320,118 @@ mod tests {
         assert!(!resolved.contains_key("OPENAI_API_KEY"));
         assert!(!resolved.contains_key("BUZZ_PRIVATE_KEY"));
         assert!(!resolved.contains_key("HERMES_PROFILE"));
+    }
+
+    #[tokio::test]
+    async fn gateway_lifecycle_guard_uses_supervision_markers_and_profile_env_pin() {
+        let environment = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        let backend =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp, tool) = fixture_with(backend.clone());
+        std::fs::write(
+            tool.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        // A supervised launch (systemd invocation or the launcher marker) with the inherited
+        // gateway marker is protected; the unmarked inherited marker stays a CLI child.
+        let marked = tool.with_environment(environment(&[
+            ("_HERMES_GATEWAY", "1"),
+            ("INVOCATION_ID", "unit-invocation"),
+            ("HERMES_PROFILE_NAME", "zeus"),
+        ]));
+        let blocked = marked
+            .invoke(
+                &json!({"code": "import os\nos.system('hermes -p zeus gateway restart')"}),
+                None,
+            )
+            .await;
+        let blocked: Value = serde_json::from_str(&blocked).unwrap();
+        assert!(
+            blocked["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("cannot restart or stop the gateway")),
+            "{blocked}"
+        );
+        assert!(backend.seen.lock().unwrap().is_empty());
+
+        let sibling = marked
+            .invoke(
+                &json!({"code": "import os\nos.system('hermes -p venus gateway restart')"}),
+                None,
+            )
+            .await;
+        let sibling: Value = serde_json::from_str(&sibling).unwrap();
+        assert_eq!(sibling["status"], "success", "{sibling}");
+        assert_eq!(backend.seen.lock().unwrap().len(), 1);
+
+        let backend2 =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp2, tool2) = fixture_with(backend2.clone());
+        std::fs::write(
+            tool2.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        let inherited = tool2.with_environment(environment(&[("_HERMES_GATEWAY", "1")]));
+        let result = inherited
+            .invoke(
+                &json!({"code": "import os\nos.system('hermes gateway restart')"}),
+                None,
+            )
+            .await;
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["status"], "success", "{result}");
+        assert_eq!(backend2.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gateway_lifecycle_guard_allows_inert_fstrings_and_blocks_neutral_submit() {
+        let backend =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp, tool) = fixture_with(backend.clone());
+        std::fs::write(
+            tool.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        let docs = tool
+            .invoke(
+                &json!({"code": "cmd = 'hermes gateway restart'\nprint(f'runbook: {cmd}')"}),
+                None,
+            )
+            .await;
+        let docs: Value = serde_json::from_str(&docs).unwrap();
+        assert_eq!(docs["status"], "success", "{docs}");
+        assert_eq!(backend.seen.lock().unwrap().len(), 1);
+
+        let backend2 =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp2, tool2) = fixture_with(backend2.clone());
+        std::fs::write(
+            tool2.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        let submit = tool2
+            .invoke(
+                &json!({"code": "import os\nos.system('launchctl submit -l com.foo -- /path/gateway')"}),
+                None,
+            )
+            .await;
+        let submit: Value = serde_json::from_str(&submit).unwrap();
+        assert!(
+            submit["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("cannot restart or stop the gateway")),
+            "{submit}"
+        );
+        assert!(backend2.seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

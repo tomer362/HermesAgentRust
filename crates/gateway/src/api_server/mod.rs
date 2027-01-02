@@ -2327,7 +2327,8 @@ async fn prepare_gateway_turn_with_surfaces(
     .with_request_trace(prompt_cache_trace)
     .with_native_options(&config.native)
     .with_default_headers(&config.default_headers)?
-    .with_session_scope(Some(&session_id));
+    .with_session_scope(Some(&session_id))
+    .with_profile_rejected_thinking(profile_root);
     let model = match &custom {
         Some(route) => providers::finish(model, route)?,
         None => model,

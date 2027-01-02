@@ -2406,11 +2406,13 @@ async fn rewind_after_rollback(
     let mut sqlite = hermes_sqlite::SqliteSession::open(profile_root.to_path_buf(), id, true)
         .await
         .ok()?;
-    sqlite
+    let result = sqlite
         .rewind_user_turns(1)
         .await
         .ok()
-        .map(|rewound| rewound.removed.len())
+        .map(|rewound| rewound.removed.len());
+    drop(sqlite);
+    result
 }
 
 #[cfg(test)]

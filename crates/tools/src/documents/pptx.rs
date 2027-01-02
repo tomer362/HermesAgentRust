@@ -5,6 +5,12 @@ use super::{Element, ExtractionError, Node, ZipArchive, extraction_error, parse_
 
 const MAX_SLIDES: usize = 1_000;
 
+pub(super) struct PptxExtraction {
+    pub text: String,
+    pub slides: usize,
+    pub truncated: bool,
+}
+
 fn slide_number(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("ppt/slides/slide")?;
     let digits = rest.strip_suffix(".xml")?;
@@ -59,7 +65,7 @@ fn collect_paragraphs<'a>(element: &'a Element, out: &mut Vec<&'a Element>) {
     }
 }
 
-pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
+pub(super) fn extract(data: &[u8]) -> Result<PptxExtraction, ExtractionError> {
     let archive = ZipArchive::open(data, "PPTX")?;
     let mut slides: Vec<(usize, String)> = archive
         .entries
@@ -72,6 +78,7 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
     }
     let mut out = Vec::new();
     let mut extracted = 0usize;
+    let truncated = slides.len() > MAX_SLIDES;
     for (number, name) in slides.into_iter().take(MAX_SLIDES) {
         let xml = archive.read(&name, "PPTX")?;
         let text = slide_text(&xml)?;
@@ -90,6 +97,13 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
         out.pop();
     }
     let mut text = out.join("\n");
+    if truncated {
+        text.push_str("\n\n… [PPTX extraction truncated at the bounded slide limit]");
+    }
     text.push('\n');
-    Ok(text)
+    Ok(PptxExtraction {
+        text,
+        slides: extracted,
+        truncated,
+    })
 }

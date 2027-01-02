@@ -45,6 +45,7 @@ pub mod llm;
 pub mod manifest;
 pub mod media_bridge;
 pub mod pm;
+pub mod pm_receipt;
 pub mod portable;
 mod process;
 pub mod runtime;
@@ -76,15 +77,20 @@ pub use manifest::{
     running_hermes_version, validate_plugin_dir, version_satisfies, version_spec_valid,
 };
 pub use pm::{
-    PmAction, PmAdmission, PmCommand, PmCommandOutput, PmError, PmLock, PmLockOwner, PmOptions,
-    PmOutcome, PmOwnerState, PmPlan, PmPlanStep, PmRunner, PmState, ProcessPmRunner,
-    PythonDeclaration, RequirementPolicy, admit_plugin, admit_plugin_dir, admit_requirements,
-    build_pm_env, install_plugin_dependencies, install_requirements, list_pm_owners,
-    normalized_requirement_name, plan_plugin_install, plan_plugin_verify, plan_requirements,
-    pm_cache_dir, pm_environment_dir, pm_lock_path, pm_root, pm_state_path, pm_venv_python,
-    read_pm_lock, read_python_declaration, remove_requirements, requirement_set_hash,
-    update_plugin_dependencies, update_requirements, validate_requirement_spec,
-    verify_plugin_dependencies, verify_requirements_only,
+    PmAction, PmAdmission, PmCommand, PmCommandOutput, PmDoctorFinding, PmDoctorReport, PmError,
+    PmGcReport, PmLock, PmLockOwner, PmOptions, PmOutcome, PmOwnerState, PmPlan, PmPlanStep,
+    PmRunner, PmState, ProcessPmRunner, PythonDeclaration, RequirementPolicy, admit_plugin,
+    admit_plugin_dir, admit_requirements, build_pm_env, doctor_pm, gc_pm, install_node_sidecar,
+    install_plugin_dependencies, install_requirements, list_pm_owners, node_sidecar_present,
+    normalized_requirement_name, plan_node_sidecar, plan_plugin_install, plan_plugin_verify,
+    plan_requirements, pm_cache_dir, pm_environment_dir, pm_lock_path, pm_root, pm_state_path,
+    pm_venv_python, read_pm_lock, read_python_declaration, remove_requirements,
+    requirement_set_hash, update_plugin_dependencies, update_requirements,
+    validate_requirement_spec, verify_plugin_dependencies, verify_requirements_only,
+};
+pub use pm_receipt::{
+    PM_RECEIPT_KEEP, PmReceipt, PmReceiptStep, PmReceiptWarning, latest_pm_receipt,
+    pm_receipts_dir, write_pm_receipt,
 };
 pub use portable::{
     MCP_SCHEMA_V1, PLUGIN_SCHEMA_V1, PortableMcpServer, PortablePackage, PortableSkill,

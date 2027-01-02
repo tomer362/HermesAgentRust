@@ -2543,6 +2543,9 @@ enum PluginsAction {
         /// Answer Python dependency consent yourself (prepares declared Python deps through the bounded PM).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
+        /// Answer Node sidecar consent yourself (runs npm ci/install in the plugin's own node_modules).
+        #[arg(long, conflicts_with = "no_deps")]
+        yes_node: bool,
         /// Enable the plugin after install.
         #[arg(long, conflicts_with = "no_enable")]
         enable: bool,
@@ -3546,7 +3549,8 @@ async fn run() -> Result<()> {
                     })?
                     .with_native_options(&config.native)
                     .with_default_headers(&config.default_headers)?
-                    .with_session_scope(Some(id.as_str()));
+                    .with_session_scope(Some(id.as_str()))
+                    .with_profile_rejected_thinking(&root);
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
@@ -5364,6 +5368,7 @@ async fn run() -> Result<()> {
                     allow_removed,
                     no_deps,
                     yes_deps,
+                    yes_node,
                     enable,
                     no_enable,
                 } => plugins_cmd::install(
@@ -5381,6 +5386,7 @@ async fn run() -> Result<()> {
                     },
                     no_deps,
                     yes_deps,
+                    yes_node,
                 )?,
                 PluginsAction::Update {
                     name,

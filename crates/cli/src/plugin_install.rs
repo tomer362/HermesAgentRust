@@ -36,6 +36,7 @@ pub(crate) struct InstallOptions<'a> {
     pub enable: Option<bool>,
     pub no_deps: bool,
     pub yes_deps: bool,
+    pub yes_node: bool,
     pub quiet: bool,
     pub catalog_hint: Option<&'a str>,
 }
@@ -595,7 +596,7 @@ fn print_outcome(
         }
         return Ok(());
     }
-    if !enable_now && !options.yes_deps {
+    if !enable_now && !options.yes_deps && !options.yes_node {
         if !quiet {
             println!(
                 "Plugin installed but not enabled. Run `hermes plugins enable {}` to activate.",
@@ -609,6 +610,7 @@ fn print_outcome(
         &outcome.name,
         &outcome.target,
         options.yes_deps,
+        options.yes_node,
         is_tty(),
     )?;
     match gate {
@@ -982,6 +984,7 @@ pub(crate) fn install_pack_entry(
         enable: Some(false),
         no_deps: true,
         yes_deps: false,
+        yes_node: false,
         quiet: true,
         catalog_hint,
     };

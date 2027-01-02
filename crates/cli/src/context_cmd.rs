@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 
 use hermes_contracts::Message;
 use hermes_runtime::reliability::context::{
-    self, ContextInputs, compute_context_breakdown, render_category_lines, render_grid,
-    render_summary_line,
+    self, ContextFileSource, ContextInputs, compute_context_breakdown, render_category_lines,
+    render_context_file_lines, render_grid, render_summary_line,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 fn bytes_to_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
@@ -42,7 +42,7 @@ fn skill_rows(skills: &str, root: &std::path::Path) -> Vec<SkillRow> {
     if skills.is_empty() {
         return rows;
     }
-    let tool = hermes_tools::skills_tool::SkillsTool::new(root);
+    let sizes = hermes_tools::skills_list::skill_md_sizes(root);
     for line in skills.lines() {
         if let Some((_, names)) = line
             .trim_start()
@@ -69,7 +69,9 @@ fn skill_rows(skills: &str, root: &std::path::Path) -> Vec<SkillRow> {
                 rows.push(SkillRow {
                     name: (*name).to_owned(),
                     index_tokens: bytes_to_tokens(index_bytes),
-                    skill_md_tokens: skill_md_tokens(&tool, name),
+                    skill_md_tokens: sizes
+                        .get(*name)
+                        .map(|bytes| bytes_to_tokens(*bytes as usize)),
                 });
             }
             continue;
@@ -81,7 +83,9 @@ fn skill_rows(skills: &str, root: &std::path::Path) -> Vec<SkillRow> {
                 rows.push(SkillRow {
                     name: name.to_owned(),
                     index_tokens: bytes_to_tokens(line.len()),
-                    skill_md_tokens: skill_md_tokens(&tool, name),
+                    skill_md_tokens: sizes
+                        .get(name)
+                        .map(|bytes| bytes_to_tokens(*bytes as usize)),
                 });
             }
         }
@@ -93,19 +97,6 @@ fn skill_rows(skills: &str, root: &std::path::Path) -> Vec<SkillRow> {
             .then_with(|| a.name.cmp(&b.name))
     });
     rows
-}
-
-fn skill_md_tokens(tool: &hermes_tools::skills_tool::SkillsTool, name: &str) -> Option<u64> {
-    let output = tool.view(&json!({"name": name}));
-    let value: Value = serde_json::from_str(&output).ok()?;
-    if value.get("success").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let dir = value.get("skill_dir")?.as_str()?;
-    let size = std::fs::metadata(std::path::Path::new(dir).join("SKILL.md"))
-        .ok()?
-        .len() as usize;
-    Some(bytes_to_tokens(size))
 }
 
 fn toolset_rows(definitions: &[Value]) -> Vec<ToolsetRow> {
@@ -150,6 +141,7 @@ pub fn render(
     expanded: bool,
     profile_root: &std::path::Path,
     prompt_cache: Option<&Value>,
+    context_files: &[ContextFileSource],
     now: f64,
 ) -> Vec<String> {
     let skills = context::skills_block(prompt);
@@ -233,11 +225,18 @@ pub fn render(
         lines.push(String::new());
         lines.push("  Use /context all for per-skill and per-toolset costs.".to_owned());
     }
+    let file_lines = render_context_file_lines(context_files);
+    if !file_lines.is_empty() {
+        lines.push(String::new());
+        lines.extend(file_lines.into_iter().map(|line| format!("  {line}")));
+    }
     lines
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -260,6 +259,7 @@ mod tests {
             false,
             std::path::Path::new("."),
             Some(&cache),
+            &[],
             now,
         );
         let summary = lines
@@ -282,8 +282,62 @@ mod tests {
             false,
             std::path::Path::new("."),
             None,
+            &[],
             now,
         );
         assert!(none.iter().all(|line| !line.contains("Prompt cache:")));
+    }
+
+    #[test]
+    fn expanded_skill_rows_use_scanned_skill_md_sizes_and_context_files_render() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let skill_dir = root.join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let body = "Use the demo workflow.\n".repeat(40);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: demo\ndescription: Demo\n---\n{body}"),
+        )
+        .unwrap();
+        let skills = "<available_skills>\n- demo: Demo\n</available_skills>";
+        let rows = skill_rows(skills, root);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "demo");
+        assert_eq!(
+            rows[0].skill_md_tokens,
+            Some(bytes_to_tokens(
+                std::fs::metadata(skill_dir.join("SKILL.md")).unwrap().len() as usize
+            ))
+        );
+
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "project rules\n").unwrap();
+        let sources = context::list_context_file_sources(
+            Some(&workspace),
+            Some(root),
+            Some(100_000),
+            true,
+            false,
+        );
+        let lines = render(
+            Some("model"),
+            skills,
+            None,
+            &[],
+            &[],
+            100_000,
+            true,
+            root,
+            None,
+            &sources,
+            0.0,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("SKILL.md ~"), "{text}");
+        assert!(!text.contains("SKILL.md       n/a"), "{text}");
+        assert!(text.contains("  Context files"), "{text}");
+        assert!(text.contains("AGENTS.md"), "{text}");
     }
 }

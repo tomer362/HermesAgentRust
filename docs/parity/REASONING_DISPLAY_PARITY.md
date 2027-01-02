@@ -147,6 +147,29 @@ preserved.
   failures that are transport timeouts on a known reasoning model append the
   guidance to the error.
 
+### Durable rejected-thinking suppression, beta recovery and Responses commentary
+
+- `crates/providers/src/model/rejected_thinking.rs` adds the session-scoped
+  `RejectedThinkingStore` trait plus `ProfileRejectedThinkingStore`: fingerprints are persisted as
+  sorted strings under `session_metadata.model_config._anthropic_rejected_thinking` using the
+  existing sqlite `session_model_config` / `merge_session_model_config` helpers (missing rows are
+  no-ops, persistence failures stay silent). `Messages` loads persisted fingerprints lazily once
+  per session (`set_session_scope`), clears stale in-memory state when the session changes, and
+  saves newly rejected fingerprints on a signature 400. CLI chat/one-shot/interactive, gateway
+  API-server chat/Responses and the RPC profile backend attach the profile store via
+  `ChatModel::with_profile_rejected_thinking`; canonical history is still never mutated.
+- Anthropic beta recovery: a 400 whose error names the long-context beta as not yet available on an
+  OAuth request marks the client to omit `context-1m-2025-08-07` and retries once; fast-mode
+  requests on non-third-party Anthropic endpoints add `fast-mode-2026-02-01`; a 429 with
+  `anthropic-fast-{input,output}-tokens-limit: 0` on a `speed: "fast"` request marks fast mode
+  unavailable for that client, removes `speed`, and retries once at standard speed.
+- Responses `phase=commentary` / `analysis` message items now route to the reasoning channel in
+  both buffered and streamed replies (streamed deltas are matched by `item_id`/`output_index`
+  phase; final-answer text stays clean), while the exact message item keeps its phase in the
+  persisted carrier for replay. `contracts::reasoning::reasoning_text` reads commentary/analysis
+  message items (and storage redaction masks their text); `display.show_commentary` is parsed
+  tolerantly (default true) alongside the reasoning display fields.
+
 ## Tests
 
 - Extended `crates/runtime/tests/reliability.rs`: injected reasoning redactor masks unsigned
@@ -177,6 +200,13 @@ preserved.
   `config.get/set reasoning` display round trip and suppression on later turns.
 - Extended `crates/cli/tests/anthropic_thinking.rs`: common/fine-grained beta
   expectations and rejected-signature strip/retry through a tool loop.
+- Unit tests in `contracts::reasoning` (commentary carrier read/redaction),
+  `config::display` (`show_commentary` default/parse),
+  `providers::model::rejected_thinking` (sqlite round trip/missing row),
+  `providers::model::anthropic` (fast beta, fast-429 probe/context-1m drop helpers),
+  `providers::model::responses` (buffered and streamed commentary routing through loopback),
+  and CLI `anthropic_thinking` (rejected fingerprints persisted to the session and stripped on a
+  resumed process without a second 400; OAuth context-1m beta dropped and retried).
 - Unit tests in `contracts::reasoning`, `config::display`,
   `providers::model::reasoning_stream`, `providers::model::bedrock` (replay
   policies, request controls, redaction retry, issue parsing),
@@ -190,22 +220,26 @@ preserved.
 
 ## Parity notes and gaps
 
-- Rejected Anthropic thinking suppression is in-memory on the Messages client;
-  upstream also persists fingerprint sets in session `model_config` across
-  process restarts and carries them onto compression children. Canonical
-  history is never mutated.
-- Context-1m beta drop-after-rejection and fast-mode beta are not ported;
-  Bedrock's AnthropicBedrock header path (`context-1m` header on the SDK-style
-  client) is not relevant to the direct Converse REST adapter, which sends the
-  Converse `additionalModelRequestFields` controls instead.
+- Rejected Anthropic thinking suppression now persists in session `model_config` and is wired on
+  CLI, gateway API-server and RPC profile turns; carrying fingerprints onto compression children
+  and background-review model routes is not wired yet. Canonical history is never mutated.
+- Context-1m drop-after-rejection and fast-mode beta are ported for the direct Messages REST
+  client; Bedrock's AnthropicBedrock header path (`context-1m` header on the SDK-style client) is
+  not relevant to the direct Converse REST adapter, which sends the Converse
+  `additionalModelRequestFields` controls instead.
+- Fast-mode bounded `auto`/`cold` windows and other non-Anthropic tiers are unchanged; the
+  unprovisioned-429 recovery stops `speed` for the lifetime of that model client (there is no
+  cross-client unavailable-model set).
 - Bedrock reasoning replay reconstructs reasoning ahead of text/toolUse from the
   persisted carrier; the live-only exact `bedrock_content_blocks` sidecar and
   prompt-cache `cachePoint` self-heal remain unported. Streamed Bedrock
   redacted-rejection retry (after a 200 stream exception) is not retried.
-- Responses streamed reasoning creates one reasoning output item per burst;
-  commentary/`show_commentary` fallback routing and non-streaming Responses
-  reasoning item replay into provider inputs are unchanged (provider inputs
-  still skip reasoning items).
+- Responses streamed reasoning creates one reasoning output item per burst; commentary/analysis
+  phase message items now route to the reasoning channel rather than the final answer (the
+  fallback when no interim-commentary callback is available). Gateway/CLI surfaces do not yet
+  deliver `show_commentary=true` commentary as a separate interim assistant message; it displays
+  on the reasoning channel gated by `display.show_reasoning`. Non-streaming encrypted reasoning
+  item replay into provider inputs is unchanged (summary-only items still skip replay).
 - Storage-boundary redaction is wired at the turn-loop commit boundary for
   hosts using the shared runtime policy; signed/opaque carrier bytes stay
   byte-exact. A row already persisted raw before this change is only redacted
@@ -223,6 +257,7 @@ preserved.
 Added:
 
 - `crates/config/src/display.rs`
+- `crates/providers/src/model/rejected_thinking.rs`
 - `crates/contracts/src/reasoning.rs`
 - `crates/providers/src/model/reasoning_stream.rs`
 - `crates/runtime/src/reasoning_timeout.rs`

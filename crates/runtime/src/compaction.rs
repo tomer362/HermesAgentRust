@@ -41,7 +41,7 @@ pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
 pub use memory::{CHECKPOINT_REMEDIATION, checkpoint_unavailable, direct_messages, raw_messages};
 pub use prefixes::HISTORICAL_SUMMARY_PREFIXES;
-pub use scaffold::typed_user_text;
+pub use scaffold::{SKILL_EXCERPT_JOINT, describe_skill_invocation, typed_user_text};
 pub use strategy::TailMode;
 
 pub const HISTORICAL_TASK_HEADING: &str = "## Historical Task Snapshot";

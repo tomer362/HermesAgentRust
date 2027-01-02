@@ -49,16 +49,20 @@ pub mod lifecycle;
 pub mod process;
 pub mod remote;
 pub mod runner;
+pub mod supervision;
 
 pub use env::{
-    ChildEnvPolicy, HERMES_CHILD_ALLOWED, SAFE_ENV_PREFIXES, SECRET_SUBSTRINGS,
-    WINDOWS_ESSENTIAL_ENV_VARS, filter_env_passthrough, is_provider_credential, is_secret_env_name,
-    scrub_child_env, scrub_child_env_with_policy,
+    ChildEnvPolicy, HERMES_CHILD_ALLOWED, PreparedPythonPath, PythonPathConfig, PythonPathSettings,
+    SAFE_ENV_PREFIXES, SECRET_SUBSTRINGS, WINDOWS_ESSENTIAL_ENV_VARS, filter_env_passthrough,
+    is_provider_credential, is_secret_env_name, prepare_child_pythonpath, scrub_child_env,
+    scrub_child_env_with_policy,
 };
 pub use lifecycle::{
-    HOST_INTERPRETER_KILL_REJECTION, contains_gateway_lifecycle_command,
-    contains_gateway_lifecycle_command_for, contains_host_interpreter_kill, is_inert_python,
-    lifecycle_guard_rejection, lifecycle_guard_rejection_for,
+    HOST_INTERPRETER_KILL_REJECTION, LifecycleScanLimits, ScriptRead,
+    contains_gateway_lifecycle_command, contains_gateway_lifecycle_command_for,
+    contains_gateway_lifecycle_command_or_referenced_script, contains_host_interpreter_kill,
+    contains_launchctl_submit_command, is_inert_python, lifecycle_guard_rejection,
+    lifecycle_guard_rejection_for, read_script_from_fs, scan_gateway_lifecycle_with_reader,
 };
 pub use process::{
     PARENT_WATCHDOG_ENV, ProcessTree, SystemProcessTree, TreeSignal, parent_watchdog_env,
@@ -69,8 +73,15 @@ pub use runner::{
     RUNNER_CELL_SOURCE, RpcTransport, generate_hermes_tools_module,
     generate_hermes_tools_module_with_transport, kernel_runner_source, remote_kernel_runner_source,
 };
+pub use supervision::{
+    EXTERNAL_GATEWAY_SUPERVISOR_ENV, GATEWAY_ENV_MARKER, GatewayPidOwnership, GatewaySupervisor,
+    LAUNCHD_LABEL_ENV, LAUNCHD_XPC_ENV, S6_SUPERVISED_ENV, SUPERVISED_CHILD_ENV,
+    SYSTEMD_INVOCATION_ENV, current_profile_name_with, default_hermes_home,
+    detect_gateway_supervisor, gateway_supervised_with, is_gateway_supervisor_process,
+    is_supervised_gateway_launch, launchd_job_label, launchd_service_label,
+};
 
-use env::resolve_python;
+use env::{python_is_project_venv, resolve_python};
 
 /// Tools allowed inside the sandbox; intersected with the session's enabled tools.
 pub const SANDBOX_ALLOWED_TOOLS: &[&str] = &[
@@ -385,6 +396,7 @@ struct SpawnConfig<'a> {
     enabled_tools: &'a BTreeSet<String>,
     python: PathBuf,
     env_passthrough: &'a BTreeMap<String, String>,
+    python_path: &'a PythonPathSettings,
     process_tree: Arc<dyn ProcessTree>,
 }
 
@@ -441,20 +453,33 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
         "HERMES_KERNEL_SPILL_DIR".into(),
         staging_path.to_string_lossy().into_owned(),
     );
-    let mut pythonpath = vec![staging_path.to_path_buf()];
-    if let Some(existing) = child_env.get("PYTHONPATH")
-        && !existing.is_empty()
+    let is_windows = cfg!(windows);
+    let uses_hermes_environment = if config.python_path.running_python.is_none()
+        && config.python_path.running_prefix.is_none()
     {
-        pythonpath.extend(std::env::split_paths(existing));
-    }
-    child_env.insert(
-        "PYTHONPATH".into(),
-        pythonpath
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(if cfg!(windows) { ";" } else { ":" }),
-    );
+        Some(!python_is_project_venv(
+            &config.python,
+            &|name| std::env::var(name).ok(),
+            is_windows,
+        ))
+    } else {
+        None
+    };
+    let python_path_config = env::PythonPathConfig {
+        staging_dir: staging_path.to_path_buf(),
+        child_python: config.python.clone(),
+        running_python: config.python_path.running_python.clone(),
+        running_prefix: config.python_path.running_prefix.clone(),
+        hermes_root: config.python_path.hermes_root.clone(),
+        hermes_home: config.python_path.hermes_home.clone(),
+        hermes_site_packages: config.python_path.hermes_site_packages.clone(),
+        runtime_path: config.python_path.runtime_path.clone(),
+        existing_pythonpath: child_env.get("PYTHONPATH").cloned(),
+        is_windows,
+        uses_hermes_environment,
+    };
+    let prepared_python_path = prepare_child_pythonpath(&python_path_config);
+    child_env.insert("PYTHONPATH".into(), prepared_python_path.value);
 
     let cwd = match config.mode {
         ExecutionMode::Project => config.cwd.to_path_buf(),
@@ -878,6 +903,7 @@ fn now_millis() -> u64 {
 pub struct LocalPythonBackend {
     cwd: PathBuf,
     python_override: Option<PathBuf>,
+    python_path: PythonPathSettings,
     entries: Mutex<HashMap<KernelKey, RegistryEntry>>,
     process_tree: Arc<dyn ProcessTree>,
 }
@@ -887,6 +913,7 @@ impl LocalPythonBackend {
         Self {
             cwd: cwd.into(),
             python_override: None,
+            python_path: PythonPathSettings::from_process_env(),
             entries: Mutex::new(HashMap::new()),
             process_tree: shared_system_tree(),
         }
@@ -895,6 +922,12 @@ impl LocalPythonBackend {
     /// Pin the interpreter (tests use a fake or explicit python path).
     pub fn with_python(mut self, python: impl Into<PathBuf>) -> Self {
         self.python_override = Some(python.into());
+        self
+    }
+
+    /// Override the Hermes Python environment settings used to prepare child `PYTHONPATH`.
+    pub fn with_python_path_settings(mut self, python_path: PythonPathSettings) -> Self {
+        self.python_path = python_path;
         self
     }
 
@@ -1002,6 +1035,7 @@ impl LocalPythonBackend {
                 enabled_tools: request.sandbox_tools,
                 python,
                 env_passthrough: &request.env_passthrough,
+                python_path: &self.python_path,
                 process_tree: Arc::clone(&self.process_tree),
             };
             *slot = Some(spawn_kernel(context).await?);

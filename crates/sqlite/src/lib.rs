@@ -35,6 +35,7 @@ mod response_store;
 mod run_idempotency;
 mod session_dashboard;
 mod session_mirror;
+mod session_preview;
 mod session_projection;
 mod session_resources;
 mod session_search;
@@ -196,6 +197,7 @@ pub use session_mirror::{
     append_mirror_message, find_origin_session, find_session_for_origin,
     list_gateway_session_origins, session_mirror_messages,
 };
+pub use session_preview::shape_session_preview;
 pub use session_projection::{
     project_message_for_display, project_messages_for_display, timeline_prompt_preview,
 };
@@ -1315,19 +1317,39 @@ pub fn list_sessions(
     } else {
         ""
     };
-    let preview = if has_messages && message_columns.contains("payload") {
-        format!(
-            "(SELECT json_extract(payload, '$.content') FROM messages pm              WHERE pm.session_id = ids.session_id AND json_valid(payload)              AND json_extract(payload, '$.role') = 'user'              {preview_active}ORDER BY {preview_order} LIMIT 1)"
-        )
+    let preview_source = if has_messages && message_columns.contains("payload") {
+        Some((
+            "CAST(json_extract(pm.payload, '$.content') AS TEXT)",
+            "pm.session_id = ids.session_id AND json_valid(pm.payload) AND json_extract(pm.payload, '$.role') = 'user'",
+        ))
     } else if has_messages
         && message_columns.contains("role")
         && message_columns.contains("content")
     {
-        format!(
-            "(SELECT pm.content FROM messages pm WHERE pm.session_id = ids.session_id              AND pm.role = 'user' ORDER BY {preview_order} LIMIT 1)"
-        )
+        Some((
+            "CAST(pm.content AS TEXT)",
+            "pm.session_id = ids.session_id AND pm.role = 'user'",
+        ))
     } else {
-        "NULL".to_owned()
+        None
+    };
+    let preview = match preview_source {
+        Some((source, filter)) => {
+            // Scaffolded rows carry the whole skill body; upstream's `_PREVIEW_RAW_SELECT`
+            // hands shape_session_preview a head + tail excerpt around SKILL_EXCERPT_JOINT so
+            // the typed instruction at the tail survives the bounded read.
+            let flat = format!("replace(replace({source}, char(10), ' '), char(13), ' ')");
+            let scaffolded = format!(
+                "({source} LIKE '[IMPORTANT: The user has invoked the %' OR {source} LIKE '[IMPORTANT: The \"%')"
+            );
+            let excerpt = format!(
+                "CASE WHEN {scaffolded} AND length({source}) > 800 THEN substr({flat}, 1, 400) || char(30) || substr({flat}, -400) ELSE {source} END"
+            );
+            format!(
+                "(SELECT {excerpt} FROM messages pm WHERE {filter} {preview_active}ORDER BY {preview_order} LIMIT 1)"
+            )
+        }
+        None => "NULL".to_owned(),
     };
     let message_stats = if has_messages {
         let timestamp = if message_columns.contains("timestamp") {
@@ -1482,6 +1504,15 @@ pub fn list_sessions(
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|mut entry| {
+                    entry.preview = entry.preview.as_deref().map(shape_session_preview);
+                    entry
+                })
+                .collect()
+        })
         .map_err(AdapterError::from)
 }
 

@@ -291,6 +291,41 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   the static isolation `Runs in:` status (`plugin host` / `refused (plugins.isolation: host)` /
   `Hermes process` plus the audit summary).
 
+### Host/hook/PM depth slice 5
+
+- **Native turn-loop hook fire-sites** (`crates/runtime/src/native_hooks.rs`): the `run_turn` loop
+  now fires `pre_api_request` / `post_api_request` around each successful provider attempt
+  (`pre_api_request` before `Model::reply`, response shape/finish reason/usage/duration after it)
+  and `api_request_error` on a failed attempt, with route (`model`/`provider`/`base_url`) and
+  session/platform metadata and bounded error text. Approval decisions in `execute_tools` fire
+  observer-only `pre_approval_request` / `post_approval_response` with tool/description/pattern
+  key, surface and outcome (`ToolDispatcher::approval_hook_details` / `approval_hook_surface`
+  expose the native description in `Tools`). After `verification_stop_nudge` declines, the stop
+  gate fires `pre_verify` with `session_id`/`platform`/`model`/`coding`/`attempt`/
+  `final_response`/`changed_paths` (from `ToolDispatcher::turn_changed_paths` and
+  `verify_coding_context`) and continues the turn on a `continue`/`block` directive bounded by
+  `agent.max_verify_nudges` (`ToolDispatcher::max_verify_nudges`). Committed automatic and
+  micro compactions fire `post_compaction` with kind/reason/before-after tokens/messages removed.
+  `PluginHost::pre_verify_continue_message` shares the runtime directive parser. Payloads are
+  JSON-safe and bounded; hook failures remain isolated by the host/shell-hook layers.
+- **PM receipts, doctor/gc, plugin package installs and Node sidecar** (`pm.rs`,
+  `pm_receipt.rs`, `pm_cmd.rs`, `plugin_pm.rs`): every executed PM plan (install/update/remove/
+  verify, including gate refusals) writes a schema-1 sync receipt to
+  `<profile>/logs/update_receipts/` (`latest.json` plus rotated `pm_*.json`, keep 20) with steps,
+  outcome/exit code, warnings and refusal detail. `hermes pm status` prints the latest receipt;
+  `hermes pm doctor [--json]` reports state/lock parse errors, owner hash mismatches, lock/state
+  drift, invalid requirements, interpreter availability, environment path mismatches and stale
+  temp files without mutating state; `hermes pm gc --yes [--json]` removes stale PM/receipt
+  atomic-write temp files. Authored `pyproject.toml` plugin packages (`pyproject_installs`) now
+  add a deterministic `install_plugin_package` step (`pip install --no-deps <plugin dir>` after
+  requirements, before verification) and no longer count as a dependency-free no-op in install/
+  update/doctor consent gates; package-only plugins require consent and install offline when
+  `--offline` is set. Plugin `package.json` sidecars run `npm ci` when a regular
+  `package-lock.json` exists (otherwise `npm install --no-audit --no-fund`) in the plugin's own
+  directory with the scrubbed PM environment plus isolated `NPM_CONFIG_CACHE`; consent is a
+  separate `plugins install --yes-node` question (interactive TTY prompt otherwise), failures
+  warn and never block the Python path, and `HERMES_PM_NPM` injects the npm executable for tests.
+
 ## Port-specific policy extensions
 
 - `plugins.entries.<key>.allowed_tools` (list): when present, only listed plugin tools register;
@@ -352,7 +387,11 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   (`PluginHost::unload_plugin`), while live class/ABC adaptation of provider proxies remains
   bounded to worker-side descriptors.
 - **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
-  pre/post LLM-turn and session hooks through `TurnHooks`, and CLI/gateway/RPC/ACP turns load
+  pre/post LLM-turn and session hooks through `TurnHooks`, plus `pre_api_request`/
+  `post_api_request`/`api_request_error` around each turn provider attempt, observer-only
+  `pre_approval_request`/`post_approval_response` around native approval decisions, `post_compaction`
+  on committed auto/micro compaction, and the `pre_verify` stop-gate loop after verify-on-stop
+  (bounded by `agent.max_verify_nudges` and changed paths). CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging
   lifecycle hooks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_command`,
   `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`), RPC lifecycle hooks
@@ -360,13 +399,16 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `agent_loop_stopped`) and ACP lifecycle hooks (`on_session_open` on
   new/load/resume/fork, `pre_command` for local slash commands, `on_session_finalize` on
   disconnect) are wired. `transform_llm_output` and `transform_terminal_output` are wired to the
-  native turn loop/dispatcher, `pre_verify` has the host continue-message helper, and
-  `pre_auxiliary_call`/`post_auxiliary_call` reach the hook chain through the auxiliary observer
-  bridge in CLI interactive and RPC clients. Remaining hooks such as API-request, streaming,
-  gateway platform-event, approval, kanban and cron events are not wired to native call sites
-  (host dispatch can be called directly), and the native `run_turn` loop has no verify-on-stop
-  loop calling `pre_verify`. Gateway API server turns load the runtime per turn while the
-  messaging runner shares one lazily; shell hooks now re-sync config/allowlist on a 30-second
+  native turn loop/dispatcher, and `pre_auxiliary_call`/`post_auxiliary_call` reach the hook chain
+  through the auxiliary observer bridge in CLI interactive and RPC clients. Remaining hooks such
+  as streaming (`on_stream_start`/`on_stream_delta`/`on_stream_end`/`on_interim_message`),
+  gateway platform-event (`gateway_platform_event`), approval transport/human-input/session-prompt
+  variants, kanban task/worker/dispatch-tick events, cron events, `on_room_member_activity`,
+  `pre_transcription`, `subagent_start`/`subagent_stop` and
+  `transform_api_error_classification` are not wired to native call sites (host dispatch can be
+  called directly), and API-request hooks cover native turn attempts rather than auxiliary calls
+  (which use `pre/post_auxiliary_call`). Gateway API server turns load the runtime per turn while
+  the messaging runner shares one lazily; shell hooks re-sync config/allowlist on a 30-second
   cadence and `--accept-hooks` consent is persisted to the allowlist (the gateway itself has no
   periodic housekeeping loop calling `invoke`, so sync happens lazily on the next hook
   invocation). Desktop is covered through the RPC `ProfileBackend` seam; there is no standalone
@@ -374,10 +416,12 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
   subset (declaration admission, plan/install/update/remove/list/admit/verify over
   `<profile>/pm/venv`, profile-local state + `lock.json` requirement hashes, offline/confirmation/
-  safe-env gates, pip-based commands) is implemented; upstream uv workspace members/generation
-  environments, core lock closure/`uv.lock` sync, plugin package installs from `pyproject.toml`,
-  Node sidecar `npm ci`, PyPI mirror/release-age policy, eviction/rollback generations and PM
-  receipts/doctor/gc/bundle remain gaps.
+  safe-env gates, pip-based commands, pyproject plugin package installs, PM sync receipts +
+  `pm status`/`doctor`/`gc`, and consent-gated Node sidecar `npm ci`/`npm install`) is
+  implemented; upstream uv workspace members/generation environments, core lock closure/`uv.lock`
+  sync, plugin package uninstall on remove/update, Node sidecar refresh on update,
+  PyPI mirror/release-age policy, eviction/rollback generations and PM bundle/env/repair/lock
+  commands remain gaps.
   Full upstream security scanner patterns, capability consent UI, auto-update gateway
   cadence/auto-apply ticks beyond the boot pass, full upstream scanner context heuristics, a
   default remote catalog URL remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`). The

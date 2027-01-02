@@ -8,7 +8,7 @@
 //! identity is scrubbed while preserving the inheritance fence marker, DB/board location and
 //! the upstream `HERMES_DELEGATED_CHILD_CONTEXT` marker.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -367,8 +367,68 @@ fn executable_file(path: &Path) -> bool {
 const PYTHON_VERSION_PROBE: &str = "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)";
 const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-static PYTHON_PROBE_CACHE: LazyLock<Mutex<HashMap<PathBuf, bool>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) const PROBE_CACHE_MAX: usize = 32;
+
+/// Bounded FIFO probe cache: success-only entries (transient spawn/timeout failures are retried
+/// next call) evicted oldest-first at [`PROBE_CACHE_MAX`], mirroring upstream `_PROBE_CACHE_MAX`.
+#[derive(Debug)]
+struct BoundedProbeCache<T> {
+    values: HashMap<PathBuf, T>,
+    order: VecDeque<PathBuf>,
+}
+
+impl<T> Default for BoundedProbeCache<T> {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone> BoundedProbeCache<T> {
+    fn get(&self, path: &Path) -> Option<T> {
+        self.values.get(path).cloned()
+    }
+
+    fn insert(&mut self, path: PathBuf, value: T) {
+        if !self.values.contains_key(&path) {
+            while self.values.len() >= PROBE_CACHE_MAX {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.values.remove(&oldest);
+            }
+            self.order.push_back(path.clone());
+        }
+        self.values.insert(path, value);
+    }
+}
+
+static PYTHON_PROBE_CACHE: LazyLock<Mutex<BoundedProbeCache<bool>>> =
+    LazyLock::new(|| Mutex::new(BoundedProbeCache::default()));
+static PYTHON_PREFIX_CACHE: LazyLock<Mutex<BoundedProbeCache<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BoundedProbeCache::default()));
+
+fn cached_probe<T: Clone>(
+    cache: &Mutex<BoundedProbeCache<T>>,
+    path: &Path,
+    probe: &dyn Fn(&Path) -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+    {
+        return Some(value);
+    }
+    let outcome = probe(path)?;
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf(), outcome.clone());
+    Some(outcome)
+}
 
 /// Run `python -c` with a bounded wait. `None` means the interpreter could not be
 /// spawned or timed out (transient; retried next call); `Some(false)` is a real
@@ -409,29 +469,369 @@ fn spawn_python_probe(path: &Path) -> Option<bool> {
     }
 }
 
-fn probe_cached_with(
-    cache: &Mutex<HashMap<PathBuf, bool>>,
-    path: &Path,
-    probe: &dyn Fn(&Path) -> Option<bool>,
-) -> Option<bool> {
-    if let Some(value) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-        .copied()
+const PYTHON_PREFIX_PROBE: &str = "import sys; print(sys.prefix)";
+
+/// Run `python -c "import sys; print(sys.prefix)"` with the same bounded wait as the version
+/// probe. `None` on spawn failure/timeout (not cached); a resolved `sys.prefix` otherwise.
+fn spawn_python_prefix_probe(path: &Path) -> Option<PathBuf> {
+    let mut command = std::process::Command::new(path);
+    command
+        .arg("-c")
+        .arg(PYTHON_PREFIX_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
     {
-        return Some(value);
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
     }
-    let outcome = probe(path)?;
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.to_path_buf(), outcome);
-    Some(outcome)
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + PYTHON_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&output.stdout);
+                let prefix = text.trim();
+                if prefix.is_empty() {
+                    return None;
+                }
+                let path = PathBuf::from(prefix);
+                return Some(std::fs::canonicalize(&path).unwrap_or(path));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn python_probe(path: &Path) -> Option<bool> {
-    probe_cached_with(&PYTHON_PROBE_CACHE, path, &spawn_python_probe)
+    cached_probe(&PYTHON_PROBE_CACHE, path, &spawn_python_probe)
+}
+
+fn python_environment_prefix_probe_with(
+    cache: &Mutex<BoundedProbeCache<PathBuf>>,
+    path: &Path,
+    probe: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    cached_probe(cache, path, probe)
+}
+
+fn python_environment_prefix_probe(path: &Path) -> Option<PathBuf> {
+    python_environment_prefix_probe_with(&PYTHON_PREFIX_CACHE, path, &spawn_python_prefix_probe)
+}
+
+/// Upstream `_same_path`: compare component spellings with host case semantics.
+pub(crate) fn same_path_with(left: &Path, right: &Path, is_windows: bool) -> bool {
+    let normalize = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|component| {
+                let text = component.as_os_str().to_string_lossy().into_owned();
+                if is_windows {
+                    text.to_ascii_lowercase()
+                } else {
+                    text
+                }
+            })
+            .collect()
+    };
+    normalize(left) == normalize(right)
+}
+
+fn resolve_path_with_os(path: &Path) -> Option<PathBuf> {
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Upstream `_uses_hermes_python_environment`: true when *child_python* is the running
+/// interpreter (path or resolved realpath) or reports the running `sys.prefix`.
+pub(crate) fn uses_hermes_python_environment_with(
+    child_python: &Path,
+    running_python: Option<&Path>,
+    running_prefix: Option<&Path>,
+    is_windows: bool,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+    prefix_probe: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    if let Some(running_python) = running_python {
+        if same_path_with(child_python, running_python, is_windows) {
+            return true;
+        }
+        if let (Some(child), Some(running)) = (resolve(child_python), resolve(running_python))
+            && same_path_with(&child, &running, is_windows)
+        {
+            return true;
+        }
+    }
+    if let Some(running_prefix) = running_prefix
+        && let Some(prefix) = prefix_probe(child_python)
+    {
+        let resolved_running =
+            resolve(running_prefix).unwrap_or_else(|| running_prefix.to_path_buf());
+        return same_path_with(&prefix, &resolved_running, is_windows);
+    }
+    false
+}
+
+/// Exact Hermes repo-root spellings emitted by launchers (upstream
+/// `_build_hermes_repo_root_aliases`): the resolved and lexical root plus profile-rehome and
+/// repo-junction spellings relative to the configured Hermes home.
+fn hermes_repo_root_aliases_with(
+    resolved_root: &Path,
+    lexical_root: &Path,
+    configured_home: Option<&Path>,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+    same_path: &dyn Fn(&Path, &Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![resolved_root.to_path_buf(), lexical_root.to_path_buf()];
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(home) = configured_home {
+        homes.push(home.to_path_buf());
+        if home
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("profiles")
+            && let Some(root) = home.parent().and_then(Path::parent)
+        {
+            homes.push(root.to_path_buf());
+        }
+    }
+    for home in homes {
+        let resolved_home = resolve(&home).unwrap_or_else(|| home.clone());
+        if let Ok(relative) = resolved_root.strip_prefix(&resolved_home)
+            && !relative.as_os_str().is_empty()
+        {
+            candidates.push(resolved_home.join(relative));
+        }
+        if let Some(name) = resolved_root.file_name() {
+            let candidate = home.join(name);
+            if resolve(&candidate).is_some_and(|target| same_path(&target, resolved_root)) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    let mut aliases: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !aliases
+            .iter()
+            .any(|existing| same_path(existing, &candidate))
+        {
+            aliases.push(candidate);
+        }
+    }
+    aliases
+}
+
+/// Host-supplied Hermes Python environment settings used to prepare child `PYTHONPATH`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PythonPathSettings {
+    /// The interpreter Hermes itself runs on (`sys.executable` analogue), when known.
+    pub running_python: Option<PathBuf>,
+    /// `sys.prefix` of the Hermes environment, probed through the child interpreter when set.
+    pub running_prefix: Option<PathBuf>,
+    /// Python repo root to expose to Hermes-environment children (`project_root_str`).
+    pub hermes_root: Option<PathBuf>,
+    /// Configured Hermes home, used for profile-rehome repo root aliases.
+    pub hermes_home: Option<PathBuf>,
+    /// Exact Hermes-owned site-packages entries stripped from inherited `PYTHONPATH`.
+    pub hermes_site_packages: Vec<PathBuf>,
+    /// Validated producer-owned runtime venv site-packages restored for Hermes's own interpreter.
+    pub runtime_path: Option<PathBuf>,
+}
+
+impl PythonPathSettings {
+    /// Default settings from the process environment and this checkout's location.
+    pub fn from_process_env() -> Self {
+        let var = |key: &str| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let hermes_root = var("HERMES_PROJECT_ROOT")
+            .or_else(|| var("HERMES_INSTALL_ROOT"))
+            .or_else(default_hermes_root);
+        Self {
+            running_python: None,
+            running_prefix: None,
+            hermes_root,
+            hermes_home: var("HERMES_HOME"),
+            hermes_site_packages: Vec::new(),
+            runtime_path: None,
+        }
+    }
+}
+
+fn default_hermes_root() -> Option<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
+}
+
+/// One `PYTHONPATH` preparation request (upstream `_build_child_env` lines 157-196).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonPathConfig {
+    pub staging_dir: PathBuf,
+    pub child_python: PathBuf,
+    pub running_python: Option<PathBuf>,
+    pub running_prefix: Option<PathBuf>,
+    pub hermes_root: Option<PathBuf>,
+    pub hermes_home: Option<PathBuf>,
+    pub hermes_site_packages: Vec<PathBuf>,
+    pub runtime_path: Option<PathBuf>,
+    pub existing_pythonpath: Option<String>,
+    pub is_windows: bool,
+    /// Explicit override; `None` probes/compares the child against the Hermes environment.
+    pub uses_hermes_environment: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedPythonPath {
+    pub value: String,
+    pub stripped_entries: Vec<String>,
+    pub included_hermes_root: bool,
+    pub uses_hermes_environment: bool,
+}
+
+fn path_separator(is_windows: bool) -> char {
+    if is_windows { ';' } else { ':' }
+}
+
+/// Prepare the child `PYTHONPATH`: strip Hermes-owned entries by exact path provenance, then
+/// prepend the staging dir, a validated runtime path, the Hermes repo root (only for children in
+/// Hermes's Python environment), and the remaining inherited entries in that order.
+pub(crate) fn prepare_child_pythonpath_with(
+    config: &PythonPathConfig,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+    prefix_probe: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> PreparedPythonPath {
+    let is_windows = config.is_windows;
+    let same_path = |left: &Path, right: &Path| same_path_with(left, right, is_windows);
+    let separator = path_separator(is_windows);
+    let resolved_root = config
+        .hermes_root
+        .as_deref()
+        .map(|root| (root, resolve(root).unwrap_or_else(|| root.to_path_buf())));
+    let mut owned: Vec<PathBuf> = Vec::new();
+    if let Some((lexical, resolved)) = resolved_root {
+        owned.extend(hermes_repo_root_aliases_with(
+            &resolved,
+            lexical,
+            config.hermes_home.as_deref(),
+            resolve,
+            &same_path,
+        ));
+    }
+    owned.extend(config.hermes_site_packages.iter().cloned());
+    let mut stripped_entries = Vec::new();
+    let mut kept_entries: Vec<String> = Vec::new();
+    if let Some(existing) = config.existing_pythonpath.as_deref()
+        && !existing.is_empty()
+    {
+        for entry in existing.split(separator) {
+            if !entry.is_empty()
+                && owned
+                    .iter()
+                    .any(|candidate| same_path(Path::new(entry), candidate))
+            {
+                stripped_entries.push(entry.to_owned());
+            } else {
+                kept_entries.push(entry.to_owned());
+            }
+        }
+    }
+    let uses_hermes_environment = config.uses_hermes_environment.unwrap_or_else(|| {
+        uses_hermes_python_environment_with(
+            &config.child_python,
+            config.running_python.as_deref(),
+            config.running_prefix.as_deref(),
+            is_windows,
+            resolve,
+            prefix_probe,
+        )
+    });
+    let mut parts: Vec<String> = vec![config.staging_dir.to_string_lossy().into_owned()];
+    if let Some(runtime_path) = &config.runtime_path {
+        parts.push(runtime_path.to_string_lossy().into_owned());
+    }
+    let included_hermes_root = uses_hermes_environment && config.hermes_root.is_some();
+    if included_hermes_root && let Some(root) = &config.hermes_root {
+        parts.push(root.to_string_lossy().into_owned());
+    }
+    let existing = kept_entries.join(&separator.to_string());
+    if !existing.is_empty() {
+        parts.push(existing);
+    }
+    PreparedPythonPath {
+        value: parts.join(&separator.to_string()),
+        stripped_entries,
+        included_hermes_root,
+        uses_hermes_environment,
+    }
+}
+
+/// OS-backed wrapper around [`prepare_child_pythonpath_with`].
+pub fn prepare_child_pythonpath(config: &PythonPathConfig) -> PreparedPythonPath {
+    prepare_child_pythonpath_with(
+        config,
+        &resolve_path_with_os,
+        &python_environment_prefix_probe,
+    )
+}
+
+/// Whether *python* lives inside an active project `VIRTUAL_ENV` / `CONDA_PREFIX`; such an
+/// external project interpreter must not inherit Hermes's repo root or site-packages.
+pub(crate) fn python_is_project_venv(
+    python: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    is_windows: bool,
+) -> bool {
+    ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().any(|variable| {
+        env(variable)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .is_some_and(|raw| {
+                let prefix: Vec<String> = Path::new(&raw)
+                    .components()
+                    .map(|component| {
+                        let text = component.as_os_str().to_string_lossy().into_owned();
+                        if is_windows {
+                            text.to_ascii_lowercase()
+                        } else {
+                            text
+                        }
+                    })
+                    .collect();
+                let child: Vec<String> = python
+                    .components()
+                    .take(prefix.len())
+                    .map(|component| {
+                        let text = component.as_os_str().to_string_lossy().into_owned();
+                        if is_windows {
+                            text.to_ascii_lowercase()
+                        } else {
+                            text
+                        }
+                    })
+                    .collect();
+                !prefix.is_empty() && child == prefix
+            })
+    })
 }
 
 fn project_interpreter_with(
@@ -811,7 +1211,7 @@ mod tests {
     #[test]
     fn python_probe_retries_transient_failure_and_caches_real_verdicts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let cache = Mutex::new(HashMap::new());
+        let cache = Mutex::new(BoundedProbeCache::<bool>::default());
         let calls = AtomicUsize::new(0);
         let path = Path::new("/opt/venv/bin/python");
         let transient_then_usable = |_: &Path| {
@@ -821,16 +1221,13 @@ mod tests {
                 _ => Some(true),
             }
         };
+        assert_eq!(cached_probe(&cache, path, &transient_then_usable), None);
         assert_eq!(
-            probe_cached_with(&cache, path, &transient_then_usable),
-            None
-        );
-        assert_eq!(
-            probe_cached_with(&cache, path, &transient_then_usable),
+            cached_probe(&cache, path, &transient_then_usable),
             Some(true)
         );
         assert_eq!(
-            probe_cached_with(&cache, path, &transient_then_usable),
+            cached_probe(&cache, path, &transient_then_usable),
             Some(true)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -841,8 +1238,223 @@ mod tests {
             Some(false)
         };
         let other = Path::new("/usr/bin/python3");
-        assert_eq!(probe_cached_with(&cache, other, &old), Some(false));
-        assert_eq!(probe_cached_with(&cache, other, &old), Some(false));
+        assert_eq!(cached_probe(&cache, other, &old), Some(false));
+        assert_eq!(cached_probe(&cache, other, &old), Some(false));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn identity_resolve(path: &Path) -> Option<PathBuf> {
+        Some(path.to_path_buf())
+    }
+
+    fn pythonpath_config() -> PythonPathConfig {
+        PythonPathConfig {
+            staging_dir: PathBuf::from("/stage"),
+            child_python: PathBuf::from("/usr/bin/python3"),
+            running_python: None,
+            running_prefix: None,
+            hermes_root: Some(PathBuf::from("/repo")),
+            hermes_home: Some(PathBuf::from("/home/user/.hermes/profiles/work")),
+            hermes_site_packages: Vec::new(),
+            runtime_path: None,
+            existing_pythonpath: None,
+            is_windows: false,
+            uses_hermes_environment: Some(true),
+        }
+    }
+
+    #[test]
+    fn pythonpath_strips_hermes_owned_entries_by_exact_provenance_and_preserves_order() {
+        let mut config = pythonpath_config();
+        config.hermes_site_packages = vec![PathBuf::from("/opt/hermes/site-packages")];
+        config.existing_pythonpath = Some(
+            "/repo:/user/lib:/opt/hermes/site-packages:/repo/descendant::/venv/lib".to_owned(),
+        );
+        let prepared = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| None);
+        assert_eq!(
+            prepared.stripped_entries,
+            vec!["/repo", "/opt/hermes/site-packages"]
+        );
+        assert!(prepared.included_hermes_root);
+        assert_eq!(
+            prepared.value,
+            "/stage:/repo:/user/lib:/repo/descendant::/venv/lib"
+        );
+    }
+
+    #[test]
+    fn pythonpath_strips_profile_rehome_and_junction_repo_root_aliases() {
+        let mut config = pythonpath_config();
+        // Profile-rehome alias: hermes root lives under the configured home as <home>/HermesAgentRust.
+        config.hermes_root = Some(PathBuf::from("/home/user/.hermes/profiles/work/repo"));
+        config.hermes_home = Some(PathBuf::from("/home/user/.hermes/profiles/work"));
+        config.existing_pythonpath =
+            Some("/home/user/.hermes/profiles/work/repo:/user/lib".to_owned());
+        let prepared = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| None);
+        assert_eq!(
+            prepared.stripped_entries,
+            vec!["/home/user/.hermes/profiles/work/repo"]
+        );
+        assert!(prepared.value.ends_with("/user/lib"));
+
+        // Repo-level junction: a configured-home sibling resolves to the root.
+        config.hermes_root = Some(PathBuf::from("/mnt/real/repo"));
+        config.hermes_home = Some(PathBuf::from("/home/user/.hermes"));
+        config.existing_pythonpath = Some("/home/user/.hermes/repo:/user/lib".to_owned());
+        let resolve = |path: &Path| {
+            if path == Path::new("/home/user/.hermes/repo") {
+                Some(PathBuf::from("/mnt/real/repo"))
+            } else {
+                Some(path.to_path_buf())
+            }
+        };
+        let prepared = prepare_child_pythonpath_with(&config, &resolve, &|_| None);
+        assert_eq!(prepared.stripped_entries, vec!["/home/user/.hermes/repo"]);
+        assert!(!prepared.value.contains("/home/user/.hermes/repo"));
+    }
+
+    #[test]
+    fn pythonpath_windows_uses_semicolon_and_case_insensitive_matching() {
+        let mut config = pythonpath_config();
+        config.is_windows = true;
+        config.staging_dir = PathBuf::from(r"C:\stage");
+        config.hermes_root = Some(PathBuf::from(r"C:\Repo"));
+        config.existing_pythonpath = Some(r"c:\repo;C:\Users\lib".to_owned());
+        let prepared = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| None);
+        assert_eq!(prepared.stripped_entries, vec![r"c:\repo"]);
+        assert_eq!(prepared.value, r"C:\stage;C:\Repo;C:\Users\lib");
+    }
+
+    #[test]
+    fn external_project_interpreter_omits_hermes_root_and_prefix_probe_marks_hermes_children() {
+        let mut config = pythonpath_config();
+        config.child_python = PathBuf::from("/project/venv/bin/python");
+        config.running_python = Some(PathBuf::from("/usr/bin/python3"));
+        config.running_prefix = Some(PathBuf::from("/opt/hermes"));
+        config.uses_hermes_environment = None;
+        config.existing_pythonpath = Some("/user/lib".to_owned());
+        let external = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| {
+            Some(PathBuf::from("/project/venv"))
+        });
+        assert!(!external.uses_hermes_environment);
+        assert!(!external.included_hermes_root);
+        assert_eq!(external.value, "/stage:/user/lib");
+
+        let mut identical = config.clone();
+        identical.child_python = PathBuf::from("/usr/bin/python3");
+        let same = prepare_child_pythonpath_with(&identical, &identity_resolve, &|_| None);
+        assert!(same.uses_hermes_environment);
+        assert_eq!(same.value, "/stage:/repo:/user/lib");
+
+        let probed = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| {
+            Some(PathBuf::from("/opt/hermes"))
+        });
+        assert!(probed.uses_hermes_environment);
+        assert_eq!(probed.value, "/stage:/repo:/user/lib");
+    }
+
+    #[test]
+    fn runtime_venv_path_is_restored_between_staging_and_hermes_root() {
+        let mut config = pythonpath_config();
+        config.runtime_path = Some(PathBuf::from("/runtime/site-packages"));
+        config.existing_pythonpath = Some("/runtime/site-packages:/user/lib".to_owned());
+        config.hermes_site_packages = vec![PathBuf::from("/runtime/site-packages")];
+        let prepared = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| None);
+        assert_eq!(prepared.stripped_entries, vec!["/runtime/site-packages"]);
+        assert_eq!(
+            prepared.value,
+            "/stage:/runtime/site-packages:/repo:/user/lib"
+        );
+    }
+
+    #[test]
+    fn runtime_and_pythonpath_config_defaults_keep_staging_and_inherited_entries() {
+        let mut settings = PythonPathSettings::from_process_env();
+        settings.hermes_root = Some(PathBuf::from("/repo"));
+        assert_eq!(settings.hermes_root.as_deref(), Some(Path::new("/repo")));
+        let mut config = pythonpath_config();
+        config.hermes_root = None;
+        config.uses_hermes_environment = Some(false);
+        config.existing_pythonpath = Some(":relative/lib".to_owned());
+        let prepared = prepare_child_pythonpath_with(&config, &identity_resolve, &|_| None);
+        assert_eq!(prepared.value, "/stage::relative/lib");
+        assert!(!prepared.included_hermes_root);
+    }
+
+    #[test]
+    fn project_venv_detection_checks_active_environment_prefixes() {
+        let env = |name: &str| match name {
+            "VIRTUAL_ENV" => Some("/work/venv".to_owned()),
+            "CONDA_PREFIX" => Some("/opt/conda".to_owned()),
+            _ => None,
+        };
+        assert!(python_is_project_venv(
+            Path::new("/work/venv/bin/python"),
+            &env,
+            false
+        ));
+        assert!(python_is_project_venv(
+            Path::new("/opt/conda/bin/python3"),
+            &env,
+            false
+        ));
+        assert!(!python_is_project_venv(
+            Path::new("/usr/bin/python3"),
+            &env,
+            false
+        ));
+        assert!(python_is_project_venv(
+            Path::new("/Work/Venv/bin/python"),
+            &env,
+            true
+        ));
+    }
+
+    #[test]
+    fn bounded_probe_cache_caps_entries_and_retries_transient_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Mutex::new(BoundedProbeCache::<bool>::default());
+        for index in 0..=PROBE_CACHE_MAX {
+            let path = PathBuf::from(format!("/opt/py{index}/python"));
+            assert_eq!(
+                cached_probe(&cache, &path, &|_| Some(index % 2 == 0)),
+                Some(index % 2 == 0)
+            );
+        }
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.values.len(), PROBE_CACHE_MAX);
+            assert!(!guard.values.contains_key(Path::new("/opt/py0/python")));
+            assert!(guard.values.contains_key(Path::new("/opt/py1/python")));
+            assert!(
+                guard
+                    .values
+                    .contains_key(Path::new(&format!("/opt/py{PROBE_CACHE_MAX}/python")))
+            );
+        }
+
+        let calls = AtomicUsize::new(0);
+        let prefix_cache = Mutex::new(BoundedProbeCache::<PathBuf>::default());
+        let transient = |_: &Path| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => None,
+                _ => Some(PathBuf::from("/opt/venv")),
+            }
+        };
+        let path = Path::new("/opt/venv/bin/python");
+        assert_eq!(
+            python_environment_prefix_probe_with(&prefix_cache, path, &transient),
+            None
+        );
+        assert_eq!(
+            python_environment_prefix_probe_with(&prefix_cache, path, &transient),
+            Some(PathBuf::from("/opt/venv"))
+        );
+        assert_eq!(
+            python_environment_prefix_probe_with(&prefix_cache, path, &transient),
+            Some(PathBuf::from("/opt/venv"))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
