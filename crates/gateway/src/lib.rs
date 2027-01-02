@@ -61,6 +61,7 @@ pub mod settings;
 pub mod signal;
 pub mod simplex;
 pub mod slack;
+pub mod slash_confirm;
 pub mod sms;
 pub mod target_syntax;
 pub mod teams;

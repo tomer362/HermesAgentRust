@@ -484,6 +484,13 @@ pub trait Platform: Send + Sync {
     /// Attach the gateway platform-boundary observer (`gateway_platform_event`).
     fn attach_platform_event_handler(&self, _handler: PlatformEventHook) {}
 
+    /// Attach the gateway slash-confirm registry so confirmation callbacks run pending handlers.
+    fn attach_slash_confirm_registry(
+        &self,
+        _registry: std::sync::Arc<crate::slash_confirm::SlashConfirmRegistry>,
+    ) {
+    }
+
     /// Whether [`Self::send_approval`] renders native approval buttons (Telegram, Discord, Slack).
     /// Adapters that do not override it use the typed `/approve` / `/deny` text fallback.
     fn renders_approval_buttons(&self) -> bool {

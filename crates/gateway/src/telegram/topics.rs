@@ -430,6 +430,18 @@ impl TelegramPlatform {
                         .and_then(|topic| topic.get("icon_custom_emoji_id"))
                         .and_then(Value::as_str),
                 );
+                // Seed message: Telegram clients hide an empty private topic until it has content.
+                let seed = json!({
+                    "chat_id": chat_id_int,
+                    "message_thread_id": thread_id,
+                    "text": format!("📌 {name}"),
+                });
+                if let Err(error) = self.call("sendMessage", &seed, REQUEST_TIMEOUT).await {
+                    eprintln!(
+                        "[telegram] Could not send seed message to topic '{name}': {}",
+                        super::redact(&error.to_string(), self.token())
+                    );
+                }
                 Some(thread_id.to_string())
             }
             Err(error) => {

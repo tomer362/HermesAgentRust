@@ -645,19 +645,31 @@ pub fn onboarding_prelude(record: &OnboardingRecord, history: &[Value]) -> Optio
     })
 }
 
-/// Skill names as this install loads them: profile-local skills (enabled) and plugin-registered
-/// skills attached by the plugin host. When the profile exposes no skills at all and no plugin
-/// skills are attached, resolution falls back to identity because this port does not bundle
-/// upstream's shipped skill tree.
+/// Skill names as this install loads them: profile-local skills (enabled), an injected or
+/// configured bundled skill tree (fallback when a profile has not synced its own copy), and
+/// plugin-registered skills attached by the plugin host. When none of those exposes any skill at
+/// all, resolution falls back to identity (the port keeps the pre-bundled-tree test behavior).
 #[derive(Clone, Debug, Default)]
 pub struct SkillIndex {
     unfiltered: bool,
+    profile: std::path::PathBuf,
     local: HashMap<String, String>,
     plugin_skills: Vec<PluginSkill>,
 }
 
 impl SkillIndex {
     pub fn for_profile(profile: &Path, plugin_skills: &[PluginSkill]) -> Self {
+        let bundled = hermes_config::skills::bundled_skills_dir();
+        Self::for_profile_with_bundled(profile, plugin_skills, bundled.as_deref())
+    }
+
+    /// Deterministic form used by tests/embedders: `bundled_dir` is the shipped `skills/` tree,
+    /// if any. Profile-local skills always win over bundled entries of the same name.
+    pub fn for_profile_with_bundled(
+        profile: &Path,
+        plugin_skills: &[PluginSkill],
+        bundled_dir: Option<&Path>,
+    ) -> Self {
         let config = crate::profile_config::read_config(profile).unwrap_or_default();
         let disabled = crate::skills_list::disabled_skill_names(
             &config,
@@ -679,9 +691,21 @@ impl SkillIndex {
                 local.entry(leaf.to_owned()).or_insert_with(|| load.clone());
             }
         }
+        if let Some(bundled_dir) = bundled_dir {
+            for (name, dir) in crate::skills_sync::discover_bundled(bundled_dir) {
+                if disabled.contains(&name) {
+                    continue;
+                }
+                local.entry(name.clone()).or_insert_with(|| name.clone());
+                if let Some(leaf) = dir.file_name().and_then(|leaf| leaf.to_str()) {
+                    local.entry(leaf.to_owned()).or_insert_with(|| name.clone());
+                }
+            }
+        }
         let unfiltered = local.is_empty() && plugin_skills.is_empty();
         Self {
             unfiltered,
+            profile: profile.to_path_buf(),
             local,
             plugin_skills: plugin_skills.to_vec(),
         }
@@ -712,10 +736,74 @@ impl SkillIndex {
             if matches.len() == 1 {
                 return Some(matches[0].qualified_name.clone());
             }
-            return None;
+            // Onboarding's first-task catalog writes plugin skills as `<catalog plugin>:<skill>`;
+            // the registered skill uses the installed plugin's manifest name, which need not
+            // match its catalog entry name (`hermes_cli/plugins_activation_live.py::
+            // catalog_plugin_skill`).
+            return self.resolve_catalog_plugin_skill(namespace, bare);
         }
         self.local.get(written).cloned()
     }
+
+    fn resolve_catalog_plugin_skill(&self, catalog_name: &str, bare: &str) -> Option<String> {
+        let target = catalog_installed_dir(&self.profile, catalog_name)?;
+        let target = std::fs::canonicalize(&target).unwrap_or(target);
+        let mut matches: Vec<&PluginSkill> = self
+            .plugin_skills
+            .iter()
+            .filter(|skill| skill.name == bare)
+            .filter(|skill| {
+                let path =
+                    std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
+                path.starts_with(&target)
+            })
+            .collect();
+        matches.sort_by(|left, right| left.qualified_name.cmp(&right.qualified_name));
+        matches.first().map(|skill| skill.qualified_name.clone())
+    }
+}
+
+/// Installed plugin directory whose installer-owned `.install-metadata.json` record names
+/// *catalog_name* (`hermes_cli/plugins_cmd.py::_catalog_installed_dir`). Two dirs claiming the
+/// same name resolve to `None`, matching upstream's ambiguity rule.
+fn catalog_installed_dir(profile: &Path, catalog_name: &str) -> Option<std::path::PathBuf> {
+    let path = profile.join("plugins").join(".install-metadata.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let metadata: Value = serde_json::from_str(text).ok()?;
+    let object = metadata.as_object()?;
+    let mut hits = Vec::new();
+    for (key, record) in object {
+        let Some(record) = record.as_object() else {
+            continue;
+        };
+        let named = record
+            .get("catalog_name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                record
+                    .get("catalog")
+                    .and_then(Value::as_object)
+                    .and_then(|catalog| catalog.get("name"))
+                    .and_then(Value::as_str)
+            });
+        if named != Some(catalog_name) {
+            continue;
+        }
+        let relative = Path::new(key);
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let dir = profile.join("plugins").join(relative);
+        if dir.is_dir() {
+            hits.push(dir);
+        }
+    }
+    (hits.len() == 1).then(|| hits.remove(0))
 }
 
 /// Convenience resolver for one call.

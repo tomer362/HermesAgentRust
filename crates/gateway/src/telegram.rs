@@ -15,11 +15,12 @@
 //! formatting, albums, webhooks, fallback IPs, the polling watchdog and document text inlining are
 //! implemented in `telegram/{format,album,webhook,network,watchdog}.rs`.
 //!
-//! Remaining gaps: rich-message (`sendRichMessage`) formatting, Telegram expensive-model
-//! confirmation/plan-usage suffix metadata, DM topic seed messages on creation, and live
-//! slash-confirm callback binding. Inbound `edited_message`/`message_reaction` platform-event
+//! Remaining gaps: rich-message (`sendRichMessage`) formatting. Telegram expensive-model picker
+//! confirmation, live config gate refresh, slash-confirm callback resolution through
+//! `slash_confirm.rs`, DM topic seed messages, inbound `edited_message`/`message_reaction`
 //! triggers, DM topic creation/lane persistence, pairing-store callback authorization and CLI
-//! command-registry projection are implemented in `telegram/{events,topics,menu}.rs`.
+//! command-registry projection are implemented (see `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`,
+//! depth slices 5 and 7).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ mod events;
 mod format;
 mod inline_picker;
 mod interactions;
+mod live_config;
 mod menu;
 mod network;
 mod picker_labels;
@@ -78,6 +80,7 @@ pub use menu::{
 };
 pub use pickers::{
     ChoiceSelectedCallback, ChoiceSelectedFuture, ModelSelectedCallback, ModelSelectedFuture,
+    ModelWarning, ModelWarningCallback,
 };
 pub use vault_code::{VaultCodeClock, VaultCodeSubmit};
 use watchdog::{PollingWatchdog, WatchdogAction};
@@ -182,6 +185,10 @@ pub struct TelegramPlatform {
     platform_event_hook: Mutex<Option<crate::platform::PlatformEventHook>>,
     topic_lanes: Mutex<HashMap<String, i64>>,
     pairing: Mutex<Option<PairingStore>>,
+    live_gates: Mutex<Option<live_config::TelegramLiveGates>>,
+    live_config: Mutex<Option<crate::live_config::LiveConfigWatch>>,
+    model_warning: Mutex<Option<pickers::ModelWarningCallback>>,
+    slash_confirm_registry: Mutex<Option<Arc<crate::slash_confirm::SlashConfirmRegistry>>>,
 }
 
 /// A Bot API failure: `error_code`, `description`, `parameters.retry_after`.
@@ -758,6 +765,10 @@ impl TelegramPlatform {
             platform_event_hook: Mutex::default(),
             topic_lanes: Mutex::default(),
             pairing: Mutex::default(),
+            live_gates: Mutex::default(),
+            live_config: Mutex::default(),
+            model_warning: Mutex::default(),
+            slash_confirm_registry: Mutex::default(),
         })
     }
 
@@ -807,6 +818,55 @@ impl TelegramPlatform {
         }
         self.config = Some(config);
         self.refresh_fallback_from_config();
+        self
+    }
+
+    /// Watch the owning profile's `config.yaml` and refresh Telegram gate lists/channel prompts
+    /// without a reconnect (upstream `refresh_telegram_gates`). Requires `with_profile`.
+    #[must_use]
+    pub fn with_live_config_watch(self) -> Self {
+        if let Some(profile) = self.profile.clone() {
+            let extra = self
+                .config
+                .as_ref()
+                .map(|config| config.extra.clone())
+                .unwrap_or_default();
+            *self
+                .live_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(live_config::TelegramLiveGates::from_extra(&extra));
+            *self
+                .live_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                crate::live_config::LiveConfigWatch::new(profile, "telegram", extra),
+            );
+        }
+        self
+    }
+
+    /// Install the selection-warning guard for the model picker (expensive model confirmation).
+    #[must_use]
+    pub fn with_model_warning(self, callback: pickers::ModelWarningCallback) -> Self {
+        *self
+            .model_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
+        self
+    }
+
+    /// Attach the live slash-command confirmation registry so callback buttons run the pending
+    /// handler and send its result as a follow-up message.
+    #[must_use]
+    pub fn with_slash_confirm_registry(
+        self,
+        registry: Arc<crate::slash_confirm::SlashConfirmRegistry>,
+    ) -> Self {
+        *self
+            .slash_confirm_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
         self
     }
 
@@ -1081,16 +1141,99 @@ impl TelegramPlatform {
             .push(decision);
     }
 
-    fn extra(&self, key: &str) -> Option<&Value> {
+    /// Reload Telegram gate keys from the owning profile `config.yaml` when its identity changed.
+    fn refresh_live_config(&self) {
+        let polled = {
+            let mut watch = self
+                .live_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(watch) = watch.as_mut() else {
+                return;
+            };
+            watch.poll()
+        };
+        match polled {
+            crate::live_config::LiveConfigPoll::Unchanged => {}
+            crate::live_config::LiveConfigPoll::Failed { error, first_time } => {
+                if first_time {
+                    eprintln!(
+                        "[telegram] config.yaml changed but cannot be loaded; keeping the current gates: {error}"
+                    );
+                }
+            }
+            crate::live_config::LiveConfigPoll::Reloaded(extra) => {
+                *self
+                    .live_gates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(live_config::TelegramLiveGates::from_extra(&extra));
+            }
+        }
+    }
+
+    fn live_gates_snapshot(&self) -> Option<live_config::TelegramLiveGates> {
+        self.live_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Effective platform config for authorization checks: live gate keys override the
+    /// connect-time extra snapshot (and keys removed by an edit are cleared).
+    fn live_authz_config(&self) -> Option<PlatformConfig> {
+        let base = self.config.as_ref()?;
+        let Some(gates) = self.live_gates_snapshot() else {
+            return Some(base.clone());
+        };
+        let mut extra = base.extra.clone();
+        for key in live_config::LIVE_GATE_KEYS {
+            match gates.get(key) {
+                Some(value) => {
+                    extra.insert((*key).to_owned(), value.clone());
+                }
+                None => {
+                    extra.remove(*key);
+                }
+            }
+        }
+        Some(PlatformConfig {
+            extra,
+            ..base.clone()
+        })
+    }
+
+    fn channel_prompt_for(&self, channel_id: &str, parent_id: Option<&str>) -> Option<String> {
+        if let Some(gates) = self.live_gates_snapshot() {
+            return gates.channel_prompt(channel_id, parent_id);
+        }
+        self.config.as_ref().and_then(|config| {
+            crate::channel_config::resolve_channel_prompt(&config.extra, channel_id, parent_id)
+        })
+    }
+
+    /// Effective `extra` value: live gate keys come from the refreshed snapshot (absent means the
+    /// config edit cleared the key), all other keys keep the connect-time platform block.
+    fn extra_value(&self, key: &str) -> Option<Value> {
+        if live_config::is_live_gate_key(key) {
+            let gates = self
+                .live_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(gates) = gates.as_ref() {
+                return gates.get(key).cloned();
+            }
+        }
         self.config
             .as_ref()
             .and_then(|config| config.extra.get(key))
+            .cloned()
     }
 
     fn extra_str(&self, key: &str, env_name: &str) -> Option<String> {
-        self.extra(key)
+        self.extra_value(key)
             .and_then(|value| match value {
-                Value::String(text) => Some(text.clone()),
+                Value::String(text) => Some(text),
                 Value::Bool(flag) => Some(flag.to_string()),
                 Value::Number(number) => Some(number.to_string()),
                 Value::Array(items) => Some(
@@ -1191,7 +1334,7 @@ impl TelegramPlatform {
             "TELEGRAM_GROUP_ALLOWED_CHATS" => Some("group_allowed_chats"),
             _ => None,
         };
-        if let Some(value) = key.and_then(|key| self.extra(key))
+        if let Some(value) = key.and_then(|key| self.extra_value(key))
             && let Some(text) = value.as_str()
             && !text.trim().is_empty()
         {
@@ -1384,6 +1527,7 @@ impl TelegramPlatform {
         event: &MessageEvent,
         bot: Option<&BotInfo>,
     ) -> bool {
+        self.refresh_live_config();
         if let Some(bot) = bot
             && let Some(from_id) = event.source.user_id.as_deref()
             && !bot.id.is_empty()
@@ -1456,13 +1600,14 @@ impl TelegramPlatform {
         if source.user_id.as_deref().is_none_or(str::is_empty) {
             return false;
         }
+        self.refresh_live_config();
         let pairing = self.pairing_store();
         is_authorized_with_config(
             &source,
             &authz_names(),
             pairing.as_ref(),
             &|name| self.env_for_authz(name),
-            self.config.as_ref(),
+            self.live_authz_config().as_ref(),
         )
     }
 
@@ -1956,6 +2101,45 @@ impl TelegramPlatform {
                 self.record_decision(decision);
             }
             CallbackAction::SlashConfirm { choice, confirm_id } => {
+                let registry = self
+                    .slash_confirm_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let peek = {
+                    let prompts = self
+                        .slash_confirms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match prompts.get(&confirm_id) {
+                        None => Err("This confirmation has expired."),
+                        Some(state) if state.resolved => {
+                            Err("This confirmation has already been resolved.")
+                        }
+                        Some(state) => Ok(state.session_key.clone()),
+                    }
+                };
+                let session_key = match peek {
+                    Ok(key) => key,
+                    Err(message) => {
+                        self.answer_callback_query(&query.id, Some(message), true)
+                            .await;
+                        return true;
+                    }
+                };
+                if let Some(registry) = registry.as_ref()
+                    && let Err(refusal) = registry.check_answer(
+                        &session_key,
+                        &confirm_id,
+                        query.user_id.as_deref().unwrap_or(""),
+                        &[],
+                        true,
+                    )
+                {
+                    self.answer_callback_query(&query.id, Some(&refusal.text()), true)
+                        .await;
+                    return true;
+                }
                 let locked = {
                     let mut prompts = self
                         .slash_confirms
@@ -1991,12 +2175,26 @@ impl TelegramPlatform {
                 );
                 decision["confirm_id"] = json!(confirm_id);
                 decision["choice"] = json!(choice);
-                decision["session_key"] = json!(session_key);
+                decision["session_key"] = json!(session_key.clone());
                 decision["decision_text"] = json!(decision_text);
                 self.answer_callback_query(&query.id, Some(&decision_text), false)
                     .await;
                 self.edit_prompt_card(&query, &decision_text).await;
                 self.record_decision(decision);
+                if let Some(registry) = registry.as_ref()
+                    && let Some(result_text) = registry
+                        .resolve(&session_key, &confirm_id, &choice, None)
+                        .await
+                    && !result_text.trim().is_empty()
+                {
+                    let metadata = query
+                        .thread_id
+                        .as_deref()
+                        .map(|thread| json!({"thread_id": thread}));
+                    let _ = self
+                        .send(&query.chat_id, &result_text, None, metadata.as_ref())
+                        .await;
+                }
             }
             CallbackAction::Clarify {
                 clarify_id,
@@ -2367,23 +2565,18 @@ impl TelegramPlatform {
         if message.get("text").is_some() && self.consume_vault_code_reply(message).await {
             return true;
         }
+        self.refresh_live_config();
         let Some(mut event) = message_event(message) else {
             return true;
         };
-        if let Some(config) = self.config.as_ref() {
-            let thread_key = event
-                .source
-                .thread_id
-                .as_deref()
-                .filter(|id| !id.is_empty());
-            let prompt_key = thread_key.unwrap_or(event.source.chat_id.as_str());
-            let prompt_parent = thread_key.map(|_| event.source.chat_id.as_str());
-            event.channel_prompt = crate::channel_config::resolve_channel_prompt(
-                &config.extra,
-                prompt_key,
-                prompt_parent,
-            );
-        }
+        let thread_key = event
+            .source
+            .thread_id
+            .as_deref()
+            .filter(|id| !id.is_empty());
+        let prompt_key = thread_key.unwrap_or(event.source.chat_id.as_str());
+        let prompt_parent = thread_key.map(|_| event.source.chat_id.as_str());
+        event.channel_prompt = self.channel_prompt_for(prompt_key, prompt_parent);
         let bot = self.bot();
         if !self.should_process_message(message, &event, bot.as_ref()) {
             return true;
@@ -2442,13 +2635,14 @@ impl TelegramPlatform {
         if handler.is_none() && hook.is_none() {
             return true;
         }
+        self.refresh_live_config();
         let pairing = self.pairing_store();
         if !is_authorized_with_config(
             &source,
             &authz_names(),
             pairing.as_ref(),
             &|name| self.env_for_authz(name),
-            self.config.as_ref(),
+            self.live_authz_config().as_ref(),
         ) {
             return true;
         }
@@ -2843,6 +3037,16 @@ impl Platform for TelegramPlatform {
     ) {
         *self
             .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_slash_confirm_registry(
+        &self,
+        registry: std::sync::Arc<crate::slash_confirm::SlashConfirmRegistry>,
+    ) {
+        *self
+            .slash_confirm_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
     }
@@ -3403,7 +3607,9 @@ pub fn entry() -> PlatformEntry {
                             .with_media_policy(MediaPolicy::from_profile(&root))
                             .with_profile(root);
                     }
-                    platform = platform.with_config(config.clone());
+                    platform = platform
+                        .with_config(config.clone())
+                        .with_live_config_watch();
                     let catalog = process_command_catalog();
                     if !catalog.is_empty() {
                         platform = platform.with_process_command_catalog(catalog);

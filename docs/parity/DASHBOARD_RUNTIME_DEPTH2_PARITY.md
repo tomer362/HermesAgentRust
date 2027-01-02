@@ -129,8 +129,12 @@ behavior or explicit refusals.
   `speech_tts_streaming::SentenceChunker` (config `tts.streaming.min_len`, reasoning-block
   stripping, overflow cap and 500ms idle-flush polls), clean through
   `speech_text::strip_markdown_for_tts`, split at 4000-char provider cap and synthesize through the injectable
-  `AudioRuntime::synthesize_sentence` seam; default decodes 16-bit mono PCM WAV from the shared
-  Rust TTS tool and returns `fallback` for non-WAV/no-audio failure. Server protocol: deferred
+  `AudioRuntime::synthesize_sentence` seam; the default runtime tries streaming TTS
+  (OpenAI/Gemini/ElevenLabs/xAI plus managed `nous` through the `openai-audio` gateway) via
+  injectable HTTP/WebSocket seams, falls back to the shared Rust TTS tool, decodes 16-bit mono
+  WAV directly and routes non-WAV/stereo audio through the injectable `SpeakAudioDecoder` /
+  `FfmpegSpeakDecodeRunner` (`ffmpeg` pipe, 60s timeout, 64 MiB cap), returning `fallback` when
+  synthesis produced nothing. Server protocol: deferred
   `{"type":"start","sample_rate":N,"channels":1}` on first PCM, binary PCM chunks ≤ 32 KiB,
   `{"type":"end"}` on completion, `{"type":"fallback"}` when synthesis produced nothing,
   `{"stop":true}`/binary/unparseable/disconnect barge-in, oversized text > 64 KiB closes 1009.
@@ -138,10 +142,18 @@ behavior or explicit refusals.
   sends `{"sample_rate": N}` (8000..=48000), binary PCM frames, then `{"eos":true}`.
   Injectable `AudioRuntime::open_transcribe_stream` returns a session or `Ok(None)` to answer
   `{"type":"error","message":"no live STT for the configured provider"}` for fallback to
-  `/api/audio/transcribe` (the default runtime has no live STT provider). Partial text is
-  forwarded as `{"type":"partial","text":...}` in order, final result as
+  `/api/audio/transcribe`. The default runtime opens a live
+  `speech_streaming::open_streaming_session` when `stt.streaming` is enabled with a built-in
+  wire/credentials using the bundled `TungsteniteStreamingConnector`, resamples input rates to
+  16 kHz, forwards partials through the runtime channel and finalizes off the async runtime.
+  Partial text is forwarded as `{"type":"partial","text":...}` in order, final result as
   `{"type":"final","transcript":...,"provider":...}`; finalize errors are redacted; invalid
   rate/disconnect cancels the session; session close 4401 on logout revocation.
+- `GET /api/audio/voice-config`: reports the live `stt.streaming` capability probe, resolves
+  explicit managed `nous` TTS/STT selections through the `openai-audio` gateway (model
+  coercion, direct-key isolation, upstream relay reasons when unavailable), ships the sorted
+  Whisper hallucination phrase list + repeat regex and forwards `tts.openai`
+  `language`/`consent_attestation` in `extra_body`.
 
 ## Tests
 
@@ -173,7 +185,9 @@ behavior or explicit refusals.
   - audio stream missing/wrong-socket/replayed/cross-origin refusals, speak-stream incremental
     PCM/start/end, fallback, empty start+end, oversize text 1009, unnamed native ticket, live
     transcribe partial/final, no-live-STT typed error, invalid sample-rate cancel, redacted
-    finalize error, cookie-session logout close 4401.
+    finalize error, cookie-session logout close 4401; `audio_runtime_tests.rs` covers the
+    default runtime's streaming TTS + managed `nous` route, sync WAV/ffmpeg decode fallback
+    seam, live STT session resampling/partials and voice-config managed/hallucination fields.
 - Existing dashboard, admin, admin-routers, session, chat-runtime, model/provider, themes/
   plugins, cron, git, profile, ops, MCP, memory and vault suites remain untouched and green.
 - Module unit tests in `hermes-rpc` `display.rs`/`server.rs` cover ticket mint/consume and
@@ -210,14 +224,17 @@ behavior or explicit refusals.
   `RfbClientFilter` pointer/keyboard gating and lease-change eviction (`control-taken` 4000)
   are not embedded in the RFB WebSocket bridge (the RPC display lease and viewer hashes are
   ported separately); the bridge relies on the single-use display ticket + transport seam.
-- Audio streaming: default `speak-stream` supports WAV PCM providers only (no ffmpeg decode
-  fallback; non-WAV/failed synthesis answers `fallback`). It now uses the shared
+- Audio streaming: default `speak-stream` prefers streaming TTS providers (bundled
+  `tokio-tungstenite` xAI connector + HTTP wires; managed `nous` goes through the `openai-audio`
+  gateway) and falls back to the sync TTS tool decoded through WAV fast path or the injectable
+  `ffmpeg` decode runner seam; the ffmpeg binary itself is not bundled, so hosts without it get
+  `fallback` for non-WAV output. It uses the shared
   `speech_text::strip_markdown_for_tts` cleaner and `speech_tts_streaming::SentenceChunker` with
   `tts.streaming.min_len`, reasoning-block stripping, buffer cap and upstream-style idle flush
   polls (punctuation-ending buffers flush after 500ms, others after ~2s); the config voice-config
-  route reports the parsed `min_len` (default 20). Provider-agnostic streaming TTS wires exist in
-  `hermes-tools` with injectable HTTP/WebSocket seams, but the default dashboard runtime still
-  synthesizes per sentence through the sync TTS tool. Default `transcribe-stream` has no live
-  streaming provider and answers the typed "no live STT" error so clients fall back to
-  `POST /api/audio/transcribe`; live sessions are injectable for provider adapters/tests.
+  route reports the parsed `min_len` (default 20), live streaming capability and managed
+  gateway routes. Default `transcribe-stream` opens built-in live STT wires when `stt.streaming`
+  is enabled (bundled `TungsteniteStreamingConnector`, input-rate resampling, partial
+  forwarding, 20s finalize wait) and otherwise answers the typed "no live STT" error so clients
+  fall back to `POST /api/audio/transcribe`; plugin streaming sessions are not adapted.
   Lease warm-up remains the existing no-op seam.

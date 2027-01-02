@@ -1055,13 +1055,54 @@ pub(super) async fn delete(
         return auth_error();
     }
     let root = state.profile_root.clone();
-    let id = session_id.clone();
-    match off_loop(move || delete_session_api(&root, &id)).await {
+    let profile_root = state.profile_root.clone();
+    let hook_id = session_id.clone();
+    let delete_source = session_id.clone();
+    match off_loop(move || {
+        let delete_id = delete_source;
+        hermes_tools::setup_beat::delete_chats_guarded(
+            &root,
+            std::slice::from_ref(&delete_id),
+            || delete_session_api(&root, &delete_id),
+            |deleted| {
+                if *deleted {
+                    vec![delete_id.clone()]
+                } else {
+                    Vec::new()
+                }
+            },
+        )
+    })
+    .await
+    {
         Ok(true) => {
-            scrub_session_files(&state.profile_root, &session_id);
+            scrub_session_files(&profile_root, &hook_id);
+            let profile = if profile_root
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                == Some("profiles")
+            {
+                profile_root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("default")
+                    .to_owned()
+            } else {
+                "default".to_owned()
+            };
+            state
+                .ws_chat
+                .notify_session_deleted(
+                    &hook_id,
+                    std::slice::from_ref(&hook_id),
+                    "delete",
+                    &profile,
+                )
+                .await;
             Json(json!({
                 "object": "hermes.session.deleted",
-                "id": session_id,
+                "id": hook_id,
                 "deleted": true,
             }))
             .into_response()

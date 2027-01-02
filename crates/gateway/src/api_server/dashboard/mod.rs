@@ -473,7 +473,7 @@ impl DashboardState {
             cloud_agents: Mutex::new(Arc::new(portal_admin::HttpCloudAgentsClient)),
             gateway_oauth_flights: Arc::new(Mutex::default()),
             relay_control: Mutex::new(Arc::new(messaging_relay_admin::UnavailableRelayControl)),
-            audio_runtime: Mutex::new(Arc::new(audio_admin::DefaultAudioRuntime)),
+            audio_runtime: Mutex::new(Arc::new(audio_admin::DefaultAudioRuntime::default())),
             audio_leases: Mutex::default(),
             transfer_restore: Mutex::new(Arc::new(transfer_admin::UnavailableTransferRestore)),
             messaging_admin: messaging_admin::MessagingAdminState::default(),
@@ -4477,6 +4477,8 @@ mod peer_tests;
 mod routes_tests;
 #[cfg(test)]
 mod runtime_depth2_tests;
+#[cfg(test)]
+mod session_onboarding_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

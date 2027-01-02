@@ -1,15 +1,16 @@
 //! Live streaming speech-to-text seam: pure PCM resampling, provider wire state machines
 //! (OpenAI Realtime transcription, xAI live STT, ElevenLabs realtime) and an injectable
-//! connection/connector seam.
+//! connection/connector seam with a bundled `tokio-tungstenite` connector.
 //!
-//! Mirrors `speech/transcription/streaming.py` at the pinned upstream commit without pulling in
-//! a websocket runtime: hosts (or deterministic tests) supply a [`StreamingConnector`] that
-//! opens a [`StreamingConnection`] for the resolved URL/headers/model spec, while this module
-//! owns the provider event protocol, partial transcript updates, backlog flushing and final
-//! transcription envelopes.
+//! Mirrors `speech/transcription/streaming.py` at the pinned upstream commit: hosts (or
+//! deterministic tests) can supply a [`StreamingConnector`] that opens a [`StreamingConnection`]
+//! for the resolved URL/headers/model spec, or use [`TungsteniteStreamingConnector`] for the
+//! bundled WebSocket transport; this module owns the provider event protocol, partial transcript
+//! updates, backlog flushing and final transcription envelopes.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +20,9 @@ use serde_json::{Map, Value, json};
 use crate::media;
 use crate::media_providers;
 use crate::speech::resolve_stt_provider;
+use crate::streaming_ws::{
+    BlockingWebSocket, BlockingWebSocketConfig, WebSocketFrame, WebSocketRecv,
+};
 
 pub const INPUT_RATE: u32 = 16_000;
 pub const OPENAI_REALTIME_RATE: u32 = 24_000;
@@ -31,8 +35,10 @@ pub type PartialCallback = Box<dyn Fn(&str) + Send + Sync>;
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_XAI_STT_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_ELEVENLABS_STT_BASE_URL: &str = "https://api.elevenlabs.io/v1";
-const MAX_FINALIZE_POLLS: usize = 512;
-const MAX_EMPTY_POLLS: usize = 8;
+const MAX_DRAIN_ITERATIONS: usize = 4096;
+const FINALIZE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Upstream `_FINALIZE_TIMEOUT_S`: how long `finalize` waits for a terminal provider event.
+pub const FINALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Stateful s16le mono PCM rate converter (linear interpolation; box-average for integer
 /// downsampling), matching upstream `Resampler`.
@@ -154,6 +160,56 @@ pub trait StreamingConnector: Send + Sync {
         &self,
         spec: &StreamingConnectionSpec,
     ) -> Result<Box<dyn StreamingConnection>, String>;
+}
+
+/// Bundled `tokio-tungstenite` connector for live streaming transcription.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TungsteniteStreamingConnector {
+    config: BlockingWebSocketConfig,
+}
+
+impl TungsteniteStreamingConnector {
+    pub fn new(config: BlockingWebSocketConfig) -> Self {
+        Self { config }
+    }
+}
+
+struct TungsteniteStreamingConnection {
+    socket: BlockingWebSocket,
+}
+
+impl StreamingConnection for TungsteniteStreamingConnection {
+    fn send_text(&mut self, message: &str) -> Result<(), String> {
+        self.socket.send_text(message)
+    }
+
+    fn send_binary(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.socket.send_binary(bytes)
+    }
+
+    fn recv(&mut self) -> StreamingRecv {
+        match self.socket.poll() {
+            WebSocketRecv::Frame(WebSocketFrame::Text(text)) => {
+                StreamingRecv::Frame(StreamingFrame::Text(text))
+            }
+            WebSocketRecv::Frame(WebSocketFrame::Binary(bytes)) => {
+                StreamingRecv::Frame(StreamingFrame::Binary(bytes))
+            }
+            WebSocketRecv::Empty => StreamingRecv::Empty,
+            WebSocketRecv::Closed => StreamingRecv::Closed,
+            WebSocketRecv::Error(error) => StreamingRecv::Error(error),
+        }
+    }
+}
+
+impl StreamingConnector for TungsteniteStreamingConnector {
+    fn connect(
+        &self,
+        spec: &StreamingConnectionSpec,
+    ) -> Result<Box<dyn StreamingConnection>, String> {
+        let socket = BlockingWebSocket::connect(&spec.url, &spec.headers, self.config)?;
+        Ok(Box::new(TungsteniteStreamingConnection { socket }))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -793,30 +849,38 @@ impl StreamingSession {
         }
     }
 
-    /// Drain immediately available frames. Returns `true` when a terminal result was received.
-    fn drain_available(&mut self, ending: bool) -> Result<bool, String> {
-        let mut empty_polls = 0usize;
-        for _ in 0..MAX_FINALIZE_POLLS {
+    /// Drain provider events. When `ending` is set, wait up to `deadline` (polling `Empty`
+    /// outcomes at the upstream 20ms cadence) for a terminal result instead of timing out on the
+    /// first quiet poll. Returns `true` when a terminal result was received.
+    fn drain_until(&mut self, ending: bool, deadline: Option<Instant>) -> Result<bool, String> {
+        for _ in 0..MAX_DRAIN_ITERATIONS {
             if self.result.is_some() {
                 return Ok(true);
             }
             match self.connection.recv() {
                 StreamingRecv::Frame(frame) => {
-                    empty_polls = 0;
                     self.handle_frame(frame)?;
                 }
                 StreamingRecv::Empty => {
                     if !ending {
                         return Ok(false);
                     }
-                    empty_polls += 1;
-                    if empty_polls > MAX_EMPTY_POLLS {
+                    let Some(deadline) = deadline else {
+                        self.result = Some(error_envelope(
+                            &self.provider,
+                            "live transcription timed out",
+                        ));
+                        return Ok(true);
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
                         self.result = Some(error_envelope(
                             &self.provider,
                             "live transcription timed out",
                         ));
                         return Ok(true);
                     }
+                    std::thread::sleep((deadline - now).min(FINALIZE_POLL_INTERVAL));
                 }
                 StreamingRecv::Closed => {
                     if self.result.is_none() {
@@ -852,12 +916,17 @@ impl StreamingSession {
         }
         let outbound = self.wire.audio_messages(pcm16k);
         self.send_outbound(outbound)?;
-        self.drain_available(false)?;
+        self.drain_until(false, None)?;
         Ok(())
     }
 
     /// Signal end of speech, flush the provider and return the final envelope.
     pub fn finalize(&mut self) -> Value {
+        self.finalize_with_timeout(FINALIZE_TIMEOUT)
+    }
+
+    /// `finalize` with an injectable wait budget for deterministic timeout tests.
+    pub fn finalize_with_timeout(&mut self, timeout: Duration) -> Value {
         if let Some(result) = &self.result {
             return result.clone();
         }
@@ -873,7 +942,7 @@ impl StreamingSession {
             ));
             return self.result.clone().unwrap_or(Value::Null);
         }
-        match self.drain_available(true) {
+        match self.drain_until(true, Some(Instant::now() + timeout)) {
             Ok(_) => {}
             Err(error) => {
                 self.result = Some(error_envelope(&self.provider, error));
@@ -1388,5 +1457,18 @@ mod tests {
         };
         let mut session = open_streaming_session(temp.path(), &connector, None).unwrap();
         assert_eq!(session.cancel()["error"], "cancelled");
+
+        // Finalize waiting polls Empty up to its deadline (zero timeout times out deterministically).
+        let (connection, _, _) = FakeConnection::new(Vec::new());
+        let connector = FakeConnector {
+            specs: Arc::new(Mutex::new(Vec::new())),
+            connection,
+            fail: false,
+        };
+        let mut session = open_streaming_session(temp.path(), &connector, None).unwrap();
+        session.push_audio(&pcm(&[0, 0])).unwrap();
+        let result = session.finalize_with_timeout(Duration::ZERO);
+        assert_eq!(result["success"], false);
+        assert!(result["error"].as_str().unwrap().contains("timed out"));
     }
 }

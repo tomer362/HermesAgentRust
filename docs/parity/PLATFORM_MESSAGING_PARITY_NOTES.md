@@ -1450,3 +1450,107 @@ Remaining gaps: Matrix E2EE/encrypted media/cross-signing, choice-picker reactio
 this base, Discord voice playback and non-Discord live config watches, Slack native voice-note
 upload; Telegram rich-message/expensive-model warning/slash-confirm live binding and
 email/SMS/webhook gaps remain as documented in the branch-specific parity notes.
+
+---
+
+# Platform messaging depth slice 7 (bounded)
+
+Bounded follow-up closing Telegram intake/picker gaps and adding Matrix E2EE protocol seams while
+preserving existing transports, authorization, delivery ledgers and tests. Shared central edits
+are narrow (`Platform::attach_slash_confirm_registry` + router registry, `ApprovalAuthority::
+check_slash_command`, `MessageEvent`/`MediaAttachment` untouched).
+
+## Implemented
+
+### Telegram live config gates (`crates/gateway/src/telegram/live_config.rs`, `telegram.rs`)
+- `TelegramLiveGates` exposes the reloaded platform `extra` snapshot for the upstream
+  `_LIVE_GATE_EXTRA_KEYS` (`allow_from`, `group_allow_from`, `allowed_chats`,
+  `group_allowed_chats`, `allowed_topics`, `allow_bots`) plus the Rust authz names
+  (`allowed_users`, `group_allowed_users`, `allow_all_users`) and intake/channel-prompt keys
+  (`free_response_chats`, `free_response_topics`, `ignored_threads`, `require_mention`,
+  `mention_patterns`, `bots_require_mention`, `channel_prompts`).
+- `LiveConfigWatch` is installed for profile-backed adapters (`with_live_config_watch`, wired from
+  `entry()`), refreshed on every intake path (message dispatch, callback authorization, platform
+  event authorization, inline queries); a changed `config.yaml` replaces the gate snapshot, keys
+  removed by an edit are cleared, malformed edits keep the last good gates (warning once per
+  failed version), and an unchanged file costs one stat. Effective authz configs merge the live
+  gate keys over the connect-time extra; channel prompts for inbound messages/topics use the live
+  snapshot. Env-only fallback behavior is preserved.
+
+### Telegram model picker warning + DM topic seed (`telegram/pickers.rs`, `topics.rs`)
+- `ModelWarning` / `ModelWarningCallback` mirror the Discord guard: selecting a model with `mm:`
+  invokes the injected callback with `(provider_slug, model_id)`; a warning renders
+  `⚠ <title>` + message with a `Switch anyway` (`mc:<index>`) button and Back/Cancel row while
+  keeping picker state, acknowledges the tap with `Confirm model selection`, and `mc:` performs
+  the switch (recording the existing `model_picker` decision). Without a warning the existing
+  immediate switch flow is unchanged.
+- `ensure_dm_topic` posts the upstream seed message (`📌 <topic>` in the new `message_thread_id`)
+  after `createForumTopic` + persistence; a seed failure is logged and never fails topic creation.
+
+### Live slash-command confirmation registry (`crates/gateway/src/slash_confirm.rs`,
+`telegram.rs`, `platform.rs`, `router.rs`, `approval.rs`)
+- `SlashConfirmRegistry` ports `approval/slash_confirm.py`: one pending confirm per session
+  (newer supersedes), injectable clock/timeout (default 300 s), pop-before-run single execution,
+  confirm-id matching, stale invalidation, handler error text
+  (`❌ Error handling confirmation: ...`), and authority checking through
+  `ApprovalAuthority::check_slash_command` (confirmed command as slash floor, refusal text).
+- `GatewayRouter` creates the shared registry and attaches it to every platform
+  (`Platform::attach_slash_confirm_registry`); Telegram resolves `sc:<choice>:<confirm_id>`
+  callbacks against the registry after the local card claim, sends the handler's non-empty result
+  as a follow-up message (inheriting thread metadata), never runs duplicate taps, and leaves both
+  the local prompt and registry entry pending on an authority refusal. Without a registry the
+  existing local-only behavior and decisions are preserved.
+
+### Matrix E2EE protocol seams (`crates/gateway/src/matrix/e2ee.rs`, `matrix.rs`,
+`matrix/catch_up.rs`)
+- `e2ee_mode` config (`required`/`optional`/`off`) with upstream aliases and `encryption` /
+  `MATRIX_ENCRYPTION` backwards compatibility; `required` refuses connect without a decryptor
+  backend, `optional` warns and continues.
+- `CryptoStateStore` caches `m.room.encryption` info (seeded from sync state or injected store),
+  falls back to an injectable homeserver `EncryptionInfoSource` query (successes cached, failures/
+  unencrypted answers not), exposes `is_encrypted` and sorted joined-room `find_shared_rooms`.
+- Injectable `MatrixCrypto` trait + encrypted attachment metadata validation (`key` accepts
+  `{"k":...}` and `{"key":...}`, `iv`, `hashes.sha256`): outbound media to encrypted rooms
+  encrypts through the seam and emits the spec `file: {..., url}` payload (plaintext `info.size`,
+  no top-level `url`), failures abort before upload; inbound `m.room.encrypted` timeline events
+  decrypt through the seam (preserving event metadata), encrypted media downloads decrypt through
+  the seam and cache plaintext, missing metadata/non-MXC URLs/no decryptor produce notices and
+  skip caching.
+- Warn-once encrypted-drop warnings per room with mode-specific cause (off install hint vs
+  configured mode without decryptor); recovery-key cross-signing verification or one-time 0600
+  `MATRIX_RECOVERY_KEY_OUTPUT_FILE` bootstrap (never overwritten/logged) invoked at connect when
+  E2EE is active; catch-up runtime adds the E2EE decrypted-backlog phase
+  (`report_initial_sync_with_e2ee` + once-per-connect `flush_backlog`) wired into `listen`.
+
+## Tests
+- Telegram: live `config.yaml` edit refreshes allowlists/channel prompts and clears removed keys,
+  malformed edits keep last good state, callback authorization follows live allowlists; model
+  picker warning renders confirmation and `mc:` switches; slash-confirm callback runs a live
+  registry handler, sends the follow-up, refuses duplicate taps, enforces authority; DM topic
+  seed message asserted in the existing topic lifecycle test.
+- Slash confirm registry unit tests: register/get/resolve once, superseded ids, expiry/clear,
+  handler error text, authority refusal only for matching pending confirms.
+- Matrix: mode resolution/aliases/legacy env, required connect refusal, state-store cache/fallback/
+  joined rooms, metadata validation, warn-once mode-specific drops, cross-signing
+  verify/bootstrap/existing-file/generation failure + 0600 mode, encrypted upload payload and
+  failure-before-upload, encrypted upload plaintext-room unchanged, encrypted sync event decryption
+  with media decrypt/cache and missing-metadata notice, encrypted drop warning tracking, catch-up
+  backlog phase summary.
+- Existing Telegram, Matrix, gateway router/approval and workspace tests preserved.
+
+## Remaining gaps
+- Matrix: no concrete Olm/Megolm/cross-signing crypto implementation ships in Rust; the bounded
+  `MatrixCrypto` seam must be supplied by a host backend (event decrypt, attachment encrypt/
+  decrypt, recovery-key verify/bootstrap). Encrypted-room sync only decrypts when that backend is
+  attached; delayed decrypt tasks are approximated by the synchronous backlog phase.
+- Telegram: rich-message (`sendRichMessage`) formatting/parts/email-detection and desktop
+  CJK/details-math guards remain unported; DM topic persistence still uses the profile JSON lane
+  store (no config.yaml write-back); live config watching is adapter-local (router-level authz
+  settings still load at gateway startup).
+- Discord: voice-channel playback/libopus loading, full approval prompt-timeout UI timers and
+  model-picker plan metadata remain gaps (model labels/plan line already supported); live config
+  watching remains Discord + Telegram only.
+- Slack: native Slack voice-note upload remains unported; saved metadata still only fills sparse
+  auth identities; Mattermost live config watching is not implemented.
+- Email/SMS/webhook gaps remain as documented in `docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md`
+  ("Remaining gaps") and were not changed in this slice.

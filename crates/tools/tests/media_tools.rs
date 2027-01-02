@@ -12,6 +12,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use futures_util::{SinkExt, StreamExt};
 use hermes_contracts::ToolCall;
 use hermes_runtime::{ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use hermes_tools::Tools;
@@ -27,7 +28,11 @@ use hermes_tools::registry::{self, Toolset};
 use hermes_tools::speech::{TextToSpeech, TranscribeAudio};
 use hermes_tools::speech_audio::SttAudioProcessor;
 use hermes_tools::speech_delivery::AudioPostProcessor;
+use hermes_tools::speech_streaming::{TungsteniteStreamingConnector, open_streaming_session};
 use hermes_tools::speech_tags::SpeechTagRewriter;
+use hermes_tools::speech_tts_streaming::{
+    TungsteniteStreamingTtsWebSocketConnector, stream_xai_sentence,
+};
 use hermes_tools::video_generate::VideoGenerate;
 use hermes_tools::video_output::RetryingVideoOutputDownloader;
 use hermes_tools::video_xai::{XaiVideoAction, XaiVideoTool};
@@ -35,6 +40,8 @@ use hermes_tools::vision_analyze::{VisionAnalyze, VisionImageConverter};
 use hermes_tools::vision_history::MemoryVisionHistory;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82";
 
@@ -4497,4 +4504,198 @@ async fn vision_image_converter_seam_enables_jpeg_crop_and_embed_downscale() {
     let text = value["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("downscaled from 128x128"), "{text}");
     assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+type WsRequestInfo = (String, HashMap<String, String>);
+type WsHandler = fn(
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Loopback WebSocket server on its own thread (so the synchronous bundled client can block).
+fn spawn_ws_server(
+    handler: WsHandler,
+) -> (
+    u16,
+    Arc<Mutex<Option<WsRequestInfo>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let captured: Arc<Mutex<Option<WsRequestInfo>>> = Arc::new(Mutex::new(None));
+    let captured_for_server = Arc::clone(&captured);
+    let handle = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let slot = Arc::clone(&captured_for_server);
+            let callback =
+                move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                    let mut headers = HashMap::new();
+                    for (name, value) in request.headers() {
+                        if let Ok(text) = value.to_str() {
+                            headers.insert(name.as_str().to_ascii_lowercase(), text.to_owned());
+                        }
+                    }
+                    *slot.lock().unwrap() = Some((request.uri().to_string(), headers));
+                    Ok(response)
+                };
+            let ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .unwrap();
+            handler(ws).await;
+        });
+    });
+    (port, captured, handle)
+}
+
+async fn ws_text<S>(stream: &mut S) -> Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let message = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn bundled_websocket_connectors_drive_xai_streaming_tts_and_openai_live_stt() {
+    // xAI streaming TTS through the bundled tungstenite connector.
+    let tts_server = spawn_ws_server(|ws| {
+        Box::pin(async move {
+            let (mut sink, mut stream) = ws.split();
+            let delta = ws_text(&mut stream).await;
+            assert_eq!(
+                delta,
+                json!({"type": "text.delta", "delta": "Hello stream."})
+            );
+            let done = ws_text(&mut stream).await;
+            assert_eq!(done, json!({"type": "text.done"}));
+            let pcm = vec![1u8, 0, 2, 0];
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pcm);
+            sink.send(Message::Text(
+                json!({"type": "audio.delta", "delta": encoded})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            sink.send(Message::Text(
+                json!({"type": "audio.done"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        })
+    });
+    let tts_port = tts_server.0;
+    let tts_captured = Arc::clone(&tts_server.1);
+    let fixture = Fixture::new(&format!(
+        "tts:\n  provider: xai\n  xai:\n    voice_id: test-voice\n    language: en\n    streaming_url: ws://127.0.0.1:{tts_port}/tts\n"
+    ));
+    fixture.env("XAI_API_KEY", "xai-key");
+    let tts_config = hermes_tools::media::media_config(&fixture.profile).tts;
+    let connector = TungsteniteStreamingTtsWebSocketConnector::default()
+        .with_poll_timeout(Duration::from_millis(100));
+    let audio = stream_xai_sentence(&fixture.profile, &tts_config, "Hello stream.", &connector)
+        .await
+        .unwrap();
+    assert_eq!(audio.provider, "xai");
+    assert_eq!(audio.sample_rate, 24_000);
+    assert_eq!(audio.chunks, vec![vec![1, 0, 2, 0]]);
+    tts_server.2.join().unwrap();
+    let (uri, headers) = tts_captured.lock().unwrap().clone().unwrap();
+    assert!(uri.starts_with("/tts?"), "{uri}");
+    assert!(uri.contains("voice=test-voice"), "{uri}");
+    assert!(uri.contains("language=en"), "{uri}");
+    assert!(uri.contains("codec=pcm"), "{uri}");
+    assert!(uri.contains("sample_rate=24000"), "{uri}");
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some("Bearer xai-key")
+    );
+
+    // OpenAI Realtime streaming STT through the bundled tungstenite connector.
+    let stt_server = spawn_ws_server(|ws| {
+        Box::pin(async move {
+            let (mut sink, mut stream) = ws.split();
+            let open = ws_text(&mut stream).await;
+            assert_eq!(open["type"], json!("session.update"));
+            assert_eq!(open["session"]["type"], json!("transcription"));
+            let append = ws_text(&mut stream).await;
+            assert_eq!(append["type"], json!("input_audio_buffer.append"));
+            assert!(
+                append["audio"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            );
+            let commit = ws_text(&mut stream).await;
+            assert_eq!(commit, json!({"type": "input_audio_buffer.commit"}));
+            sink.send(Message::Text(
+                json!({"type": "response.input_audio_transcription.delta", "delta": "hel"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            sink.send(Message::Text(
+                json!({
+                    "type": "response.input_audio_transcription.completed",
+                    "transcript": "hello world"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        })
+    });
+    let stt_port = stt_server.0;
+    let stt_captured = Arc::clone(&stt_server.1);
+    let fixture = Fixture::new(&format!(
+        "stt:\n  provider: openai\n  streaming: true\n  openai:\n    base_url: http://127.0.0.1:{stt_port}/v1\n"
+    ));
+    fixture.env("OPENAI_API_KEY", "openai-key");
+    let partials: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let partials_for_cb = Arc::clone(&partials);
+    let stt_connector = TungsteniteStreamingConnector::default();
+    let mut session = open_streaming_session(
+        &fixture.profile,
+        &stt_connector,
+        Some(Box::new(move |text| {
+            partials_for_cb.lock().unwrap().push(text.to_owned());
+        })),
+    )
+    .expect("live STT session opens");
+    assert_eq!(session.provider(), "openai");
+    let mut pcm16 = Vec::new();
+    for sample in [0i16, 120, 240, 360] {
+        pcm16.extend_from_slice(&sample.to_le_bytes());
+    }
+    session.push_audio(&pcm16).unwrap();
+    let result = session.finalize();
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["transcript"], json!("hello world"));
+    assert_eq!(result["provider"], json!("openai"));
+    assert_eq!(partials.lock().unwrap().as_slice(), ["hel".to_owned()]);
+    drop(session);
+    stt_server.2.join().unwrap();
+    let (uri, headers) = stt_captured.lock().unwrap().clone().unwrap();
+    assert!(
+        uri.starts_with("/v1/realtime?intent=transcription"),
+        "{uri}"
+    );
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some("Bearer openai-key")
+    );
 }

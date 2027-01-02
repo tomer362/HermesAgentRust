@@ -24,6 +24,9 @@ use crate::media;
 use crate::media_providers;
 use crate::speech_streaming::{StreamingFrame, StreamingRecv};
 use crate::speech_text;
+use crate::streaming_ws::{
+    BlockingWebSocket, BlockingWebSocketConfig, WebSocketFrame, WebSocketRecv,
+};
 
 /// Per-sentence PCM byte cap, mirroring the sync providers' 16 MiB bounded-body invariant.
 pub const STREAM_SENTENCE_BYTE_CAP: usize = 16 * 1024 * 1024;
@@ -51,6 +54,9 @@ pub const INTERRUPT_TTL_SECONDS: u64 = 120;
 const MAX_STREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_EMPTY_XAI_RECV_POLLS: usize = 1024;
+/// Poll slice used by the bundled xAI WebSocket adapter so `MAX_EMPTY_XAI_RECV_POLLS` spans ~60s.
+const TTS_WS_POLL_TIMEOUT: Duration = Duration::from_millis(60);
+const MANAGED_OPENAI_TTS_MODELS: [&str; 3] = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"];
 
 static RATE_PARAM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[;\s])rate\s*=\s*(\d+)").expect("rate param regex"));
@@ -345,6 +351,75 @@ impl StreamingTtsWebSocketConnector for NoStreamingTtsWebSocketConnector {
     }
 }
 
+/// Bundled `tokio-tungstenite` WebSocket connector for xAI streaming TTS.
+#[derive(Clone, Copy, Debug)]
+pub struct TungsteniteStreamingTtsWebSocketConnector {
+    config: BlockingWebSocketConfig,
+    poll_timeout: Duration,
+}
+
+impl Default for TungsteniteStreamingTtsWebSocketConnector {
+    fn default() -> Self {
+        Self {
+            config: BlockingWebSocketConfig::default(),
+            poll_timeout: TTS_WS_POLL_TIMEOUT,
+        }
+    }
+}
+
+impl TungsteniteStreamingTtsWebSocketConnector {
+    pub fn new(config: BlockingWebSocketConfig) -> Self {
+        Self {
+            config,
+            poll_timeout: TTS_WS_POLL_TIMEOUT,
+        }
+    }
+
+    pub fn with_poll_timeout(mut self, poll_timeout: Duration) -> Self {
+        self.poll_timeout = poll_timeout;
+        self
+    }
+}
+
+struct TungsteniteTtsSocket {
+    socket: BlockingWebSocket,
+    poll_timeout: Duration,
+}
+
+impl StreamingTtsWebSocket for TungsteniteTtsSocket {
+    fn send_text(&mut self, message: &str) -> Result<(), String> {
+        self.socket.send_text(message)
+    }
+
+    fn recv(&mut self) -> StreamingRecv {
+        match self.socket.recv_timeout(self.poll_timeout) {
+            WebSocketRecv::Frame(WebSocketFrame::Text(text)) => {
+                StreamingRecv::Frame(StreamingFrame::Text(text))
+            }
+            WebSocketRecv::Frame(WebSocketFrame::Binary(bytes)) => {
+                StreamingRecv::Frame(StreamingFrame::Binary(bytes))
+            }
+            WebSocketRecv::Empty => StreamingRecv::Empty,
+            WebSocketRecv::Closed => StreamingRecv::Closed,
+            WebSocketRecv::Error(error) => StreamingRecv::Error(error),
+        }
+    }
+}
+
+impl StreamingTtsWebSocketConnector for TungsteniteStreamingTtsWebSocketConnector {
+    fn connect(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Box<dyn StreamingTtsWebSocket>, String> {
+        let socket = BlockingWebSocket::connect(url, headers, self.config)?;
+        Ok(Box::new(TungsteniteTtsSocket {
+            socket,
+            poll_timeout: self.poll_timeout,
+        }))
+    }
+}
+
 /// Resolved streaming provider (availability already checked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamingTtsProvider {
@@ -397,9 +472,21 @@ fn managed_selection(config: &TtsConfig) -> bool {
         == Some(media_providers::NOUS_MANAGED_PROVIDER)
 }
 
-fn openai_available(profile: &Path, config: &TtsConfig) -> bool {
+fn openai_available(
+    profile: &Path,
+    config: &TtsConfig,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> bool {
     if managed_selection(config) {
-        return false;
+        return media_providers::resolve_openai_audio_gateway(
+            profile,
+            "tts",
+            Some(media_providers::NOUS_MANAGED_PROVIDER),
+            gateway,
+        )
+        .ok()
+        .flatten()
+        .is_some();
     }
     media::resolve_secret(
         profile,
@@ -434,6 +521,7 @@ fn instantiate_provider(
     profile: &Path,
     config: &TtsConfig,
     name: &str,
+    gateway: &dyn media_providers::ManagedGateway,
 ) -> Option<StreamingTtsProvider> {
     match name {
         "elevenlabs" if elevenlabs_available(profile) => Some(StreamingTtsProvider::ElevenLabs {
@@ -442,9 +530,11 @@ fn instantiate_provider(
         "gemini" if gemini_available(profile) => Some(StreamingTtsProvider::Gemini {
             sample_rate: DEFAULT_STREAMING_SAMPLE_RATE,
         }),
-        "openai" if openai_available(profile, config) => Some(StreamingTtsProvider::OpenAi {
-            sample_rate: openai_initial_sample_rate(config),
-        }),
+        "openai" if openai_available(profile, config, gateway) => {
+            Some(StreamingTtsProvider::OpenAi {
+                sample_rate: openai_initial_sample_rate(config),
+            })
+        }
         "xai" if xai_available(profile) => Some(StreamingTtsProvider::Xai {
             sample_rate: DEFAULT_XAI_SAMPLE_RATE,
         }),
@@ -452,19 +542,36 @@ fn instantiate_provider(
     }
 }
 
-/// Resolve a ready streaming provider for the configured provider (or `preferred`).
-/// `tts.streaming.provider: auto` picks the first available in [`STREAMING_PROVIDER_PRIORITY`];
-/// a pinned name never substitutes another provider; an absent pinned/configured streamer
-/// returns `None` so callers use the sync per-sentence path without changing the user's voice.
+/// Resolve a ready streaming provider for the configured provider (or `preferred`) using the
+/// environment-backed managed gateway for `tts.provider: nous`.
 pub fn resolve_streaming_provider(
     profile: &Path,
     config: &TtsConfig,
     preferred: Option<&str>,
 ) -> Option<StreamingTtsProvider> {
+    resolve_streaming_provider_with_gateway(
+        profile,
+        config,
+        preferred,
+        &media_providers::EnvManagedGateway,
+    )
+}
+
+/// Resolve a ready streaming provider with an injectable managed gateway. `tts.streaming.provider: auto`
+/// picks the first available in [`STREAMING_PROVIDER_PRIORITY`]; a pinned name never substitutes
+/// another provider; an explicit managed `nous` selection routes through the `openai-audio`
+/// gateway stream; an absent pinned/configured streamer returns `None` so callers use the sync
+/// per-sentence path without changing the user's voice.
+pub fn resolve_streaming_provider_with_gateway(
+    profile: &Path,
+    config: &TtsConfig,
+    preferred: Option<&str>,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> Option<StreamingTtsProvider> {
     let pinned = config.streaming.provider.trim().to_ascii_lowercase();
     if pinned == "auto" {
         for name in STREAMING_PROVIDER_PRIORITY {
-            if let Some(provider) = instantiate_provider(profile, config, name) {
+            if let Some(provider) = instantiate_provider(profile, config, name, gateway) {
                 return Some(provider);
             }
         }
@@ -477,11 +584,24 @@ pub fn resolve_streaming_provider(
     } else {
         configured_provider(config)
     };
-    instantiate_provider(profile, config, &name)
+    let name = if name == media_providers::NOUS_MANAGED_PROVIDER {
+        "openai".to_owned()
+    } else {
+        name
+    };
+    instantiate_provider(profile, config, &name, gateway)
 }
 
 pub fn streaming_available(profile: &Path, config: &TtsConfig) -> bool {
-    resolve_streaming_provider(profile, config, None).is_some()
+    streaming_available_with_gateway(profile, config, &media_providers::EnvManagedGateway)
+}
+
+pub fn streaming_available_with_gateway(
+    profile: &Path,
+    config: &TtsConfig,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> bool {
+    resolve_streaming_provider_with_gateway(profile, config, None, gateway).is_some()
 }
 
 pub fn openai_streaming_url(base_url: &str) -> String {
@@ -542,24 +662,71 @@ pub fn openai_streaming_request(
     config: &TtsConfig,
     text: &str,
 ) -> Option<HttpStreamingRequest> {
-    let api_key = media::resolve_secret(
+    openai_streaming_request_with_gateway(
         profile,
-        &config.openai.api_key,
-        &config.openai.key_env,
-        &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
-    )?;
-    let base_url = media::endpoint_override(
-        profile,
-        &config.openai.base_url,
-        &["TTS_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
-        DEFAULT_OPENAI_BASE_URL,
-    );
-    let model = config.openai.model.trim();
-    let model = if model.is_empty() {
-        DEFAULT_OPENAI_TTS_MODEL
+        config,
+        text,
+        &media_providers::EnvManagedGateway,
+    )
+    .ok()
+}
+
+/// Build the streaming OpenAI speech request with an injectable managed gateway. Explicit
+/// managed `nous` selections ignore direct keys and route through `{gateway_origin}/v1` with
+/// the gateway user token, coercing unsupported models to `gpt-4o-mini-tts` unless the user
+/// pointed `tts.openai.base_url` at their own endpoint (matching the sync TTS path).
+pub fn openai_streaming_request_with_gateway(
+    profile: &Path,
+    config: &TtsConfig,
+    text: &str,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> Result<HttpStreamingRequest, String> {
+    let (base_url, api_key, managed) = if managed_selection(config) {
+        let route = media_providers::resolve_openai_audio_gateway(
+            profile,
+            "tts",
+            Some(media_providers::NOUS_MANAGED_PROVIDER),
+            gateway,
+        )?
+        .ok_or_else(|| {
+            media_providers::selection_error(
+                "tts",
+                media_providers::NOUS_MANAGED_PROVIDER,
+                "the Nous Tool Gateway is not available (not entitled or unreachable)",
+            )
+        })?;
+        (route.v1_origin(), route.user_token, true)
     } else {
-        model
+        let api_key = media::resolve_secret(
+            profile,
+            &config.openai.api_key,
+            &config.openai.key_env,
+            &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+        )
+        .ok_or_else(|| {
+            "Neither tts.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set"
+                .to_owned()
+        })?;
+        let base_url = media::endpoint_override(
+            profile,
+            &config.openai.base_url,
+            &["TTS_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
+            DEFAULT_OPENAI_BASE_URL,
+        );
+        (base_url, api_key, false)
     };
+    let model = config.openai.model.trim();
+    let mut model = if model.is_empty() {
+        DEFAULT_OPENAI_TTS_MODEL.to_owned()
+    } else {
+        model.to_owned()
+    };
+    if managed
+        && config.openai.base_url.trim().is_empty()
+        && !MANAGED_OPENAI_TTS_MODELS.contains(&model.as_str())
+    {
+        model = DEFAULT_OPENAI_TTS_MODEL.to_owned();
+    }
     let voice = config.openai.voice.trim();
     let voice = if voice.is_empty() {
         DEFAULT_OPENAI_TTS_VOICE
@@ -582,7 +749,7 @@ pub fn openai_streaming_request(
     }
     let mut headers = json_headers(&[("Content-Type", "application/json")]);
     headers.insert("Authorization".to_owned(), format!("Bearer {api_key}"));
-    Some(HttpStreamingRequest {
+    Ok(HttpStreamingRequest {
         url: openai_streaming_url(&base_url),
         headers,
         body: Value::Object(body),
@@ -776,10 +943,24 @@ pub async fn stream_openai_sentence(
     text: &str,
     http: &dyn StreamingTtsHttp,
 ) -> Result<StreamedAudio, String> {
-    let request = openai_streaming_request(profile, config, text).ok_or_else(|| {
-        "Neither tts.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set"
-            .to_owned()
-    })?;
+    stream_openai_sentence_with_gateway(
+        profile,
+        config,
+        text,
+        http,
+        &media_providers::EnvManagedGateway,
+    )
+    .await
+}
+
+pub async fn stream_openai_sentence_with_gateway(
+    profile: &Path,
+    config: &TtsConfig,
+    text: &str,
+    http: &dyn StreamingTtsHttp,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> Result<StreamedAudio, String> {
+    let request = openai_streaming_request_with_gateway(profile, config, text, gateway)?;
     let response = http.post(&request).await?;
     if !(200..300).contains(&response.status) {
         return Err(http_error("OpenAI streaming TTS", &response));
@@ -951,12 +1132,38 @@ pub async fn stream_sentence(
     http: &dyn StreamingTtsHttp,
     websocket: &dyn StreamingTtsWebSocketConnector,
 ) -> Result<Option<StreamedAudio>, String> {
-    let Some(provider) = resolve_streaming_provider(profile, config, preferred) else {
+    stream_sentence_with_gateway(
+        profile,
+        config,
+        preferred,
+        text,
+        http,
+        websocket,
+        &media_providers::EnvManagedGateway,
+    )
+    .await
+}
+
+/// Resolve the active streaming provider and synthesize one sentence through its wire using an
+/// injectable managed gateway. Returns `Ok(None)` when no streamer matches (caller keeps the
+/// sync per-sentence path).
+pub async fn stream_sentence_with_gateway(
+    profile: &Path,
+    config: &TtsConfig,
+    preferred: Option<&str>,
+    text: &str,
+    http: &dyn StreamingTtsHttp,
+    websocket: &dyn StreamingTtsWebSocketConnector,
+    gateway: &dyn media_providers::ManagedGateway,
+) -> Result<Option<StreamedAudio>, String> {
+    let Some(provider) =
+        resolve_streaming_provider_with_gateway(profile, config, preferred, gateway)
+    else {
         return Ok(None);
     };
     let audio = match provider {
         StreamingTtsProvider::OpenAi { .. } => {
-            stream_openai_sentence(profile, config, text, http).await?
+            stream_openai_sentence_with_gateway(profile, config, text, http, gateway).await?
         }
         StreamingTtsProvider::Gemini { .. } => {
             stream_gemini_sentence(profile, config, text, http).await?
@@ -1491,5 +1698,88 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("HTTP 500"), "{error}");
         assert!(error.contains("synthesis exploded"), "{error}");
+    }
+
+    struct FakeGateway {
+        route: Option<media_providers::ManagedRoute>,
+    }
+
+    impl media_providers::ManagedGateway for FakeGateway {
+        fn resolve(&self, vendor: &str, _profile: &Path) -> Option<media_providers::ManagedRoute> {
+            (vendor == "openai-audio")
+                .then(|| self.route.clone())
+                .flatten()
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_nous_streaming_tts_routes_through_gateway_and_coerces_model() {
+        let dir = profile_with_env("OPENAI_API_KEY=direct-key\n");
+        let mut config = TtsConfig::default();
+        config.provider = "nous".to_owned();
+        config.openai.model = "unsupported-managed-model".to_owned();
+        config.openai.language = "en".to_owned();
+        let gateway = FakeGateway {
+            route: Some(media_providers::ManagedRoute {
+                vendor: "openai-audio".to_owned(),
+                gateway_origin: "http://gateway.test".to_owned(),
+                user_token: "nous-token".to_owned(),
+            }),
+        };
+        assert_eq!(
+            resolve_streaming_provider_with_gateway(dir.path(), &config, None, &gateway)
+                .unwrap()
+                .name(),
+            "openai"
+        );
+        assert!(streaming_available_with_gateway(
+            dir.path(),
+            &config,
+            &gateway
+        ));
+        let fake = FakeHttp::responding(HttpStreamingResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            chunks: vec![vec![3, 0]],
+        });
+        let audio = stream_openai_sentence_with_gateway(
+            dir.path(),
+            &config,
+            "Managed sentence.",
+            &fake,
+            &gateway,
+        )
+        .await
+        .unwrap();
+        assert_eq!(audio.chunks, vec![vec![3, 0]]);
+        {
+            let requests = fake.requests.lock().unwrap();
+            let request = &requests[0];
+            assert_eq!(request.url, "http://gateway.test/v1/audio/speech");
+            assert_eq!(request.headers["Authorization"], "Bearer nous-token");
+            assert_eq!(request.body["model"], "gpt-4o-mini-tts");
+            assert_eq!(request.body["input"], "Managed sentence.");
+            assert_eq!(request.body["response_format"], "pcm");
+            assert_eq!(request.body["lang_code"], "en");
+        }
+
+        // Explicit managed selections ignore direct keys when the gateway is unavailable.
+        let missing = FakeGateway { route: None };
+        let error = stream_openai_sentence_with_gateway(dir.path(), &config, "hi", &fake, &missing)
+            .await
+            .unwrap_err();
+        assert!(error.contains("tts is configured to use nous"), "{error}");
+        assert!(
+            resolve_streaming_provider_with_gateway(dir.path(), &config, None, &missing).is_none()
+        );
+
+        // Env-backed gateway resolution drives the default public wrapper too.
+        let env_dir = profile_with_env(
+            "TOOL_GATEWAY_USER_TOKEN=env-token\nOPENAI_AUDIO_GATEWAY_URL=http://env-gateway.test\n",
+        );
+        let request = openai_streaming_request(env_dir.path(), &config, "env route").unwrap();
+        assert_eq!(request.url, "http://env-gateway.test/v1/audio/speech");
+        assert_eq!(request.headers["Authorization"], "Bearer env-token");
+        assert_eq!(request.body["model"], "gpt-4o-mini-tts");
     }
 }
