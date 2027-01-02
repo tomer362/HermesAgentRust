@@ -72,6 +72,8 @@ pub struct ClientOptions {
     pub call_context: Option<Arc<CallContextSlot>>,
     /// Optional cache for MCP image/audio/resource binary blobs.
     pub blob_cache: Option<Arc<dyn McpBlobCache>>,
+    /// Optional bounded TTL cache for resource/prompt text responses.
+    pub response_cache: Option<Arc<dyn super::response_cache::McpResponseCache>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -86,6 +88,7 @@ impl std::fmt::Debug for ClientOptions {
             .field("progress", &self.progress.is_some())
             .field("call_context", &self.call_context.is_some())
             .field("blob_cache", &self.blob_cache.is_some())
+            .field("response_cache", &self.response_cache.is_some())
             .finish()
     }
 }
@@ -1535,6 +1538,9 @@ impl McpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(uri.to_owned());
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_resource(uri);
+        }
         Ok(())
     }
 
@@ -1566,6 +1572,9 @@ impl McpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(uri);
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_resource(uri);
+        }
         Ok(())
     }
 
@@ -2411,6 +2420,15 @@ impl McpClient {
                 data: None,
             });
         }
+        if let Some(cached) = self
+            .options
+            .response_cache
+            .as_deref()
+            .and_then(|cache| cache.get_resource(&self.server_name, uri))
+            .filter(|value| value.is_object())
+        {
+            return Ok(ResourceReadResult::from_json(&cached));
+        }
         let timeout = self.tool_timeout;
         let result = self
             .request("resources/read", Some(json!({"uri": uri})), timeout)
@@ -2419,6 +2437,9 @@ impl McpClient {
             return Err(McpError::Protocol(
                 "resources/read result was not a JSON object".to_owned(),
             ));
+        }
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.put_resource(&self.server_name, uri, result.clone());
         }
         Ok(ResourceReadResult::from_json(&result))
     }
@@ -2454,6 +2475,15 @@ impl McpClient {
                 "get_prompt arguments must be an object".to_owned(),
             ));
         };
+        if let Some(cached) = self
+            .options
+            .response_cache
+            .as_deref()
+            .and_then(|cache| cache.get_prompt(&self.server_name, name, &arguments))
+            .filter(|value| value.is_object())
+        {
+            return Ok(PromptGetResult::from_json(&cached));
+        }
         let timeout = self.tool_timeout;
         let result = self
             .request(
@@ -2466,6 +2496,9 @@ impl McpClient {
             return Err(McpError::Protocol(
                 "prompts/get result was not a JSON object".to_owned(),
             ));
+        }
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.put_prompt(&self.server_name, name, &arguments, result.clone());
         }
         Ok(PromptGetResult::from_json(&result))
     }
@@ -2651,6 +2684,9 @@ impl McpClient {
             &self.closed,
             McpError::Closed("client shut down".to_owned()),
         );
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            cache.invalidate_all();
+        }
     }
 }
 

@@ -131,6 +131,27 @@ impl InboundDispatcher {
 
     /// Broadcast one notification and deliver parsed progress/cancelled data to injected hooks.
     pub fn emit_notification(&self, method: &str, params: Option<Value>) {
+        if let Some(cache) = self.options.response_cache.as_deref() {
+            match method {
+                "notifications/resources/list_changed" => cache.invalidate_resources(),
+                "notifications/prompts/list_changed" => cache.invalidate_prompts(),
+                "notifications/resources/updated" => {
+                    if let Some(uri) = params
+                        .as_ref()
+                        .and_then(|value| value.get("uri"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|uri| !uri.is_empty())
+                    {
+                        cache.invalidate_resource(uri);
+                    } else {
+                        // A malformed update cannot identify one URI; invalidate conservatively.
+                        cache.invalidate_resources();
+                    }
+                }
+                _ => {}
+            }
+        }
         if method == "notifications/progress"
             && let Some(update) = params.as_ref().and_then(ProgressUpdate::from_params)
             && let Some(handler) = self.options.progress.as_ref()

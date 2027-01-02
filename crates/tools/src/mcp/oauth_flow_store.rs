@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::oauth::safe_filename;
 
@@ -25,8 +26,47 @@ const MAX_FLOW_ID_CHARS: usize = 128;
 const MAX_SERVER_NAME_CHARS: usize = 256;
 const MAX_AUTH_URL_CHARS: usize = 8192;
 const MAX_ERROR_CHARS: usize = 2048;
+const MAX_FLOW_TOOLS: usize = 64;
+const MAX_FLOW_TOOL_NAME_CHARS: usize = 128;
+const MAX_FLOW_TOOL_DESCRIPTION_CHARS: usize = 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Bound persisted tool rows to upstream's `{name, description}` shape.
+pub fn normalize_flow_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|row| {
+            let object = row.as_object()?;
+            let name = object.get("name")?.as_str()?.trim();
+            if name.is_empty() || name.chars().any(char::is_control) {
+                return None;
+            }
+            let name: String = name.chars().take(MAX_FLOW_TOOL_NAME_CHARS).collect();
+            let description = object
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let description: String = description
+                .chars()
+                .filter(|ch| *ch != '\0')
+                .take(MAX_FLOW_TOOL_DESCRIPTION_CHARS)
+                .collect();
+            Some(json!({"name": name, "description": description}))
+        })
+        .take(MAX_FLOW_TOOLS)
+        .collect()
+}
+
+/// Normalize a persisted discovery error (bounded, NUL-free, empty -> None).
+pub fn normalize_discovery_error(message: Option<&str>) -> Option<String> {
+    let filtered: String = message?.chars().filter(|ch| *ch != '\0').collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_ERROR_CHARS).collect())
+}
 
 /// One persisted flow snapshot. `status` is one of `pending`, `approved`, `error`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +81,12 @@ pub struct OAuthFlowRecord {
     pub created_at: f64,
     #[serde(default)]
     pub updated_at: f64,
+    /// Discovered tool rows retained across restarts for terminal approvals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    /// Sanitized discovery error attached to an approved flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_error: Option<String>,
 }
 
 impl OAuthFlowRecord {
@@ -77,6 +123,38 @@ impl OAuthFlowRecord {
             && message.chars().count() > MAX_ERROR_CHARS
         {
             return Err("error_message is too long".to_owned());
+        }
+        if self.tools.len() > MAX_FLOW_TOOLS {
+            return Err("tools list is too long".to_owned());
+        }
+        for tool in &self.tools {
+            let Some(object) = tool.as_object() else {
+                return Err("tools entries must be {name, description} objects".to_owned());
+            };
+            let Some(name) = object.get("name").and_then(Value::as_str) else {
+                return Err("tool row is missing a name".to_owned());
+            };
+            if name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || name.chars().count() > MAX_FLOW_TOOL_NAME_CHARS
+            {
+                return Err("tool row name is invalid".to_owned());
+            }
+            if let Some(description) = object.get("description") {
+                let Some(description) = description.as_str() else {
+                    return Err("tool row description must be a string".to_owned());
+                };
+                if description.contains('\0')
+                    || description.chars().count() > MAX_FLOW_TOOL_DESCRIPTION_CHARS
+                {
+                    return Err("tool row description is invalid".to_owned());
+                }
+            }
+        }
+        if let Some(message) = self.discovery_error.as_deref()
+            && (message.chars().count() > MAX_ERROR_CHARS || message.contains('\0'))
+        {
+            return Err("discovery_error is invalid or too long".to_owned());
         }
         if !self.created_at.is_finite() || self.created_at < 0.0 {
             return Err("created_at must be a finite timestamp".to_owned());
@@ -327,6 +405,8 @@ mod tests {
             error_message: None,
             created_at: 100.0,
             updated_at: 100.0,
+            tools: Vec::new(),
+            discovery_error: None,
         }
     }
 
@@ -348,6 +428,36 @@ mod tests {
         let mut bad = record("flow-1", "pending");
         bad.created_at = f64::NAN;
         assert!(bad.validate().is_err());
+
+        // Tool rows and discovery_error are bounded and shape-checked.
+        let mut with_tools = record("flow-tools", "approved");
+        with_tools.tools = normalize_flow_tools(&[
+            json!({"name": "echo", "description": "Echo"}),
+            json!({"name": "  ", "description": "drop"}),
+            json!({"name": "no-description"}),
+        ]);
+        assert_eq!(with_tools.tools.len(), 2);
+        assert_eq!(with_tools.tools[1]["description"], json!(""));
+        with_tools.discovery_error = normalize_discovery_error(Some("  HTTP 401 \0 "));
+        assert_eq!(with_tools.discovery_error.as_deref(), Some("HTTP 401"));
+        assert!(with_tools.validate().is_ok());
+
+        let mut too_many = record("flow-many", "approved");
+        too_many.tools = (0..MAX_FLOW_TOOLS + 1)
+            .map(|index| json!({"name": format!("tool-{index}"), "description": ""}))
+            .collect();
+        assert!(too_many.validate().is_err());
+        let mut bad_tool = record("flow-bad", "approved");
+        bad_tool.tools = vec![json!({"name": "bad\nname"})];
+        assert!(bad_tool.validate().is_err());
+        let mut bad_description = record("flow-bad-desc", "approved");
+        bad_description.tools = vec![
+            json!({"name": "ok", "description": "x".repeat(MAX_FLOW_TOOL_DESCRIPTION_CHARS + 1)}),
+        ];
+        assert!(bad_description.validate().is_err());
+        let mut bad_discovery = record("flow-bad-discovery", "approved");
+        bad_discovery.discovery_error = Some("x".repeat(MAX_ERROR_CHARS + 1));
+        assert!(bad_discovery.validate().is_err());
     }
 
     #[test]

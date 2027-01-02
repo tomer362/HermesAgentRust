@@ -275,15 +275,32 @@ install:
     assert_eq!(demo["installed"], true);
     assert_eq!(demo["enabled"], true);
 
-    // Unknown and git-backed entries fail cleanly.
+    // Unknown catalog entries fail cleanly; git-backed entries need a real git binary on PATH.
     let unknown = cli(&state, &catalog, &["mcp", "install", "missing"]);
     assert!(!unknown.status.success());
     assert!(
         format!("{}{}", stdout(&unknown), stderr(&unknown)).contains("Unknown MCP catalog entry")
     );
-    let git = cli(&state, &catalog, &["mcp", "install", "gitty"]);
+    let empty_bin = temporary.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let git = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["mcp", "install", "gitty"])
+        .env("HERMES_OPTIONAL_MCPS", &catalog)
+        .env("PATH", &empty_bin)
+        .output()
+        .unwrap();
     assert!(!git.status.success());
-    assert!(format!("{}{}", stdout(&git), stderr(&git)).contains("git bootstrap install"));
+    let merged = format!("{}{}", stdout(&git), stderr(&git));
+    assert!(merged.contains("git is required"), "{merged}");
+    assert!(
+        get_path(&config(&profile), "mcp_servers.gitty")
+            .unwrap()
+            .is_none()
+    );
 
     // Logout clears a quarantined token record along with client/metadata state.
     let token_dir = profile.join("mcp-tokens");
@@ -319,6 +336,97 @@ fn bare_mcp_prints_catalog_picker_table_when_non_interactive() {
     assert!(text.contains("demo"), "{text}");
     assert!(text.contains("local"), "{text}");
     assert!(text.contains("custom \u{2014} disabled"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_bootstrap_install_clones_bootstraps_and_replaces_existing_clone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let catalog = temporary.path().join("optional-mcps");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let bin = temporary.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let git_log = temporary.path().join("git.log");
+    let fake_git = bin.join("git");
+    std::fs::write(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nif [ \"$1\" = \"clone\" ]; then\n  for last; do :; done\n  mkdir -p \"$last\"\n  printf cloned > \"$last/cloned.txt\"\nfi\nexit 0\n",
+            git_log.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&fake_git).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake_git, permissions).unwrap();
+
+    write_manifest(
+        &catalog,
+        "gitty",
+        r#"
+manifest_version: 1
+name: gitty
+description: Git backed MCP
+transport:
+  type: stdio
+  command: "${INSTALL_DIR}/run"
+auth:
+  type: none
+install:
+  type: git
+  url: https://example.test/repo.git
+  ref: main
+  bootstrap:
+    - "printf booted > booted.txt"
+"#,
+    );
+    let system_path = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{system_path}", bin.display());
+    let run_install = || {
+        Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--profile")
+            .arg("coder")
+            .args(["mcp", "install", "gitty"])
+            .env("HERMES_OPTIONAL_MCPS", &catalog)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let installed = run_install();
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    let clone = std::fs::canonicalize(profile.join("mcp-installs").join("gitty")).unwrap();
+    assert!(clone.join("cloned.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(clone.join("booted.txt")).unwrap(),
+        "booted"
+    );
+    let stored = config(&profile);
+    let entry = get_path(&stored, "mcp_servers.gitty").unwrap().unwrap();
+    assert_eq!(
+        entry["command"],
+        serde_json::json!(clone.join("run").to_string_lossy())
+    );
+    let log = std::fs::read_to_string(&git_log).unwrap();
+    assert!(log.contains("--depth\n1\n--branch\nmain"), "{log}");
+    assert!(log.contains("https://example.test/repo.git"), "{log}");
+
+    // Idempotent reinstall replaces the checkout (stale file disappears, bootstrap reruns).
+    std::fs::write(clone.join("stale.txt"), "old").unwrap();
+    let reinstalled = run_install();
+    assert!(reinstalled.status.success(), "{}", stderr(&reinstalled));
+    assert!(!clone.join("stale.txt").exists());
+    assert!(clone.join("cloned.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(clone.join("booted.txt")).unwrap(),
+        "booted"
+    );
 }
 
 #[cfg(unix)]
