@@ -809,6 +809,14 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[derive(Clone, Default)]
     struct QueueTransport {
         requests: Arc<Mutex<Vec<PortalHttpRequest>>>,
@@ -893,6 +901,7 @@ mod tests {
 
     #[test]
     fn guest_mint_creates_persists_and_exchanges_without_network() {
+        let _guard = test_lock();
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(profile.join("config.yaml"), "nous:\n  guest: true\n").unwrap();
@@ -942,6 +951,7 @@ mod tests {
 
     #[test]
     fn guest_mint_inference_token_writes_access_token_and_secret_header() {
+        let _guard = test_lock();
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(profile.join("config.yaml"), "nous:\n  guest: true\n").unwrap();
@@ -978,6 +988,7 @@ mod tests {
 
     #[test]
     fn guest_mint_errors_are_memoized_with_cooldown_and_wait_copy() {
+        let _guard = test_lock();
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(profile.join("config.yaml"), "nous:\n  guest: true\n").unwrap();
@@ -1010,6 +1021,7 @@ mod tests {
 
     #[test]
     fn guest_mint_terminal_refusal_ends_pending_and_does_not_retry() {
+        let _guard = test_lock();
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(profile.join("config.yaml"), "nous:\n  guest: true\n").unwrap();
@@ -1031,6 +1043,7 @@ mod tests {
 
     #[test]
     fn guest_mint_resumes_exchange_from_stored_anon_token() {
+        let _guard = test_lock();
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path();
         std::fs::write(profile.join("config.yaml"), "nous:\n  guest: true\n").unwrap();
