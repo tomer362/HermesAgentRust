@@ -317,18 +317,18 @@ with deterministic loopback fake-CDP/fake-driver/fake-process tests.
 
 ## Remaining gaps
 
-- **Browser launcher/backends**: launcher seams plus holder leases/handover exist, and
-  `browser_exec` resolves cloud provider sessions through `CloudSessionLifecycle` and now
-  auto-launches the consented real profile with a fresh local-browser fallback when
-  `browser.use_real_profile` is on; general consent-off local Chromium/Lightpanda auto-launch,
-  auto-install PM Chromium, `DevToolsActivePort` harvesting during doctor `--live`, on-demand
-  retry of a closed cloud session, cloud signed-URL refresh, and hybrid local sidecar routing
-  for private URLs (`browser.auto_local_for_private_urls` sidecar creation) remain absent;
-  managed Nous gateway auth/idempotency keys are also unported. `/browser connect` validates/
-  probes an existing endpoint but does not launch a local debug browser when the default port
-  is unreachable. Proxy support is HTTP CONNECT only (no TLS-to-proxy, system proxy discovery
-  or client certs); Lightpanda's `--http-cache-dir` support probe and orphan reaper are not
-  ported. Browser Use Python harness/daemon and `BU_*` env contract are absent.
+- **Browser launcher/backends**: launcher seams, holder leases/handover, Lightpanda
+  `--http-cache-dir` help-probe gating and orphan reaper, doctor `--live` `DevToolsActivePort`
+  harvesting, hybrid local sidecar routing for private URLs under a cloud provider
+  (`browser.auto_local_for_private_urls`, reusing the sidecar launch), and on-demand refresh of a
+  closed/expired cloud session when a CDP connect fails are implemented with deterministic seams.
+  Still unported: general consent-off fresh local Chromium/Lightpanda auto-launch (consent-off
+  profiles without an endpoint still report the missing endpoint unless a cloud provider or
+  sidecar applies), auto-install PM Chromium, launching a local debug browser from `/browser
+  connect` when the default port is unreachable, and managed Nous gateway auth/idempotency keys.
+  Proxy support is HTTP CONNECT only (no TLS-to-proxy, system proxy discovery or client certs);
+  Browser Use Python harness/daemon and `BU_*` env contract are absent. Lightpanda's orphan reaper
+  treats records owned by the current process as live (it has no global tracked-server registry).
 - **Real profile**: snapshot/classification/Local-State/login-metadata seams, SQLite
   online-backup for auth DBs, the real-binary launch seam, cookie-survival verification,
   session-layer real-profile launch with fresh fallback + `real_profile_unavailable` note,
@@ -353,20 +353,22 @@ with deterministic loopback fake-CDP/fake-driver/fake-process tests.
   explicit page-side probe for a dialog already open before `Page.enable` are still absent.
 - **`browser_vault`**: encrypted local store plus unlocked external managers through the shared
   `VaultRuntime`, masked `save_login`, payment confirmation, address/card fills, matching-tab
-  origin selection, human-lease fence and read-only `browser:` saved-login handles are
-  implemented; preview/plugin page backends, the interactive add wizard, human-lease epoch
-  fencing of in-flight results, and external-manager unlocks performed in another process
-  transferring to the tool's fresh runtime remain unported. Saved-login CLI flows beyond
-  `hermes vault add/list/rm` remain upstream-only.
+  origin selection, human-lease admission/write checks with lease-epoch discard of in-flight
+  fill/save_login/enter_code results, and read-only `browser:` saved-login handles are
+  implemented; preview/plugin page backends, the interactive add wizard, and external-manager
+  unlocks performed in another process transferring to the tool's fresh runtime remain unported.
+  Saved-login CLI flows beyond `hermes vault add/list/rm` remain upstream-only.
 - **`computer_use`**: cua-driver stdio MCP transport, capability discovery + element-token
-  attach/stale refusal, AX-tree Markdown fallback, screenshot dedup/reset, daemon-ish
-  spawn/ready/proxy/reap lifecycle with injectable process seams, `doctor` and `permissions
-  grant` exist, and `install` validates an existing/override driver plus macOS app bundle
-  identity/registration; PM package acquisition, actually wiring the embedded daemon into the
-  default MCP backend for `bounded`/`unrestricted` modes, full screenshot persistence/
-  downscaling, cursor overlay tuning, plugin backend registry, Windows autostart repair and
-  some platform display/wayland doctor checks remain unported. The default backend still
-  fails closed; hosts/tests inject `CuaDriverMcpBackend` or a fake backend.
+  attach/stale refusal, AX-tree Markdown fallback, screenshot dedup/reset, capture persistence
+  under the owner-only profile cache with `max_image_dimension` downscaling through the pure-Rust
+  codec, cursor-overlay policy (`computer_use.no_overlay` auto/explicit) with a `--no-overlay`
+  driver help probe and embedded-daemon serve-arg forwarding, daemon-ish spawn/ready/proxy/reap
+  lifecycle with injectable process seams, `doctor` and `permissions grant` exist, and `install`
+  validates an existing/override driver plus macOS app bundle identity/registration; PM package
+  acquisition, actually wiring the embedded daemon into the default MCP backend for
+  `bounded`/`unrestricted` modes, plugin backend registry, Windows autostart repair and some
+  platform display/wayland doctor checks remain unported. The default backend still fails
+  closed; hosts/tests inject `CuaDriverMcpBackend` or a fake backend.
 - **Config/CLI surfaces**: `hermes tools` now has a numbered interactive picker for the
   port-supported providers (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`); `browser.connect`
   CLI/slash/dashboard commands, `computer-use status`, `computer-use install`, `computer-use
@@ -465,3 +467,31 @@ Added:
 Modified (narrow central edits): `crates/tools/src/browser/{mod,launch,real_profile}.rs`,
 `crates/cli/src/browser_cmd.rs`, `crates/cli/tests/browser_computer_use_cli.rs`, and this
 document. No files were moved or deleted and no `PORT_SPEC` file was edited.
+
+## Added / moved / deleted files (depth-5 extension)
+
+Added:
+- `crates/tools/src/browser/lightpanda.rs` — Lightpanda `--http-cache-dir` help probe and
+  orphan reaper over injectable process/help seams.
+
+Modified (narrow central edits):
+- `crates/tools/src/browser/{mod,launch,cloud,policy,vault}.rs` — Lightpanda probe wiring,
+  `DevToolsActivePort` harvest for doctor, cloud session `refresh` + connect-failure retry,
+  hybrid local sidecar routing for private URLs, vault human-lease epoch discard.
+- `crates/tools/src/computer_use/{mod,driver,daemon}.rs` — capture persistence/downscale and
+  overlay policy/probe/flag.
+- `crates/config/src/browser.rs` — `computer_use.no_overlay` parser.
+- `crates/cli/src/doctor_live.rs`, `crates/cli/tests/doctor_cli.rs` — harvested CDP probe.
+- `crates/tools/tests/browser_computer_use.rs` unchanged; `docs/parity/BROWSER_COMPUTER_USE_PARITY.md`
+  updated. No files were moved or deleted and no `PORT_SPEC` file was edited.
+
+Tests added in this extension: `browser/lightpanda.rs` (help-probe support, orphan reap/
+identity/corrupt-record/own-record/live-owner paths), `browser/launch.rs` (cache-flag probe
+on/off, harvest precedence configured → launch record → snapshot), `browser/cloud.rs` (refresh
+release+recreate), `browser/policy.rs` (`url_is_private` literals/suffixes/public hosts),
+`browser/mod.rs` loopback (hybrid sidecar routing/reuse/disable/override precedence, closed
+cloud session connect retry, vault lease-epoch discarded result), `computer_use/mod.rs`
+(downscale via `max_image_dimension`, owner-only persistence, cache pruning), `computer_use/
+driver.rs` (overlay auto/explicit policy, `--no-overlay` help probe/args), `computer_use/
+daemon.rs` (serve arg flag), `config/browser.rs` (`no_overlay` parsing), and
+`cli/tests/doctor_cli.rs` (doctor `--live` DevToolsActivePort harvest).

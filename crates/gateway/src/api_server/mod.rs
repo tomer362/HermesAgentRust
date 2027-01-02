@@ -377,8 +377,37 @@ struct GatewayState {
 impl GatewayState {
     fn from_environment(profile_name: Option<&str>, profile_root: PathBuf) -> Result<Self> {
         // Apply this profile's enabled external secret sources before reading credentials, with
-        // per-profile bookkeeping/revocation of any values a source stops supplying.
-        let _ = hermes_config::secret_sources::hydrate_profile_secret_sources(&profile_root);
+        // per-profile bookkeeping/revocation of any values a source stops supplying. Multiplex
+        // gateways serve sibling profiles too, so reconcile every profile in this tree with its
+        // own overlay/redaction scope and revoke removed profiles.
+        let secret_tree =
+            hermes_config::secret_sources::reconcile_profile_tree_builtin(&profile_root);
+        for profile_summary in &secret_tree.profiles {
+            for line in &profile_summary.status_lines {
+                let _ = crate::logging::append(
+                    &profile_summary.root,
+                    "gateway.log",
+                    "INFO",
+                    "hermes.secret_sources",
+                    "",
+                    line.trim_start(),
+                );
+            }
+        }
+        if !secret_tree.revoked_names.is_empty() {
+            let _ = crate::logging::append(
+                &profile_root,
+                "gateway.log",
+                "INFO",
+                "hermes.secret_sources",
+                "",
+                &format!(
+                    "revoked {} external secret name(s) for {} removed profile(s)",
+                    secret_tree.revoked_names.len(),
+                    secret_tree.revoked_profiles.len()
+                ),
+            );
+        }
         let api_key = hermes_config::credentials::get("API_SERVER_KEY").unwrap_or_default();
         ensure!(
             has_usable_api_key(&api_key),

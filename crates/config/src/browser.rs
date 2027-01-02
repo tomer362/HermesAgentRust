@@ -192,6 +192,7 @@ pub struct ComputerUseSettings {
     pub permission_mode: String,
     pub capability_manifest: String,
     pub allow_unsigned_driver: bool,
+    pub no_overlay: Option<bool>,
 }
 
 impl Default for ComputerUseSettings {
@@ -206,6 +207,7 @@ impl Default for ComputerUseSettings {
             permission_mode: "standard".to_owned(),
             capability_manifest: String::new(),
             allow_unsigned_driver: false,
+            no_overlay: None,
         }
     }
 }
@@ -227,6 +229,19 @@ impl ComputerUseSettings {
             "bounded".to_owned()
         } else {
             "standard".to_owned()
+        };
+        let no_overlay = match section
+            .and_then(|node| field(node, "no_overlay"))
+            .and_then(scalar)
+        {
+            Some(Scalar::Boolean(flag)) => Some(flag),
+            Some(Scalar::Integer(number)) => Some(number != 0),
+            Some(Scalar::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            },
+            _ => None,
         };
         Ok(Self {
             cua_telemetry: bool_or(section.and_then(|node| field(node, "cua_telemetry")), false),
@@ -257,6 +272,7 @@ impl ComputerUseSettings {
                 section.and_then(|node| field(node, "allow_unsigned_driver")),
                 false,
             ),
+            no_overlay,
         })
     }
 }
@@ -294,11 +310,16 @@ mod tests {
     #[test]
     fn computer_use_section_parses_and_clamps() {
         let parsed = ComputerUseSettings::parse(
-            "computer_use:\n  permission_mode: unrestricted\n  ax_max_elements: -5\n  capture_after_mode: vision\n",
+            "computer_use:\n  permission_mode: unrestricted\n  ax_max_elements: -5\n  capture_after_mode: vision\n  no_overlay: false\n",
         )
         .unwrap();
         assert_eq!(parsed.permission_mode, "standard");
         assert_eq!(parsed.ax_max_elements, 0);
         assert_eq!(parsed.capture_after_mode, "vision");
+        assert_eq!(parsed.no_overlay, Some(false));
+        let auto = ComputerUseSettings::parse("computer_use:\n  no_overlay: null\n").unwrap();
+        assert_eq!(auto.no_overlay, None);
+        let invalid = ComputerUseSettings::parse("computer_use:\n  no_overlay: nope\n").unwrap();
+        assert_eq!(invalid.no_overlay, None);
     }
 }

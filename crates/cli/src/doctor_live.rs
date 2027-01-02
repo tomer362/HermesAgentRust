@@ -174,13 +174,21 @@ async fn audio(kind: &str, config: &Value, env: &ProfileEnv, timeout: Duration) 
 }
 
 async fn probe_browser(root: &Path, timeout: Duration) -> Probe {
-    let raw = std::env::var("HERMES_DOCTOR_LIVE_BROWSER_URL")
+    let mut harvest_source: Option<String> = None;
+    let raw = match std::env::var("HERMES_DOCTOR_LIVE_BROWSER_URL")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .or_else(|| hermes_tools::browser::configured_cdp_url(root));
-    let Some(raw) = raw else {
-        return probe("Browser", "skip", "(not configured)");
+        .or_else(|| hermes_tools::browser::configured_cdp_url(root))
+    {
+        Some(raw) => raw,
+        None => match hermes_tools::browser::launch::harvest_devtools_endpoint(root) {
+            Some(harvested) => {
+                harvest_source = Some(harvested.source);
+                harvested.url
+            }
+            None => return probe("Browser", "skip", "(not configured)"),
+        },
     };
     let connectable = match hermes_tools::browser::overrides::connectable_cdp_url(&raw) {
         Ok(value) => value,
@@ -230,6 +238,7 @@ async fn probe_browser(root: &Path, timeout: Duration) -> Probe {
         };
         match client.get(&version_url).send().await {
             Ok(response) if response.status().is_success() => {
+                let status = response.status().as_u16();
                 match response.json::<Value>().await {
                     Ok(payload)
                         if payload
@@ -237,7 +246,13 @@ async fn probe_browser(root: &Path, timeout: Duration) -> Probe {
                             .and_then(Value::as_str)
                             .is_some_and(|url| !url.trim().is_empty()) =>
                     {
-                        probe("Browser", "pass", format!("(CDP discovery HTTP {})", 200))
+                        let detail = match &harvest_source {
+                            Some(source) => format!(
+                                "(CDP discovery HTTP {status} \u{2014} DevToolsActivePort via {source})"
+                            ),
+                            None => format!("(CDP discovery HTTP {status})"),
+                        };
+                        probe("Browser", "pass", detail)
                     }
                     Ok(_) => failed(
                         "Browser",

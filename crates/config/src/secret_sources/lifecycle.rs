@@ -31,6 +31,7 @@ pub struct HydrationSnapshot {
 #[derive(Clone)]
 struct ProfileSources {
     sources: BTreeMap<String, BTreeMap<String, String>>,
+    priority: Option<String>,
     last_hydrated_unix: f64,
 }
 
@@ -96,6 +97,7 @@ fn store_sources(
     lock: &mut BTreeMap<PathBuf, ProfileSources>,
     key: PathBuf,
     sources: BTreeMap<String, BTreeMap<String, String>>,
+    priority: Option<String>,
     now_unix: f64,
 ) {
     if sources.is_empty() {
@@ -120,6 +122,7 @@ fn store_sources(
         key,
         ProfileSources {
             sources,
+            priority,
             last_hydrated_unix: now_unix,
         },
     );
@@ -142,7 +145,7 @@ pub(super) fn replace_profile_sources(
         .unwrap_or_default();
     let next = flatten(&sources);
     let delta = delta_between(&previous, &next);
-    store_sources(&mut lock, key, sources, now_unix);
+    store_sources(&mut lock, key, sources, None, now_unix);
     (next, delta)
 }
 
@@ -171,7 +174,7 @@ pub(super) fn replace_single_source(
     let priority = sources.contains_key(source).then(|| source.to_owned());
     let next = flatten_with_priority(&sources, priority.as_deref());
     let delta = delta_between(&previous, &next);
-    store_sources(&mut lock, key, sources, now_unix);
+    store_sources(&mut lock, key, sources, priority, now_unix);
     (next, delta)
 }
 
@@ -186,6 +189,43 @@ pub fn snapshot(root: &Path) -> Option<HydrationSnapshot> {
         applied_names: flatten(&entry.sources).keys().cloned().collect(),
         last_hydrated_unix: entry.last_hydrated_unix,
     })
+}
+
+/// Source name that most recently supplied `name` for one profile, if any (metadata only).
+pub fn source_for_name(root: &Path, name: &str) -> Option<String> {
+    let key = profile_key(root);
+    let lock = BOOKKEEPING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = lock.get(&key)?;
+    let mut owner = None;
+    let mut ordered: Vec<(&String, &BTreeMap<String, String>)> = entry
+        .sources
+        .iter()
+        .filter(|(source, _)| entry.priority.as_deref() != Some(source.as_str()))
+        .collect();
+    if let Some(priority) = entry.priority.as_deref()
+        && let Some(values) = entry.sources.get(priority)
+    {
+        // The single-source sync winner is applied last by `flatten_with_priority`.
+        ordered.push((entry.sources.get_key_value(priority)?.0, values));
+    }
+    for (source, values) in ordered {
+        if values.contains_key(name) {
+            owner = Some(source.clone());
+        }
+    }
+    owner
+}
+
+/// Canonical roots currently tracked by the per-profile bookkeeping (value-free).
+pub fn tracked_roots() -> Vec<PathBuf> {
+    BOOKKEEPING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
 }
 
 /// Drop one profile's bookkeeping and return the names that had been applied before revocation.

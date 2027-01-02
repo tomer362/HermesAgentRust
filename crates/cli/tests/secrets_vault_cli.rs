@@ -822,3 +822,60 @@ fn secrets_bitwarden_and_onepassword_cli_flows_use_fake_binaries() {
     .unwrap();
     assert_eq!(config["secrets"]["onepassword"]["enabled"], false);
 }
+
+#[test]
+fn bitwarden_install_uses_deterministic_download_seam_and_rejects_wrong_checksum() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state, "model:\n  default: safe-model\n");
+    let artifact =
+        hermes_config::secret_sources::bws_install::artifact_for_current_platform().unwrap();
+    let archive = temp.path().join("bws-fake.zip");
+    std::fs::write(&archive, b"not the pinned archive").unwrap();
+    let map_path = temp.path().join("download-map.json");
+    let map = serde_json::json!({ artifact.url: archive.display().to_string() });
+    std::fs::write(&map_path, serde_json::to_string(&map).unwrap()).unwrap();
+    let output = run(
+        &state,
+        &["secrets", "bitwarden", "install"],
+        None,
+        &[(
+            "HERMES_PLUGIN_DOWNLOAD_MAP",
+            &map_path.display().to_string(),
+        )],
+    );
+    assert!(!output.status.success());
+    let text = combined(&output);
+    assert!(text.contains("Install failed"), "{text}");
+    assert!(text.contains("checksum mismatch"), "{text}");
+    assert!(
+        hermes_config::secret_sources::bws_install::managed_binary_for_profile(
+            &state.join("profiles/coder")
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn interactive_only_secret_setup_and_tokens_fail_closed_without_tty() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state, "model:\n  default: safe-model\n");
+    let token = cli(&state, &["secrets", "bitwarden", "token"]);
+    assert!(!token.status.success());
+    assert!(combined(&token).contains("No TTY"), "{}", combined(&token));
+    let op_token = cli(&state, &["secrets", "onepassword", "token"]);
+    assert!(!op_token.status.success());
+    assert!(
+        combined(&op_token).contains("No TTY"),
+        "{}",
+        combined(&op_token)
+    );
+    let setup = cli(&state, &["secrets", "bitwarden", "setup"]);
+    assert!(!setup.status.success());
+    let text = combined(&setup);
+    assert!(
+        text.contains("--access-token") && text.contains("--project-id"),
+        "{text}"
+    );
+}
