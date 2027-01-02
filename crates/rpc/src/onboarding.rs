@@ -5,8 +5,9 @@
 //! profile's `config.yaml`; active chat runs reuse the shared `setup_beat` onboarding records
 //! in `session_metadata.model_config` (with the legacy `<profile>/onboarding/session-*.json`
 //! fallback). This port serves one profile root, so the launch profile is the root profile;
-//! `onboarding.start` returns the opening prompt for a freshly created chat; hidden-turn submission
-//! and free-tier trial claims are not ported.
+//! `onboarding.start` returns and submits the opening prompt for a freshly created chat through
+//! the server's `prompt.submit` FIFO with `display_kind: "hidden"`; free-tier trial claims are not
+//! ported.
 
 use std::path::Path;
 

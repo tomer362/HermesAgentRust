@@ -37,6 +37,7 @@ use async_trait::async_trait;
 use hermes_contracts::{
     EffectDisposition, Message, ModelReply, SessionId, TokenUsage, ToolCall, TurnEvent,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
@@ -546,6 +547,43 @@ pub enum TurnInput {
     Retry,
 }
 
+/// One scripted prelude step played before the first model call
+/// (`agent/turn_scripted_prelude.py`): the assistant text and the tool call parsed
+/// from the onboarding opening prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreludeStep {
+    pub content: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Per-turn ephemeral inputs injected by the host: a turn note appended to the user
+/// message for the API request (not persisted) and an optional scripted prelude step.
+#[derive(Clone, Debug, Default)]
+pub struct TurnInjection {
+    pub turn_note: Option<String>,
+    pub prelude: Option<PreludeStep>,
+}
+
+/// Deterministic call id for a scripted prelude step (`deterministic_call_id`):
+/// seeded by session, tool name, sorted JSON arguments and message index so no two
+/// chats share an id and a replay is byte-stable.
+pub fn prelude_call_id(
+    session_id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    index: usize,
+) -> String {
+    let encoded = serde_json::to_string(arguments).unwrap_or_default();
+    let seed = format!("{name}:{session_id}:{encoded}:{index}");
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut id = String::from("call_");
+    for byte in &digest[..6] {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
+}
+
 enum ModelStep {
     Text(String, Vec<serde_json::Value>),
     Tools {
@@ -741,6 +779,35 @@ pub async fn run_turn_steered_with_policy(
     steer: Option<&SteerQueue>,
     policy: reliability::ReliabilityPolicy,
 ) -> Result<CommittedTurn, TurnError> {
+    run_turn_steered_with_policy_and_injection(
+        session,
+        model,
+        tools,
+        input,
+        events,
+        cancel,
+        limits,
+        steer,
+        policy,
+        TurnInjection::default(),
+    )
+    .await
+}
+
+/// `run_turn_steered_with_policy` with host-injected per-turn note/prelude inputs.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_steered_with_policy_and_injection(
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    steer: Option<&SteerQueue>,
+    policy: reliability::ReliabilityPolicy,
+    injection: TurnInjection,
+) -> Result<CommittedTurn, TurnError> {
     let hooks = tools.turn_hooks();
     let session_id = session.id().as_str().to_owned();
     let result = run_turn_core(
@@ -754,6 +821,7 @@ pub async fn run_turn_steered_with_policy(
         steer,
         hooks,
         &policy,
+        &injection,
     )
     .await;
     if let Some(hooks) = hooks {
@@ -806,6 +874,7 @@ async fn run_turn_core(
     steer: Option<&SteerQueue>,
     hooks: Option<&dyn TurnHooks>,
     policy: &reliability::ReliabilityPolicy,
+    injection: &TurnInjection,
 ) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
@@ -985,6 +1054,55 @@ async fn run_turn_core(
             content.push_str("\n\n");
             content.push_str(&contexts.join("\n\n"));
         }
+    }
+    if let Some(note) = injection
+        .turn_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        && let Some(Message::User { content }) = transcript.last_mut()
+    {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(note);
+    }
+    if let Some(prelude) = injection.prelude.as_ref() {
+        let call = ToolCall {
+            id: prelude_call_id(
+                session.id().as_str(),
+                &prelude.name,
+                &prelude.arguments,
+                transcript.len(),
+            ),
+            name: prelude.name.clone(),
+            arguments: prelude.arguments.clone(),
+        };
+        if !call_ids.insert(call.id.clone()) {
+            return Err(TurnError::InvalidCall);
+        }
+        let intent = Message::AssistantToolCalls {
+            calls: vec![call.clone()],
+            content: Some(prelude.content.clone()),
+            reasoning: Vec::new(),
+        };
+        let prepared = prepare_tools(vec![call], tools)?;
+        session
+            .append(std::slice::from_ref(&intent))
+            .await
+            .map_err(adapter("save prelude intent"))?;
+        transcript.push(intent);
+        execute_tools(
+            prepared,
+            tools,
+            session,
+            &mut transcript,
+            &events,
+            &cancel,
+            deadline.as_mut(),
+            hooks,
+        )
+        .await?;
     }
 
     // A structural no-op is a verdict about one transcript shape: a grown one is new evidence.

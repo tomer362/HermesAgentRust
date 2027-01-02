@@ -7,8 +7,10 @@
 //!
 //! All network and auth-store seams are injectable: tests drive the portal create/exchange/account
 //! probes through [`crate::hosted_connectors::PortalTransport`] and a fixed clock without I/O
-//! beyond the temp profile's `auth.json`. Browser challenges and the shared cross-profile auth
-//! store are not ported; a challenge answer maps to the upstream refusal copy.
+//! beyond the temp profile's `auth.json` and the root's `shared/nous_auth.json` store. The shared
+//! cross-profile store is adopted/reconciled and dead guests are retired (`clear_dead_guest`);
+//! browser challenges and proof-of-work are not ported, so a challenge answer maps to the upstream
+//! refusal copy.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -309,6 +311,265 @@ fn save_nous_state(profile: &Path, state: &Value) -> Result<(), String> {
     }
     let path = auth_store_path(profile);
     crate::profile_store::write_private_json(&path, &store).map_err(|error| error.to_string())
+}
+
+fn save_adopted_nous_state(profile: &Path, state: &Value) -> Result<(), String> {
+    let mut store = load_auth_store(profile);
+    let object = store
+        .as_object_mut()
+        .ok_or_else(|| "auth store must be a JSON object".to_owned())?;
+    let providers = object
+        .entry("providers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !providers.is_object() {
+        *providers = Value::Object(Map::new());
+    }
+    if let Some(providers) = providers.as_object_mut() {
+        providers.insert("nous".to_owned(), state.clone());
+    }
+    if !is_guest_state(state) {
+        object.insert("active_provider".to_owned(), json!("nous"));
+    }
+    let path = auth_store_path(profile);
+    crate::profile_store::write_private_json(&path, &store).map_err(|error| error.to_string())
+}
+
+/// Directory of the shared Nous token store: `HERMES_SHARED_AUTH_DIR` or `<root>/shared/`
+/// (`hermes_cli/auth_nous.py::_nous_shared_auth_dir`).
+fn shared_auth_dir(profile: &Path) -> PathBuf {
+    if let Some(override_dir) = media::profile_env(profile, "HERMES_SHARED_AUTH_DIR")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(override_dir);
+    }
+    let root = crate::hosted_connectors::launch_root(profile).unwrap_or(profile);
+    root.join("shared")
+}
+
+fn shared_store_path(profile: &Path) -> PathBuf {
+    shared_auth_dir(profile).join("nous_auth.json")
+}
+
+fn nonempty_string(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn read_shared_nous_state(profile: &Path) -> Option<Value> {
+    let path = shared_store_path(profile);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let payload: Value = serde_json::from_str(text).ok()?;
+    let object = payload.as_object()?;
+    let has_tokens = nonempty_string(object.get("anon_token")).is_some()
+        || (nonempty_string(object.get("access_token")).is_some()
+            && nonempty_string(object.get("refresh_token")).is_some());
+    has_tokens.then_some(payload)
+}
+
+fn shared_identity_key(state: Option<&Value>) -> Option<String> {
+    let state = state?;
+    if is_guest_state(state) {
+        nonempty_string(state.get("anon_token")).map(str::to_owned)
+    } else {
+        nonempty_string(state.get("refresh_token")).map(str::to_owned)
+    }
+}
+
+fn shared_shape(state: &Value) -> Map<String, Value> {
+    let mut shape = Map::new();
+    for key in [
+        "access_token",
+        "refresh_token",
+        "token_type",
+        "scope",
+        "client_id",
+        "portal_base_url",
+        "inference_base_url",
+        "obtained_at",
+        "expires_at",
+    ] {
+        if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
+            shape.insert(key.to_owned(), value.clone());
+        }
+    }
+    if !shape.contains_key("token_type") {
+        shape.insert("token_type".to_owned(), json!("Bearer"));
+    }
+    if !shape.contains_key("portal_base_url") {
+        shape.insert(
+            "portal_base_url".to_owned(),
+            json!("https://portal.nousresearch.com"),
+        );
+    }
+    if !shape.contains_key("inference_base_url") {
+        let default_url = if is_guest_state(state) {
+            DEFAULT_NOUS_WELCOME_URL
+        } else {
+            "https://inference-api.nousresearch.com/v1"
+        };
+        shape.insert("inference_base_url".to_owned(), json!(default_url));
+    }
+    for key in [
+        "grant_obtained_at",
+        "refresh_expires_at",
+        "auth_method",
+        "account_tier",
+        "anon_token",
+        "user_id",
+        "org_id",
+        "connectors_token",
+        "welcome_claim",
+    ] {
+        if let Some(value) = state
+            .get(key)
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+        {
+            shape.insert(key.to_owned(), value.clone());
+        }
+    }
+    shape
+}
+
+fn write_shared_nous_state(profile: &Path, state: &Value, renewal: bool) {
+    let shareable = nonempty_string(state.get("anon_token")).is_some()
+        || (nonempty_string(state.get("refresh_token")).is_some()
+            && nonempty_string(state.get("access_token")).is_some());
+    if !shareable {
+        return;
+    }
+    let mut shared = Map::new();
+    shared.insert("_schema".to_owned(), json!(1));
+    shared.extend(shared_shape(state));
+    shared.insert("updated_at".to_owned(), json!(iso_at(now_epoch())));
+    let held = read_shared_nous_state(profile);
+    let same =
+        held.is_some() && shared_identity_key(held.as_ref()) == shared_identity_key(Some(state));
+    if renewal
+        && let Some(held) = held.as_ref().and_then(Value::as_object)
+        && !same
+    {
+        let mut merged = held.clone();
+        merged.insert("renewal".to_owned(), Value::Object(shared));
+        let _ = crate::profile_store::write_private_json(
+            &shared_store_path(profile),
+            &Value::Object(merged),
+        );
+        return;
+    }
+    if same && let Some(renewal_value) = held.as_ref().and_then(|held| held.get("renewal")) {
+        shared.insert("renewal".to_owned(), renewal_value.clone());
+    }
+    let _ = crate::profile_store::write_private_json(
+        &shared_store_path(profile),
+        &Value::Object(shared),
+    );
+}
+
+/// Adopt the shared store's identity when it differs from this profile's and the profile
+/// is not keeping an account over a shared guest (`_reconcile_and_provision`), or seed the
+/// shared store from the profile's existing identity when it is empty.
+fn reconcile_shared_identity(profile: &Path) -> Option<Value> {
+    let profile_state = raw_nous_state(profile);
+    let shared = read_shared_nous_state(profile);
+    let account_kept = profile_state
+        .as_ref()
+        .is_some_and(|state| !is_guest_state(state))
+        && shared.as_ref().is_some_and(is_guest_state);
+    if shared.is_some()
+        && !account_kept
+        && shared_identity_key(shared.as_ref()) != shared_identity_key(profile_state.as_ref())
+    {
+        let mut adopted = shared.clone().unwrap_or_else(|| json!({}));
+        if let Some(object) = adopted.as_object_mut() {
+            object.remove("renewal");
+        }
+        if save_adopted_nous_state(profile, &adopted).is_ok() {
+            return Some(adopted);
+        }
+    }
+    if let Some(state) = profile_state {
+        if shared.is_none() {
+            write_shared_nous_state(profile, &state, false);
+        }
+        return Some(state);
+    }
+    None
+}
+
+/// Retire a dead guest so the next need re-mints (`anon_auth.clear_dead_guest`). Only the
+/// identity that actually failed is removed from the shared store; a profile's non-guest
+/// account is never removed, and the mint failure memo is cleared.
+pub fn clear_dead_guest(profile: &Path, _reason: &str, dead_token: Option<&str>) {
+    let path = auth_store_path(profile);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if let Ok(mut store) = serde_json::from_str::<Value>(text)
+            && store.is_object()
+        {
+            let mut token = dead_token.map(str::to_owned);
+            let mut changed = false;
+            if let Some(state) = store
+                .get("providers")
+                .and_then(|providers| providers.get("nous"))
+                .filter(|state| is_guest_state(state))
+            {
+                let current = nonempty_string(state.get("anon_token")).map(str::to_owned);
+                let remove = match (current.as_deref(), dead_token) {
+                    (Some(current), Some(dead)) => current == dead,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if remove {
+                    token = current;
+                    if let Some(object) = store.as_object_mut() {
+                        if let Some(providers) =
+                            object.get_mut("providers").and_then(Value::as_object_mut)
+                        {
+                            providers.remove("nous");
+                        }
+                        if let Some(pool) = object
+                            .get_mut("credential_pool")
+                            .and_then(Value::as_object_mut)
+                        {
+                            pool.remove("nous");
+                        }
+                        if object.get("active_provider").and_then(Value::as_str) == Some("nous") {
+                            object.insert("active_provider".to_owned(), Value::Null);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::profile_store::write_private_json(&path, &store);
+            }
+            let shared = read_shared_nous_state(profile);
+            let clear_shared = match (
+                token.as_deref(),
+                shared.as_ref().filter(|state| is_guest_state(state)),
+            ) {
+                (Some(token), Some(shared)) => {
+                    nonempty_string(shared.get("anon_token")) == Some(token)
+                }
+                _ => false,
+            };
+            if clear_shared {
+                let _ = std::fs::remove_file(shared_store_path(profile));
+            }
+        }
+    } else if let Some(token) = dead_token {
+        let shared = read_shared_nous_state(profile);
+        if shared.as_ref().is_some_and(|state| {
+            is_guest_state(state) && nonempty_string(state.get("anon_token")) == Some(token)
+        }) {
+            let _ = std::fs::remove_file(shared_store_path(profile));
+        }
+    }
+    clear_failure(profile);
 }
 
 fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -651,8 +912,10 @@ fn exchange_and_save(
     }
     let mut state = existing.clone();
     apply_exchange_to_state(&mut state, &response.body, now);
-    save_nous_state(profile, &Value::Object(state))
+    let state_value = Value::Object(state);
+    save_nous_state(profile, &state_value)
         .map_err(|_| note_failure(profile, ANON_SERVER_ERROR, None, now))?;
+    write_shared_nous_state(profile, &state_value, false);
     clear_failure(profile);
     Ok(())
 }
@@ -668,7 +931,7 @@ pub fn ensure_guest_identity_with(
     if !guest_allowed(profile) {
         return Ok(());
     }
-    let state = raw_nous_state(profile);
+    let state = reconcile_shared_identity(profile);
     if let Some(state) = state.as_ref().and_then(Value::as_object) {
         if !is_guest_state(&Value::Object(state.clone())) {
             return Ok(());
@@ -702,9 +965,28 @@ pub fn ensure_guest_identity_with(
         else {
             return Ok(());
         };
-        return exchange_and_save(profile, state, &anon_token, &portal_origin, transport, now);
+        return match exchange_and_save(profile, state, &anon_token, &portal_origin, transport, now)
+        {
+            Ok(()) => Ok(()),
+            // A reaped/claimed guest is replaced silently, once (`refresh_guest_state` +
+            // `_replace_dead_guest_token`).
+            Err(error) if error.code == ANON_CREDENTIAL_DEAD => {
+                clear_dead_guest(profile, ANON_CREDENTIAL_DEAD, Some(&anon_token));
+                mint_fresh_guest(profile, &portal_origin, transport, now)
+            }
+            Err(error) => Err(error),
+        };
     }
-    let minted = mint_guest(profile, &portal_origin, transport, now)?;
+    mint_fresh_guest(profile, &portal_origin, transport, now)
+}
+
+fn mint_fresh_guest(
+    profile: &Path,
+    portal_origin: &str,
+    transport: &dyn PortalTransport,
+    now: f64,
+) -> Result<(), GuestMintError> {
+    let minted = mint_guest(profile, portal_origin, transport, now)?;
     let anon_token = minted
         .get("token")
         .and_then(Value::as_str)
@@ -725,9 +1007,11 @@ pub fn ensure_guest_identity_with(
         }
     }
     state.insert("welcome_claim".to_owned(), json!(false));
-    save_nous_state(profile, &Value::Object(state.clone()))
+    let state_value = Value::Object(state.clone());
+    save_nous_state(profile, &state_value)
         .map_err(|_| note_failure(profile, ANON_SERVER_ERROR, None, now))?;
-    exchange_and_save(profile, &state, &anon_token, &portal_origin, transport, now)
+    write_shared_nous_state(profile, &state_value, false);
+    exchange_and_save(profile, &state, &anon_token, portal_origin, transport, now)
 }
 
 /// Production guest setup: reqwest transport and the wall clock.
