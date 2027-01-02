@@ -156,6 +156,13 @@ async fn handler(
         return axum::Json(json!({"content_uri": "mxc://example.org/up1"})).into_response();
     }
     if method == Method::GET && path.contains("/media/download/") {
+        if path.contains("encpic") {
+            return (
+                [("content-type", "image/png")],
+                b"enc:\x89PNG\r\n\x1a\nplain".to_vec(),
+            )
+                .into_response();
+        }
         return (
             [("content-type", "image/png")],
             b"\x89PNG\r\n\x1a\nmxc".to_vec(),
@@ -2118,4 +2125,295 @@ async fn picker_prompt_authority_binds_opener_approvers_and_admins() {
     )
     .await;
     assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+// ----- E2EE protocol seams: mode, state store, encrypted upload/media, drops, backlog -----
+
+struct E2eeFakeCrypto;
+
+#[async_trait::async_trait]
+impl MatrixCrypto for E2eeFakeCrypto {
+    async fn decrypt_room_event(
+        &self,
+        _room_id: &str,
+        event: &Value,
+    ) -> Result<Option<Value>, String> {
+        let content = event
+            .pointer("/content/x_test_decrypted")
+            .cloned()
+            .unwrap_or_else(|| json!({"msgtype": "m.text", "body": "decrypted"}));
+        Ok(Some(json!({
+            "event_id": event.get("event_id").cloned().unwrap_or(Value::Null),
+            "sender": event.get("sender").cloned().unwrap_or(Value::Null),
+            "type": "m.room.message",
+            "content": content,
+        })))
+    }
+
+    async fn encrypt_attachment(&self, plaintext: &[u8]) -> Result<(Vec<u8>, Value), String> {
+        if plaintext == b"fail" {
+            return Err("fake encryption failure".to_owned());
+        }
+        let mut ciphertext = b"enc:".to_vec();
+        ciphertext.extend_from_slice(plaintext);
+        Ok((
+            ciphertext,
+            json!({
+                "v": "v2",
+                "key": {"k": "key"},
+                "iv": "iv",
+                "hashes": {"sha256": "hash"},
+            }),
+        ))
+    }
+
+    async fn decrypt_attachment(
+        &self,
+        ciphertext: &[u8],
+        metadata: &EncryptedMediaMetadata,
+    ) -> Result<Vec<u8>, String> {
+        if metadata.key != "key" || metadata.iv != "iv" || metadata.sha256 != "hash" {
+            return Err("invalid encrypted media metadata".to_owned());
+        }
+        ciphertext
+            .strip_prefix(b"enc:")
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "ciphertext had no fake prefix".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn e2ee_mode_required_refuses_connect_without_decryptor() {
+    let mut required = config("http://127.0.0.1:1");
+    required.e2ee_mode = E2eeMode::Required;
+    let platform = MatrixPlatform::new(required).unwrap();
+    let error = platform.connect().await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("E2EE is required"), "{text}");
+    assert!(text.contains("matrix-e2ee"), "{text}");
+
+    // Parsed from platform extra/env with legacy encryption compatibility.
+    let extra = BTreeMap::from([("e2ee_mode".into(), json!("required"))]);
+    let parsed = MatrixConfig::from_extra(&extra, &|_| None);
+    assert_eq!(parsed.e2ee_mode, E2eeMode::Required);
+    let legacy = BTreeMap::from([("encryption".into(), json!(true))]);
+    assert_eq!(
+        MatrixConfig::from_extra(&legacy, &|_| None).e2ee_mode,
+        E2eeMode::Required
+    );
+    assert_eq!(
+        MatrixConfig::from_extra(&BTreeMap::new(), &|name| {
+            (name == "MATRIX_E2EE_MODE").then(|| "optional".to_owned())
+        })
+        .e2ee_mode,
+        E2eeMode::Optional
+    );
+}
+
+#[tokio::test]
+async fn encrypted_upload_wraps_attachment_and_errors_cleanly() {
+    let (fake, base) = matrix_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("secret.png");
+    std::fs::write(&file, b"plain-bytes").unwrap();
+    let state = Arc::new(CryptoStateStore::new());
+    state.remember_encryption_info(
+        "!room:example.org",
+        json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+    );
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    let platform = MatrixPlatform::new(cfg)
+        .unwrap()
+        .with_crypto(Arc::new(E2eeFakeCrypto))
+        .with_crypto_state(state);
+    assert!(platform.connect().await.unwrap());
+    let media = |name: &str, path: &std::path::Path| MediaAttachment {
+        kind: MessageType::Photo,
+        location: path.to_string_lossy().into_owned(),
+        mime_type: Some("image/png".into()),
+        file_name: Some(name.to_owned()),
+    };
+
+    let sent = platform
+        .send_media_with(
+            "!room:example.org",
+            &media("secret.png", &file),
+            Some("caption"),
+            None,
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let upload = fake.calls_matching("POST", "/upload").pop().unwrap();
+    assert_eq!(upload.raw, b"enc:plain-bytes");
+    assert_eq!(upload.content_type, "image/png");
+    let event = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(event.body["msgtype"], json!("m.image"));
+    assert_eq!(event.body["body"], json!("caption"));
+    assert_eq!(event.body["info"]["size"], json!(11));
+    assert!(event.body.get("url").is_none(), "{}", event.body);
+    assert_eq!(event.body["file"]["url"], json!("mxc://example.org/up1"));
+    assert_eq!(event.body["file"]["key"]["k"], json!("key"));
+    assert_eq!(event.body["file"]["iv"], json!("iv"));
+    assert_eq!(event.body["file"]["hashes"]["sha256"], json!("hash"));
+
+    // Unencrypted room keeps the plaintext upload + top-level url payload.
+    let plain = platform
+        .send_media_with(
+            "!plain:example.org",
+            &media("secret.png", &file),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(plain.success, "{:?}", plain.error);
+    let upload = fake.calls_matching("POST", "/upload").pop().unwrap();
+    assert_eq!(upload.raw, b"plain-bytes");
+    let event = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(event.body["url"], json!("mxc://example.org/up1"));
+    assert!(event.body.get("file").is_none(), "{}", event.body);
+
+    // Encryption failure aborts before any upload.
+    let failing = directory.path().join("failing.png");
+    std::fs::write(&failing, b"fail").unwrap();
+    let uploads_before = fake.calls_matching("POST", "/upload").len();
+    let failed = platform
+        .send_media_with(
+            "!room:example.org",
+            &media("failing.png", &failing),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(!failed.success);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("attachment encryption failed"),
+        "{:?}",
+        failed.error
+    );
+    assert_eq!(fake.calls_matching("POST", "/upload").len(), uploads_before);
+}
+
+#[tokio::test]
+async fn sync_decrypts_events_and_encrypted_media_through_the_crypto_seam() {
+    let (fake, base) = matrix_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    cfg.require_mention = false;
+    let platform = MatrixPlatform::new(cfg)
+        .unwrap()
+        .with_crypto(Arc::new(E2eeFakeCrypto))
+        .with_profile(directory.path())
+        .with_allow_private_urls(true);
+    assert!(platform.connect().await.unwrap());
+
+    let encrypted_event = json!({
+        "event_id": "$enc1",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "ciphertext": "opaque",
+            "x_test_decrypted": {
+                "msgtype": "m.image",
+                "body": "enc.png",
+                "file": {
+                    "url": "mxc://example.org/encpic",
+                    "key": {"k": "key"},
+                    "iv": "iv",
+                    "hashes": {"sha256": "hash"},
+                },
+                "info": {"mimetype": "image/png"},
+            },
+        },
+    });
+    let missing_metadata_event = json!({
+        "event_id": "$enc2",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "ciphertext": "opaque",
+            "x_test_decrypted": {
+                "msgtype": "m.image",
+                "body": "broken.png",
+                "file": {"url": "mxc://example.org/encpic2"},
+                "info": {"mimetype": "image/png"},
+            },
+        },
+    });
+    let sync = sync_for_room(
+        "!room:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![encrypted_event, missing_metadata_event],
+    );
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, mut receiver) = mpsc::channel(4);
+    let next = platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(next.is_some());
+    let first = receiver.recv().await.unwrap();
+    assert_eq!(first.text, "");
+    assert_eq!(first.media.len(), 1);
+    let cached = PathBuf::from(&first.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert_eq!(std::fs::read(&cached).unwrap(), b"\x89PNG\r\n\x1a\nplain");
+    let download = fake
+        .calls_matching("GET", "/media/download/example.org/encpic")
+        .pop()
+        .unwrap();
+    assert!(download.authorized);
+
+    let second = receiver.recv().await.unwrap();
+    assert!(
+        second.text.contains("missing decryption metadata"),
+        "{}",
+        second.text
+    );
+    assert_eq!(second.media[0].location, "mxc://example.org/encpic2");
+}
+
+#[tokio::test]
+async fn sync_warns_once_for_encrypted_drops_without_decryptor() {
+    let (fake, base) = matrix_server().await;
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    let platform = MatrixPlatform::new(cfg).unwrap();
+    let encrypted = json!({
+        "event_id": "$drop1",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "opaque"},
+    });
+    let sync = sync_for_room(
+        "!enc:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![encrypted],
+    );
+    fake.syncs.lock().unwrap().extend([sync.clone(), sync]);
+    let (sender, mut receiver) = mpsc::channel(4);
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(
+        platform
+            .warned_encrypted_rooms
+            .lock()
+            .unwrap()
+            .contains("!enc:example.org")
+    );
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert_eq!(platform.warned_encrypted_rooms.lock().unwrap().len(), 1);
+    assert!(receiver.try_recv().is_err());
 }
