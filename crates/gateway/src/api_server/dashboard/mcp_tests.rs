@@ -358,3 +358,38 @@ async fn dashboard_mcp_oauth_start_callback_poll_cancel_and_errors() {
         .unwrap();
     assert_eq!(expired.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn public_cimd_document_is_hosted_without_dashboard_auth() {
+    let (_dir, root) = test_root();
+    let gateway = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(gateway).await;
+    let anonymous = no_redirect_client();
+    let response = anonymous
+        .get(format!("{base}/oauth/client-metadata.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body: Value = response.json().await.unwrap();
+    let document = hermes_tools::mcp::CimdDocument::from_json(&body).unwrap();
+    assert_eq!(document, hermes_tools::mcp::CimdDocument::hermes_default());
+    assert_eq!(
+        body["client_id"],
+        json!(hermes_tools::mcp::CIMD_CLIENT_METADATA_URL)
+    );
+    assert!(body.get("client_secret").is_none());
+    let missing = anonymous
+        .get(format!("{base}/oauth/other.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(missing.status(), StatusCode::OK);
+}

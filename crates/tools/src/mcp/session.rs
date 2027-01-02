@@ -391,7 +391,8 @@ fn connection_options(
         ..ClientOptions::default()
     };
     if server.response_cache {
-        options.response_cache = Some(Arc::new(super::response_cache::MemoryResponseCache::new(
+        options.response_cache = Some(Arc::new(super::response_cache::FileResponseCache::new(
+            profile.to_path_buf(),
             super::response_cache::ResponseCacheConfig::default(),
         )));
     }

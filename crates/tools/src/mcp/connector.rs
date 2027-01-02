@@ -15,7 +15,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_config::credentials::ProfileEnv;
@@ -30,7 +31,10 @@ use super::catalog_install::{CatalogInstallSeam, SystemCatalogInstallSeam, git_i
 use super::config::OAuthConfig;
 use super::content::sanitize_error;
 use super::manage;
-use super::oauth::{TokenStorage, humanize_oauth_error};
+use super::oauth::{
+    DevicePrompt, DevicePromptFn, SystemDevicePollSeam, TokenStorage, humanize_oauth_error,
+    login_device_with_seam,
+};
 use super::oauth_session::{
     DiscoveringFlowApproval, FLOW_TTL_SECS, FlowApprovalHandler, FlowApprovalOutcome, FlowStart,
     OAuthFlowRegistry,
@@ -149,6 +153,148 @@ pub trait ConnectorFlowStarter: Send + Sync {
     ) -> Result<FlowStart, String>;
 }
 
+/// First published device-authorization prompt for a card (`verification_url` + `user_code`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFlowStart {
+    pub verification_url: String,
+    pub user_code: String,
+    pub detail: String,
+}
+
+/// Injectable RFC 8628 device-flow starter used by card `authorize` / OAuth `install` when the
+/// server config selects `oauth.flow: device`.
+pub trait ConnectorDeviceFlowStarter: Send + Sync {
+    fn start_device_flow(
+        &self,
+        profile: &Path,
+        name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        approval: Option<Arc<dyn FlowApprovalHandler>>,
+    ) -> Result<DeviceFlowStart, String>;
+}
+
+/// Real device-flow starter: publishes the first prompt to the caller while the background runtime
+/// keeps polling until the user approves, then runs the post-login approval/discovery hook.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackgroundDeviceFlows;
+
+impl ConnectorDeviceFlowStarter for BackgroundDeviceFlows {
+    fn start_device_flow(
+        &self,
+        profile: &Path,
+        name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        approval: Option<Arc<dyn FlowApprovalHandler>>,
+    ) -> Result<DeviceFlowStart, String> {
+        let profile = profile.to_path_buf();
+        let name = name.to_owned();
+        let server_url = server_url.to_owned();
+        let oauth = oauth.clone();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<Result<DeviceFlowStart, String>>(1);
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        let prompt_sender = Arc::clone(&sender);
+        std::thread::Builder::new()
+            .name(format!("hermes-mcp-device-{name}"))
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    if let Some(sender) = prompt_sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ =
+                            sender
+                                .send(Err("could not start the MCP device authorization runtime"
+                                    .to_owned()));
+                    }
+                    return;
+                };
+                runtime.block_on(async move {
+                    let storage = TokenStorage::new(&name, Some(&profile));
+                    let snapshot = storage.snapshot();
+                    let prompt: Option<DevicePromptFn> =
+                        Some(Arc::new(move |prompt: &DevicePrompt| {
+                            let verification_url = prompt
+                                .verification_uri_complete
+                                .clone()
+                                .unwrap_or_else(|| prompt.verification_uri.clone());
+                            let detail = format!(
+                                "Open {verification_url} and enter code {}.",
+                                prompt.user_code
+                            );
+                            let start = DeviceFlowStart {
+                                verification_url,
+                                user_code: prompt.user_code.clone(),
+                                detail,
+                            };
+                            if let Some(sender) = prompt_sender
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                let _ = sender.send(Ok(start));
+                            }
+                        }));
+                    let outcome = login_device_with_seam(
+                        &name,
+                        &server_url,
+                        &oauth,
+                        &storage,
+                        prompt,
+                        Arc::new(SystemDevicePollSeam::new()),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(_) => {
+                            if let Some(approval) = approval {
+                                let discovered = approval
+                                    .after_login(&profile, &name, &server_url, &oauth)
+                                    .await;
+                                if discovered.rollback {
+                                    storage.restore(&snapshot, false);
+                                } else {
+                                    super::session::invalidate_server_connection(&profile, &name);
+                                }
+                            }
+                            if let Some(sender) = sender
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                let _ = sender.send(Ok(DeviceFlowStart {
+                                    verification_url: String::new(),
+                                    user_code: String::new(),
+                                    detail: "Device authorization completed".to_owned(),
+                                }));
+                            }
+                        }
+                        Err(error) => {
+                            let message = humanize_flow_error(&name, &server_url, &error);
+                            if let Some(sender) = sender
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                let _ = sender.send(Err(message));
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|error| format!("could not spawn MCP device authorization thread: {error}"))?;
+        match receiver.recv_timeout(Duration::from_secs(40)) {
+            Ok(result) => result,
+            Err(_) => Err("Timed out waiting for MCP device authorization code".to_owned()),
+        }
+    }
+}
+
 static CONNECTOR_FLOWS: LazyLock<OAuthFlowRegistry> = LazyLock::new(OAuthFlowRegistry::new);
 
 /// The process-local registry backing connection-card flows. Shares the durable flow store and
@@ -232,6 +378,7 @@ impl ConnectorFlowStarter for BackgroundConnectorFlows {
 pub struct RealMcpConnector {
     probe: Arc<dyn ConnectorProbe>,
     flows: Arc<dyn ConnectorFlowStarter>,
+    device_flows: Arc<dyn ConnectorDeviceFlowStarter>,
     installer: Arc<dyn CatalogInstallSeam>,
     catalog_root: Option<std::path::PathBuf>,
 }
@@ -241,6 +388,7 @@ impl Default for RealMcpConnector {
         Self {
             probe: Arc::new(SystemConnectorProbe),
             flows: Arc::new(BackgroundConnectorFlows),
+            device_flows: Arc::new(BackgroundDeviceFlows),
             installer: Arc::new(SystemCatalogInstallSeam),
             catalog_root: None,
         }
@@ -259,9 +407,16 @@ impl RealMcpConnector {
         Self {
             probe,
             flows,
+            device_flows: Arc::new(BackgroundDeviceFlows),
             installer: Arc::new(SystemCatalogInstallSeam),
             catalog_root: None,
         }
+    }
+
+    /// Inject the device-flow starter used when `oauth.flow: device` selects RFC 8628.
+    pub fn with_device_flows(mut self, device_flows: Arc<dyn ConnectorDeviceFlowStarter>) -> Self {
+        self.device_flows = device_flows;
+        self
     }
 
     /// Override the catalog source directory (tests/embedders); defaults to the profile env
@@ -445,6 +600,7 @@ impl FlowApprovalHandler for CardInstallApproval {
                 return FlowApprovalOutcome {
                     tools: Vec::new(),
                     discovery_error: Some(redact_probe_error(&error, &self.secrets)),
+                    rollback: true,
                 };
             }
         };
@@ -459,6 +615,7 @@ impl FlowApprovalHandler for CardInstallApproval {
                         &format!("could not save credential for '{server_name}': {error:#}"),
                         &self.secrets,
                     )),
+                    rollback: true,
                 };
             }
         }
@@ -466,12 +623,14 @@ impl FlowApprovalHandler for CardInstallApproval {
             return FlowApprovalOutcome {
                 tools: Vec::new(),
                 discovery_error: Some(redact_probe_error(&error, &self.secrets)),
+                rollback: true,
             };
         }
         crate::mcp::session::invalidate_server_connection(profile_home, server_name);
         FlowApprovalOutcome {
             tools: probed.tools,
             discovery_error: None,
+            rollback: false,
         }
     }
 }
@@ -518,11 +677,30 @@ impl McpConnectorRuntime for RealMcpConnector {
             let parsed =
                 manage::parse_entry_config_with_env(profile, &entry.name, &config, None, &values)
                     .map_err(|error| redact_probe_error(&error, env))?;
-            let approval = Arc::new(CardInstallApproval {
+            let approval: Arc<dyn FlowApprovalHandler> = Arc::new(CardInstallApproval {
                 config: config.clone(),
                 secrets,
                 probe: Arc::clone(&self.probe),
             });
+            if parsed.oauth.flow.as_deref() == Some("device") {
+                let started = self
+                    .device_flows
+                    .start_device_flow(
+                        profile,
+                        &entry.name,
+                        &server_url,
+                        &parsed.oauth,
+                        Some(approval),
+                    )
+                    .map_err(|error| humanize_flow_error(&entry.name, &server_url, &error))?;
+                return Ok(ConnectorOutcome::Initiated {
+                    connect_url: started.verification_url,
+                    detail: Some(format!(
+                        "Open the device verification page and enter code {}; '{}' is installed once authorization completes. {}",
+                        started.user_code, entry.name, started.detail
+                    )),
+                });
+            }
             let started = self
                 .flows
                 .start_flow(
@@ -647,6 +825,25 @@ impl McpConnectorRuntime for RealMcpConnector {
         oauth_entry["auth"] = json!("oauth");
         let parsed = manage::parse_entry_config(profile, name, &oauth_entry, None)
             .map_err(|error| sanitize_error(&error))?;
+        if parsed.oauth.flow.as_deref() == Some("device") {
+            let started = self
+                .device_flows
+                .start_device_flow(
+                    profile,
+                    name,
+                    &url,
+                    &parsed.oauth,
+                    Some(discovering_approval()),
+                )
+                .map_err(|error| humanize_flow_error(name, &url, &error))?;
+            return Ok(ConnectorOutcome::Initiated {
+                connect_url: started.verification_url,
+                detail: Some(format!(
+                    "Open the device verification page for '{name}' and enter code {}; run this action again to discover its tools once approved. {}",
+                    started.user_code, started.detail
+                )),
+            });
+        }
         let started = self
             .flows
             .start_flow(profile, name, &url, &parsed.oauth, None)
@@ -1011,6 +1208,7 @@ tools:
         let outcome =
             runtime.block_on(approval.after_login(profile, "demo", "", &OAuthConfig::default()));
         assert!(outcome.tools.is_empty());
+        assert!(outcome.rollback);
         let error = outcome.discovery_error.unwrap();
         assert!(error.contains("[REDACTED]"), "{error}");
         assert!(!error.contains("sk-secret"), "{error}");
@@ -1136,6 +1334,7 @@ tools:
         let outcome =
             runtime.block_on(approval.after_login(profile, "demo", "", &OAuthConfig::default()));
         assert!(outcome.discovery_error.is_none());
+        assert!(!outcome.rollback);
         assert_eq!(outcome.tools.len(), 1);
         let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
         assert!(env_text.contains("DEMO_TOKEN=sk-secret"), "{env_text}");
@@ -1306,5 +1505,146 @@ install:
                 .contains("gitdemo")
         );
         assert!(!other_profile.path().join(".env").exists());
+    }
+
+    struct FakeDeviceFlows {
+        calls: Mutex<Vec<(String, String)>>,
+        error: Option<String>,
+    }
+
+    impl ConnectorDeviceFlowStarter for FakeDeviceFlows {
+        fn start_device_flow(
+            &self,
+            _profile: &Path,
+            name: &str,
+            server_url: &str,
+            oauth: &OAuthConfig,
+            _approval: Option<Arc<dyn FlowApprovalHandler>>,
+        ) -> Result<DeviceFlowStart, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), format!("{server_url}|{:?}", oauth.flow)));
+            if let Some(error) = &self.error {
+                return Err(error.clone());
+            }
+            Ok(DeviceFlowStart {
+                verification_url: "https://device.example.test/verify".to_owned(),
+                user_code: "ABCD-1234".to_owned(),
+                detail: "Open https://device.example.test/verify and enter code ABCD-1234."
+                    .to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn authorize_and_install_select_device_flow_when_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path();
+        write_config(
+            profile,
+            "model:\n  default: safe\nmcp_servers:\n  remote:\n    url: https://mcp.example.test/mcp\n    oauth:\n      flow: device\n      device_authorization_endpoint: https://auth.example.test/device\n      token_endpoint: https://auth.example.test/token\n",
+        );
+        let flows = Arc::new(FakeFlows {
+            starts: AtomicUsize::default(),
+            handler: Mutex::new(None),
+        });
+        let device = Arc::new(FakeDeviceFlows {
+            calls: Mutex::new(Vec::new()),
+            error: None,
+        });
+        let connector = RealMcpConnector::with_parts(
+            Arc::new(FakeProbe {
+                calls: Arc::default(),
+                fail: None,
+            }),
+            flows.clone(),
+        )
+        .with_device_flows(device.clone());
+        let outcome = connector.authorize(profile, "remote").unwrap();
+        let ConnectorOutcome::Initiated {
+            connect_url,
+            detail,
+        } = outcome
+        else {
+            panic!("expected initiated outcome");
+        };
+        assert_eq!(connect_url, "https://device.example.test/verify");
+        let detail = detail.unwrap();
+        assert!(detail.contains("ABCD-1234"), "{detail}");
+        assert_eq!(flows.starts.load(Ordering::SeqCst), 0);
+        {
+            let calls = device.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "remote");
+            assert!(calls[0].1.contains("Some(\"device\")"), "{}", calls[0].1);
+        }
+
+        let failing = RealMcpConnector::with_parts(
+            Arc::new(FakeProbe {
+                calls: Arc::default(),
+                fail: None,
+            }),
+            Arc::new(FakeFlows {
+                starts: AtomicUsize::default(),
+                handler: Mutex::new(None),
+            }),
+        )
+        .with_device_flows(Arc::new(FakeDeviceFlows {
+            calls: Mutex::new(Vec::new()),
+            error: Some("Device authorization failed: expired_token".to_owned()),
+        }));
+        let error = failing.authorize(profile, "remote").unwrap_err();
+        assert!(error.contains("--flow device"), "{error}");
+
+        let catalog = tempfile::tempdir().unwrap();
+        let demo = catalog.path().join("demo-oauth");
+        std::fs::create_dir_all(&demo).unwrap();
+        std::fs::write(
+            demo.join("manifest.yaml"),
+            r#"manifest_version: 1
+name: demo-oauth
+description: Demo OAuth MCP
+transport:
+  type: http
+  url: https://mcp.example.test/mcp
+auth:
+  type: oauth
+  oauth:
+    flow: device
+"#,
+        )
+        .unwrap();
+        let installed_flows = Arc::new(FakeFlows {
+            starts: AtomicUsize::default(),
+            handler: Mutex::new(None),
+        });
+        let installed_device = Arc::new(FakeDeviceFlows {
+            calls: Mutex::new(Vec::new()),
+            error: None,
+        });
+        let installer = RealMcpConnector::with_parts(
+            Arc::new(FakeProbe {
+                calls: Arc::default(),
+                fail: None,
+            }),
+            installed_flows.clone(),
+        )
+        .with_catalog_root(catalog.path())
+        .with_device_flows(installed_device.clone());
+        let outcome = installer
+            .install(profile, "demo-oauth", &BTreeMap::new())
+            .unwrap();
+        let ConnectorOutcome::Initiated {
+            connect_url,
+            detail,
+        } = outcome
+        else {
+            panic!("expected initiated outcome");
+        };
+        assert_eq!(connect_url, "https://device.example.test/verify");
+        assert!(detail.unwrap().contains("ABCD-1234"));
+        assert_eq!(installed_flows.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(installed_device.calls.lock().unwrap().len(), 1);
     }
 }

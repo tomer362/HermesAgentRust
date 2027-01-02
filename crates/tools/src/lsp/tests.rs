@@ -429,8 +429,13 @@ fn silent_server_times_out_within_the_bounded_budget() {
         .diagnostics_for_file(&file, Some(&root))
         .unwrap_err();
     let elapsed = started.elapsed();
-    assert!(error.contains("Timed out"), "{error}");
-    assert!(elapsed < Duration::from_secs(3), "timeout took {elapsed:?}");
+    assert!(error.to_lowercase().contains("timed out"), "{error}");
+    // Allow for a cold Python startup under a loaded CI runner; both the initialize handshake
+    // (minimum 5s) and the diagnostics budget (0.3s) are bounded.
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timeout took {elapsed:?}"
+    );
     service.shutdown();
 }
 

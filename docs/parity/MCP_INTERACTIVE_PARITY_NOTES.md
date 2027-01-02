@@ -738,6 +738,68 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   (missing-git failure and Unix fake-git bootstrap install/idempotent reinstall), plus unit tests
   in `catalog_install.rs`, `oauth_flow_store.rs`, `response_cache.rs` and `connector.rs`.
 
+## Implemented (CIMD hosting/publishing, pinned-port leases, durable response cache, ownership ledger and delivery seam)
+
+- **CIMD document model, publication and hosting** (`tools/src/mcp/cimd.rs`,
+  `gateway/src/api_server/dashboard/mcp_oauth.rs`, `mod.rs`):
+  - Typed `CimdDocument` matching the upstream published `client-metadata.json` (public native
+    client, auth-code + refresh grants, exact loopback `host × CIMD_PORTS` callback list),
+    strict validation (HTTPS CIMD `client_id`, no secrets/unknown fields, loopback `/callback`
+    redirects, bounded sizes) and `validate_for_config` (configured `client_metadata_url` and
+    pinned host/port must be declared). `CimdDocumentPublisher` with atomic
+    `FileCimdPublisher` and `MemoryCimdPublisher`, plus pure `serve_cimd_document` and a public
+    token-free dashboard route `GET /oauth/client-metadata.json` for self-hosted deployments.
+  - Catalog manifests accept validated `auth.oauth.flow: browser|device`.
+- **Cross-process pinned-port leases and OAuth edges** (`tools/src/mcp/port_lease.rs`,
+  `oauth.rs`, `oauth_lease.rs`):
+  - Injectable `PinnedPortLeaseStore` (`MemoryPinnedPortLeaseStore`,
+    `FilePinnedPortLeaseStore` under `<profile>/mcp-oauth-ports/<port>.lease`, 0600,
+    `create_new`, stale/corrupt reclaim, `sweep`) and `PinnedPortGuard` RAII release.
+  - `login_authorization_code` acquires a lease before binding a CIMD pinned port
+    (`acquire_first_free_port`, releasing on bind failure) and claims a cached/explicit pinned
+    port in the CIMD range before binding; lease lives until the callback exchange completes.
+  - Flow-lease stores gained `sweep(profile, now)` (file leases expire/corrupt cleanup, invoked
+    on flow start); `humanize_oauth_error` now also covers `invalid_token`,
+    `login_required`/`consent_required`/`interaction_required`,
+    `temporarily_unavailable`/`server_error`, and `invalid_request`.
+- **Durable prompt/resource response cache extension** (`tools/src/mcp/response_cache.rs`,
+  `session.rs`):
+  - `FileResponseCache` implements the existing `McpResponseCache` seam on top of
+    `<profile>/cache/mcp_response_cache.json` (0600 atomic writes, `create_new` cross-process
+    write lock with stale/corrupt reclaim) with the same TTL config, injectable clock, bounded
+    entries/value size, canonical prompt keys and invalidate-all/kind/resource contract as
+    `MemoryResponseCache`; opts a session connection into a durable profile cache when
+    `mcp_servers.<name>.response_cache: true`.
+- **Durable ownership and supervisor snapshot delivery seam**
+  (`tools/src/mcp/ownership.rs`, `snapshot_delivery.rs`, `supervisor.rs`):
+  - `OwnershipStore` (`MemoryOwnershipStore`, `FileOwnershipStore` per profile
+    `<profile>/cache/mcp_ownership.json`, 0600 atomic) backing `OwnershipLedger::with_store`;
+    profiles hydrate lazily and every register/adopt/release/remove mutation persists (generation
+    and adopters survive restarts; corrupt files fail soft as empty). Supervisor constructors
+    `with_timers_hub_and_ownership` / `with_durable_ownership` inject the durable ledger.
+  - `SnapshotHttpTransport` + `WebhookSnapshotSink` with validated endpoint config (HTTPS or
+    loopback HTTP, no URL credentials/query/fragment, bounded attempts/backoff), injectable
+    `SnapshotRetrySleeper`, retryable 408/425/429/5xx handling, bounded history, redacted
+    authorization header/Debug, and `subscribe_snapshot_delivery` forwarding hub events.
+- **Post-login rollback and device-flow card selection** (`tools/src/mcp/oauth_session.rs`,
+  `manage.rs`, `connector.rs`):
+  - `FlowApprovalOutcome.rollback` plus `RollbackDiscoveringFlowApproval` and detailed probe
+    failures (`ProbeFailure { message, initialized }`, `probe_server_detailed`/
+    `probe_configured_server_detailed`): a server that never initialized restores the pre-flow
+    token/client snapshot and fails the flow closed; initialized-but-discovery-failed keeps the
+    grant with `discovery_error`. Card install commit failures request rollback; default
+    `DiscoveringFlowApproval` preserves its prior keep-token behavior.
+  - `ConnectorDeviceFlowStarter`/`BackgroundDeviceFlows` select RFC 8628 device authorization
+    for `oauth.flow: device` in card `authorize` and OAuth `install` (first prompt returns
+    verification URL + user code; background polling runs the approval hook and invalidates the
+    live connection).
+- **Tests**: `crates/tools/tests/mcp_oauth_session.rs` (rollback token restore/fail-closed),
+  `crates/tools/tests/mcp_oauth_leases.rs` (lease GC sweep),
+  `crates/gateway/src/api_server/dashboard/mcp_tests.rs` (public CIMD route), and unit tests in
+  `cimd.rs`, `port_lease.rs`, `response_cache.rs` (durable file cache persistence/locking),
+  `ownership.rs`, `snapshot_delivery.rs`, `connector.rs` (device-flow authorize/install,
+  rollback flag) and `oauth.rs` (humanizer extensions).
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
@@ -745,7 +807,7 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   it started with, and one-off `hermes cron tick`/`cron run` now merge MCP tools but remain
   otherwise prompt-only (native toolsets/scripts/skills stay in the daemon path).
   Cross-profile adoption covers live HTTP connections in the session connection cache; the
-  standalone `McpSupervisor` now records ownership/adoption in an in-memory ledger and can
+  standalone `McpSupervisor` records ownership/adoption in an injectable durable ledger and can
   scope events to an owner profile, but remains a single-process supervisor without an
   owner-reload orphan re-registration callback at the registry layer (the session layer
   re-evaluates adoption on the adopter's next turn).
@@ -756,16 +818,20 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   Dashboard non-OAuth MCP lifecycle/
   management routes are already ported in `mcp_admin.rs`; explicit login surfaces (`hermes mcp
   login`, dashboard/RPC flow start, `add --auth oauth`, `manage_connections authorize/install`)
-  start authorization directly so they do not depend on a server's anonymous 401 challenge, and
-  card authorize uses the browser PKCE flow (device-flow selection there and a separate probe
-  login-mode flag were not added). Full CIMD document hosting/publishing is not ported (servers
-  use a configured `client_metadata_url`), pinned port selection still binds the first free pinned
-  port directly (the bound listener itself closes the select→bind race, so no separate
-  cross-process port lease is kept), provider-specific token/registration humanizers cover the
-  common invalid_grant/invalid_client/invalid_scope/device/registration-metadata classes above,
-  and device flow remains deliberately atomic (failed grants preserve prior state; no partial DCR
-  checkpoint). Card OAuth installs probe before committing config/env, but a post-token probe
-  failure records `discovery_error` without rolling back the stored token.
+  start authorization directly so they do not depend on a server's anonymous 401 challenge.
+  Card `authorize`/OAuth `install` now honor `oauth.flow: device` (with an injectable starter
+  seam); there is still no separate probe login-mode flag. CIMD document generation/validation,
+  file/memory publication and the public dashboard hosting route are now ported (servers may
+  also still use a configured `client_metadata_url`), and pinned CIMD/cached ports take a
+  cross-process lease before binding; the default published document is currently generated in
+  code rather than loaded from a checkout `website/static/oauth/client-metadata.json`, and
+  self-hosted publishing is a library seam rather than an automatic profile write path.
+  Provider-specific token/registration humanizers cover the common
+  invalid_grant/invalid_client/invalid_scope/invalid_token/login-required/device/registration-
+  metadata classes above, and device flow remains deliberately atomic (failed grants preserve
+  prior state; no partial DCR checkpoint). Card OAuth installs probe before committing
+  config/env and request token rollback on commit failure; the default discovering approval keeps
+  a stale-token `discovery_error` unless the rollback approval variant is injected.
 - **Interactive capabilities**: TUI renders bounded host-registry pending cards for polling,
   safe consent/decline/cancel and sampling preview/cancel, but typed free-form elicitation and
   URL-mode consent still route through the full `clarify`/`approval` surfaces; the Ink/Desktop
@@ -775,17 +841,19 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - **Resources/prompts/events (remaining gaps)**: MCP event webhook delivery/signing and
   verification/terminated/gap/ignored control handling plus refresh-loop wake and route-removal
   release are ported, and resource subscription utilities plus binary blob/document-cache
-  materialization are now implemented. The experimental delivery modes `poll`/`push`
-  (unimplemented upstream as well) are not ported, and a subjective event-approval UI bridge
-  remains injectable with a fail-closed default. Prompt/resource text response caching is
-  implemented as an opt-in bounded in-memory TTL cache with notification invalidation; a
-  cross-process/durable response cache is not ported.
-- **Supervisor (remaining gaps)**: the standalone supervisor now has an in-memory per-profile
-  ownership/adoption ledger and an injectable snapshot push hub (`SnapshotHub` /
-  `global_snapshot_hub`), but there is no network/SSE/WebSocket delivery for those push events
-  or durable ownership across restarts, and per-call in-flight cancellation remains
-  session-bound. Lifecycle decisions are available synchronously via `run_maintenance(now)`
-  and an optional background task driven by injectable timers.
+  materialization are now implemented. Prompt/resource text response caching is opt-in bounded
+  TTL with notification invalidation and a durable profile `FileResponseCache`; the standalone
+  supervisor's default options stay uncached unless a caller injects `response_cache`, and there
+  is no explicit config/YAML knob for cache TTL/max entries (defaults apply). The experimental
+  delivery modes `poll`/`push` (unimplemented upstream as well) are not ported, and a subjective
+  event-approval UI bridge remains injectable with a fail-closed default.
+- **Supervisor (remaining gaps)**: the standalone supervisor has a durable per-profile
+  ownership/adoption ledger (`OwnershipStore`/`FileOwnershipStore`) and an injectable snapshot
+  push hub with an HTTP/webhook delivery sink seam (retry/backoff/redaction/history) plus
+  `subscribe_snapshot_delivery`; there is no built-in reqwest transport or live SSE/WebSocket
+  server binding for those push events (callers inject a transport), and per-call in-flight
+  cancellation remains session-bound. Lifecycle decisions are available synchronously via
+  `run_maintenance(now)` and an optional background task driven by injectable timers.
 - **CLI/dashboard**: curses/arrow-key interaction remains unported (the numbered catalog picker,
   catalog install tool checklist and git-bootstrap catalog installs are now ported in
   `mcp_picker.rs` / `mcp_cmd.rs` / `catalog_install.rs`). Dashboard non-OAuth MCP server/catalog REST routes are

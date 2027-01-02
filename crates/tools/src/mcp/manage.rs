@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_config::credentials::ProfileEnv;
@@ -581,20 +583,45 @@ impl ProbeReport {
     }
 }
 
+/// Structured failure from a live probe. `initialized` distinguishes a server that completed the
+/// MCP `initialize` handshake and then failed discovery (keep tokens, report `discovery_error`)
+/// from one that never initialized (callers may roll back a just-issued grant).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeFailure {
+    pub message: String,
+    pub initialized: bool,
+}
+
 /// Connect (with the config's timeout), list tools/resources/prompts, and disconnect.
 pub async fn probe_server_async(name: &str, config: &ServerConfig) -> Result<ProbeReport, String> {
+    probe_server_detailed(name, config)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// Like [`probe_server_async`] but reports whether the server initialized before failing.
+pub async fn probe_server_detailed(
+    name: &str,
+    config: &ServerConfig,
+) -> Result<ProbeReport, ProbeFailure> {
     let total = config.connect_timeout.saturating_mul(2) + Duration::from_secs(5);
     let name_owned = name.to_owned();
     let config_owned = config.clone();
+    let initialized_flag = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&initialized_flag);
     let work = async move {
         let mut client = McpClient::connect(&name_owned, &config_owned)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ProbeFailure {
+                message: error.to_string(),
+                initialized: false,
+            })?;
+        flag.store(true, Ordering::SeqCst);
         let outcome = async {
-            let tools = client
-                .list_tools()
-                .await
-                .map_err(|error| error.to_string())?;
+            let tools = client.list_tools().await.map_err(|error| ProbeFailure {
+                message: error.to_string(),
+                initialized: true,
+            })?;
             let initialized = client.initialize_result();
             let mut schema_chars = BTreeMap::new();
             for tool in &tools {
@@ -617,7 +644,7 @@ pub async fn probe_server_async(name: &str, config: &ServerConfig) -> Result<Pro
             } else {
                 Vec::new()
             };
-            Ok::<ProbeReport, String>(ProbeReport {
+            Ok::<ProbeReport, ProbeFailure>(ProbeReport {
                 tools,
                 resources,
                 prompts,
@@ -632,10 +659,13 @@ pub async fn probe_server_async(name: &str, config: &ServerConfig) -> Result<Pro
     };
     match tokio::time::timeout(total, work).await {
         Ok(result) => result,
-        Err(_) => Err(format!(
-            "Connecting to MCP server '{name}' timed out after {:.0}s (bounded by connect_timeout)",
-            total.as_secs_f64()
-        )),
+        Err(_) => Err(ProbeFailure {
+            message: format!(
+                "Connecting to MCP server '{name}' timed out after {:.0}s (bounded by connect_timeout)",
+                total.as_secs_f64()
+            ),
+            initialized: initialized_flag.load(Ordering::SeqCst),
+        }),
     }
 }
 
@@ -646,17 +676,41 @@ pub async fn probe_configured_server(
     entry: &Value,
     connect_timeout: Option<f64>,
 ) -> Result<ProbeReport, String> {
+    probe_configured_server_detailed(profile_root, name, entry, connect_timeout)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// Like [`probe_configured_server`] but preserves the initialized flag on failure.
+pub async fn probe_configured_server_detailed(
+    profile_root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+) -> Result<ProbeReport, ProbeFailure> {
     if let Some(elsewhere) =
         hermes_config::profiles_run_elsewhere::run_elsewhere_for_home(profile_root)
     {
-        return Err(elsewhere.message());
+        return Err(ProbeFailure {
+            message: elsewhere.message(),
+            initialized: false,
+        });
     }
     let issues = crate::mcp::security::validate_mcp_server_entry(name, entry);
     if !issues.is_empty() {
-        return Err(issues.join("; "));
+        return Err(ProbeFailure {
+            message: issues.join("; "),
+            initialized: false,
+        });
     }
-    let config = parse_entry_config(profile_root, name, entry, connect_timeout)?;
-    probe_server_async(name, &config).await
+    let config =
+        parse_entry_config(profile_root, name, entry, connect_timeout).map_err(|message| {
+            ProbeFailure {
+                message,
+                initialized: false,
+            }
+        })?;
+    probe_server_detailed(name, &config).await
 }
 
 /// Cached runtime status for all configured servers; never connects or probes.

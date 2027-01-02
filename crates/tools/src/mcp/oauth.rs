@@ -31,6 +31,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::config::OAuthConfig;
+use super::port_lease::{
+    FilePinnedPortLeaseStore, PinnedPortGuard, PinnedPortLeaseStore, PortLeaseError,
+    acquire_first_free_port, new_port_lease_owner,
+};
 
 pub const TOKEN_DIR: &str = "mcp-tokens";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -235,6 +239,14 @@ impl TokenStorage {
 
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    /// Profile home that owns this token store (`<profile>/mcp-tokens`).
+    pub(crate) fn profile_home(&self) -> PathBuf {
+        self.dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     pub fn tokens_path(&self) -> PathBuf {
@@ -1790,6 +1802,18 @@ pub fn humanize_oauth_error(server_name: &str, server_url: &str, message: &str) 
             "access_denied" => format!(
                 "the authorization server denied the request. Run `hermes mcp login {server_name}` and approve the requested access."
             ),
+            "invalid_token" => format!(
+                "the provider rejected the stored authorization token. Run `hermes mcp login {server_name}` to authorize again."
+            ),
+            "login_required" | "consent_required" | "interaction_required" => format!(
+                "the authorization server requires an interactive login. Run `hermes mcp login {server_name}` and approve the request."
+            ),
+            "temporarily_unavailable" | "server_error" => format!(
+                "the authorization server is temporarily unavailable. Retry `hermes mcp login {server_name}` in a moment."
+            ),
+            "invalid_request" => format!(
+                "the authorization server rejected the token request. Check oauth.client_id / oauth.client_secret and oauth.redirect_uri under mcp_servers.{server_name}."
+            ),
             _ => return None,
         }
     } else if lower.contains("device authorization failed") {
@@ -2454,34 +2478,79 @@ pub(super) async fn login_authorization_code_with_paste_inner(
 }
 
 async fn bind_callback_listener(
+    storage: &TokenStorage,
     oauth: &OAuthConfig,
     cached_port: Option<u16>,
     prefer_cimd_ports: bool,
-) -> Result<(TcpListener, u16), String> {
+) -> Result<(TcpListener, u16, Option<PinnedPortGuard>), String> {
+    let leases: Arc<dyn PinnedPortLeaseStore> = Arc::new(FilePinnedPortLeaseStore::new());
+    let profile_home = storage.profile_home();
+    let owner = new_port_lease_owner();
+    let now = now_unix();
+    let ttl_secs = (callback_timeout(oauth).as_secs_f64() + 60.0).max(60.0);
+    let _ = leases.sweep(&profile_home, now);
+    let bind_std = |port: u16| -> io::Result<std::net::TcpListener> {
+        let listener = std::net::TcpListener::bind((DEFAULT_REDIRECT_HOST, port))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    };
     if prefer_cimd_ports {
-        for port in CIMD_PORTS {
-            if let Ok(listener) = TcpListener::bind((DEFAULT_REDIRECT_HOST, port)).await {
-                let actual = listener
-                    .local_addr()
-                    .map_err(|error| format!("could not read callback listener port: {error}"))?
-                    .port();
-                return Ok((listener, actual));
-            }
+        let selected = acquire_first_free_port(
+            Arc::clone(&leases),
+            &profile_home,
+            &owner,
+            now,
+            ttl_secs,
+            &CIMD_PORTS,
+            bind_std,
+        )
+        .map_err(|error| format!("could not reserve a CIMD callback port: {error}"))?;
+        if let Some((port, listener, guard)) = selected {
+            let listener = TcpListener::from_std(listener)
+                .map_err(|error| format!("could not adopt callback listener: {error}"))?;
+            return Ok((listener, port, Some(guard)));
         }
     }
     let bound_port = oauth.redirect_port.or(cached_port).unwrap_or_default();
-    let listener = TcpListener::bind((DEFAULT_REDIRECT_HOST, bound_port))
-        .await
-        .map_err(|error| {
-            format!(
+    let guard = if CIMD_PORTS.contains(&bound_port) {
+        match leases.acquire(&profile_home, bound_port, &owner, now, ttl_secs) {
+            Ok(lease) => Some(PinnedPortGuard::new(
+                Arc::clone(&leases),
+                &profile_home,
+                bound_port,
+                lease.owner,
+            )),
+            Err(PortLeaseError::Busy) => {
+                return Err(format!(
+                    "OAuth callback port {bound_port} is already in use (pinned port lease is held); close any other in-progress login or set a free oauth.redirect_port"
+                ));
+            }
+            Err(PortLeaseError::Storage(message)) => {
+                return Err(format!(
+                    "could not reserve OAuth callback port {bound_port}: {}",
+                    super::content::sanitize_error(&message)
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let listener = match bind_std(bound_port) {
+        Ok(listener) => listener,
+        Err(error) => {
+            drop(guard);
+            return Err(format!(
                 "OAuth callback port {bound_port} is already in use ({error}); close any other in-progress login or set a free oauth.redirect_port"
-            )
-        })?;
+            ));
+        }
+    };
     let port = listener
         .local_addr()
         .map_err(|error| format!("could not read callback listener port: {error}"))?
         .port();
-    Ok((listener, port))
+    let listener = TcpListener::from_std(listener)
+        .map_err(|error| format!("could not adopt callback listener: {error}"))?;
+    Ok((listener, port, guard))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2517,10 +2586,10 @@ async fn login_browser_inner(
     } else {
         None
     };
-    let (listener, port) = if bind_loopback {
-        let (listener, port) =
-            bind_callback_listener(oauth, cached_redirect.1, cimd_url.is_some()).await?;
-        (Some(listener), Some(port))
+    let (listener, port, _port_lease) = if bind_loopback {
+        let (listener, port, lease) =
+            bind_callback_listener(storage, oauth, cached_redirect.1, cimd_url.is_some()).await?;
+        (Some(listener), Some(port), lease)
     } else {
         if oauth
             .redirect_uri
@@ -2531,7 +2600,7 @@ async fn login_browser_inner(
                 "A client-owned OAuth callback requires oauth.redirect_uri to be set".to_owned(),
             );
         }
-        (None, None)
+        (None, None, None)
     };
     let used_cimd = cimd_url.is_some() && port.is_some_and(|port| CIMD_PORTS.contains(&port));
     let cimd_url = cimd_url.filter(|_| used_cimd);
@@ -3434,6 +3503,36 @@ mod tests {
         assert!(
             humanize_oauth_error("remote", "https://mcp.example.test/mcp", "network timeout",)
                 .is_none()
+        );
+        let invalid_token = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth token request rejected (HTTP 401): invalid_token",
+        )
+        .unwrap();
+        assert!(
+            invalid_token.contains("hermes mcp login remote"),
+            "{invalid_token}"
+        );
+        let unavailable = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth token request rejected (HTTP 503): temporarily_unavailable",
+        )
+        .unwrap();
+        assert!(
+            unavailable.contains("temporarily unavailable"),
+            "{unavailable}"
+        );
+        let login_required = humanize_oauth_error(
+            "remote",
+            "https://mcp.example.test/mcp",
+            "OAuth token request rejected (HTTP 400): login_required",
+        )
+        .unwrap();
+        assert!(
+            login_required.contains("interactive login"),
+            "{login_required}"
         );
     }
 }

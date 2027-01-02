@@ -29,6 +29,7 @@ use crate::speech_command;
 use crate::speech_delivery;
 use crate::speech_local;
 use crate::speech_tags::{self, AuxiliarySpeechTagRewriter, SpeechTagRewriter};
+use crate::speech_text;
 
 pub const TTS_TOOL: &str = "text_to_speech";
 pub const TRANSCRIBE_TOOL: &str = "transcribe_audio";
@@ -53,14 +54,6 @@ const SUPPORTED_AUDIO_FORMATS: [&str; 13] = [
 const SUPPORTED_AUDIO_DISPLAY: &str =
     ".aac, .caf, .flac, .m4a, .mp3, .mp4, .mpeg, .mpga, .oga, .ogg, .opus, .wav, .webm";
 
-static CODE_FENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```.*?```").expect("code fence regex"));
-static THINK_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").expect("think regex"));
-static MD_LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("markdown link regex"));
-static MD_MARKS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[*_`#>]+").expect("markdown marks regex"));
 static VOICE_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9]{8,64}$").expect("voice id regex"));
 static ASR_TEXT: LazyLock<Regex> = LazyLock::new(|| {
@@ -109,12 +102,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn clean_spoken_text(text: &str) -> String {
-    let stripped = THINK_BLOCK.replace_all(text, " ");
-    let stripped = CODE_FENCE.replace_all(&stripped, " ");
-    let links = MD_LINK.replace_all(&stripped, "$1");
-    let plain = MD_MARKS.replace_all(&links, " ");
-    let words: Vec<&str> = plain.split_whitespace().collect();
-    words.join(" ")
+    speech_text::strip_markdown_for_tts(text)
 }
 
 /// Split normalized text into ordered chunks under `max_chars` without dropping content.
@@ -870,6 +858,15 @@ impl TextToSpeech {
             if let Some(instructions) = instructions {
                 body.insert("instructions".to_owned(), json!(instructions));
             }
+            if !config.openai.language.trim().is_empty() {
+                body.insert("lang_code".to_owned(), json!(config.openai.language.trim()));
+            }
+            if !config.openai.consent_attestation.trim().is_empty() {
+                body.insert(
+                    "consent_attestation".to_owned(),
+                    json!(config.openai.consent_attestation.trim()),
+                );
+            }
             Value::Object(body)
         };
         let client = reqwest::Client::builder()
@@ -1016,12 +1013,29 @@ impl TextToSpeech {
             "voice_id": config.xai.voice_id,
             "language": config.xai.language
         });
-        if codec != "mp3" {
-            payload["output_format"] = json!({"codec": codec, "sample_rate": 24000});
+        let sample_rate = config.xai.sample_rate;
+        let bit_rate = config.xai.bit_rate;
+        if codec != "mp3" || sample_rate != 24_000 || bit_rate != 128_000 {
+            let mut output_format = serde_json::Map::new();
+            output_format.insert("codec".to_owned(), json!(codec));
+            if sample_rate > 0 {
+                output_format.insert("sample_rate".to_owned(), json!(sample_rate));
+            }
+            if codec == "mp3" && bit_rate > 0 {
+                output_format.insert("bit_rate".to_owned(), json!(bit_rate));
+            }
+            payload["output_format"] = Value::Object(output_format);
         }
         let xai_speed = speed.clamp(0.7, 1.5);
         if (xai_speed - 1.0).abs() > f64::EPSILON {
             payload["speed"] = json!(xai_speed);
+        }
+        let latency = config.xai.optimize_streaming_latency.clamp(0, 2);
+        if latency != 0 {
+            payload["optimize_streaming_latency"] = json!(latency);
+        }
+        if config.xai.text_normalization {
+            payload["text_normalization"] = json!(true);
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
