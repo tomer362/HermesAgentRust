@@ -100,6 +100,40 @@ pub trait HostedConnectors: Send + Sync {
     fn account_status(&self, _connection_id: &str) -> Result<Option<Value>, String> {
         Ok(None)
     }
+
+    /// `POST /v1/connectors/search` for `tool_search` queries (`useCase` strings). Returns the
+    /// gateway response object with `results` and `schemas`; errors are classified failure tokens
+    /// (`not_set_up`, `sign_in_expired`, `unreachable`). Unavailable clients fail closed.
+    fn search_connectors(&self, _queries: &[String]) -> Result<Value, String> {
+        Err(crate::connector_search::NOT_SET_UP.to_owned())
+    }
+
+    /// `POST /v1/connectors/schemas` for composed connector names, returning
+    /// `{"tools": {<composed name>: {"description", "parameters"}}}`.
+    fn describe_connectors(&self, _names: &[String]) -> Result<Value, String> {
+        Err(crate::connector_search::NOT_SET_UP.to_owned())
+    }
+
+    /// Execute one tool-search connector batch (`tool_call` connector entries). Returns the
+    /// assembled `{results, success_count, error_count, total_count}` payload.
+    fn execute_connector_calls(&self, calls: &[Value]) -> Result<Value, String> {
+        let entries = calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                crate::connector_search::error_entry(
+                    index,
+                    call.get("name").and_then(Value::as_str).unwrap_or(""),
+                    "TOOL_NOT_FOUND",
+                    "Unknown tool: connectors are not available in this session.",
+                )
+            })
+            .collect();
+        Ok(crate::connector_search::assemble_results(
+            calls.len(),
+            entries,
+        ))
+    }
 }
 
 /// Default gateway client: no hosted connector service attached.

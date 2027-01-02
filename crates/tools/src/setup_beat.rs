@@ -1626,34 +1626,93 @@ pub fn delete_chat(
     session_id: &str,
     delete: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
-    let record = load_record_exact(profile, session_id);
-    let tip = profile_store::resolve_session_tip(profile, session_id);
-    let live = record.as_ref().is_some_and(OnboardingRecord::is_active) && tip == session_id;
-    let last = live
+    let ids = [session_id.to_owned()];
+    delete_chats_guarded(profile, &ids, delete, |deleted| {
+        if *deleted {
+            vec![session_id.to_owned()]
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+/// Typed batch form of [`delete_chat`] for dashboard/bulk routes that keep their own error type.
+///
+/// `session_ids` are the chats the caller selected; `delete` performs the actual store deletion
+/// and `deleted_ids` reports the ids it really removed (a guarded/active chat may be skipped).
+/// Only selected chats that are the live compression tip of an active run end `deleted` on every
+/// older copy; the install flag closes first when every open run is being deleted and is restored
+/// when the delete fails or leaves an open run behind.
+pub fn delete_chats_guarded<T, E>(
+    profile: &Path,
+    session_ids: &[String],
+    delete: impl FnOnce() -> Result<T, E>,
+    deleted_ids: impl FnOnce(&T) -> Vec<String>,
+) -> Result<T, E> {
+    let mut unique: Vec<String> = Vec::new();
+    for id in session_ids {
+        if !unique.iter().any(|existing| existing == id) {
+            unique.push(id.clone());
+        }
+    }
+    let mut live_records: Vec<(String, OnboardingRecord)> = Vec::new();
+    for id in &unique {
+        let record = load_record_exact(profile, id);
+        let tip = profile_store::resolve_session_tip(profile, id);
+        if let Some(record) = record
+            && record.is_active()
+            && tip == *id
+        {
+            live_records.push((id.clone(), record));
+        }
+    }
+    let live_ids: Vec<&str> = live_records.iter().map(|(id, _)| id.as_str()).collect();
+    let last = !live_records.is_empty()
         && open_session_ids(profile)
             .iter()
-            .all(|open| open == session_id);
+            .all(|open| live_ids.iter().any(|id| id == open));
     if last {
         let _ = close_install_flag(profile);
     }
     match delete() {
-        Ok(true) => {
-            if live && let Some(record) = record.as_ref() {
-                end_run_copies_deleted(profile, session_id, record);
-            }
-            Ok(true)
-        }
-        Ok(false) => {
-            if last {
+        Ok(value) => {
+            let deleted = deleted_ids(&value);
+            let all_live_deleted = live_records
+                .iter()
+                .all(|(id, _)| deleted.iter().any(|removed| removed == id));
+            if last && !all_live_deleted {
                 let _ = mark_install_running(profile);
             }
-            Ok(false)
+            for (id, record) in &live_records {
+                if deleted.iter().any(|removed| removed == id) {
+                    end_run_copies_deleted(profile, id, record);
+                }
+            }
+            Ok(value)
         }
         Err(error) => {
             if last {
                 let _ = mark_install_running(profile);
             }
             Err(error)
+        }
+    }
+}
+
+/// End still-present onboarding run records for sessions a sweep deleted (empty-session delete,
+/// prune, import replacement). Rows deleted from SQLite carry their record with them; this
+/// catches legacy sidecar records and older compression copies that survived.
+pub fn end_deleted_sessions(profile: &Path, deleted_ids: &[String]) {
+    for id in deleted_ids {
+        let Some(record) = load_record_exact(profile, id) else {
+            continue;
+        };
+        if !record.is_active() {
+            continue;
+        }
+        let tip = profile_store::resolve_session_tip(profile, id);
+        if tip == *id {
+            end_run_copies_deleted(profile, id, &record);
         }
     }
 }
