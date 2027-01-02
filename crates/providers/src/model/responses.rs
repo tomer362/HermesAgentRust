@@ -927,7 +927,12 @@ impl Responses {
                         })
                         .collect();
                     let text = parts.join("");
-                    if !text.trim().is_empty() {
+                    let commentary = is_commentary_phase(item.phase.as_deref());
+                    if commentary {
+                        if !text.trim().is_empty() {
+                            saw_reasoning = true;
+                        }
+                    } else if !text.trim().is_empty() {
                         text_parts.push(text.trim().to_owned());
                     }
                     reasoning.push(capture_message_item(&item, &parts, index, calls.len()));
@@ -1032,6 +1037,8 @@ impl Responses {
         let mut served_tier: Option<String> = None;
         let mut active_summary_index: Option<u64> = None;
         let mut saw_reasoning_delta = false;
+        let mut commentary_ids: HashSet<String> = HashSet::new();
+        let mut commentary_indices: HashSet<usize> = HashSet::new();
         while let Some(event) = events.next().await {
             let event = event?;
             if event.event.eq_ignore_ascii_case("error") {
@@ -1067,8 +1074,23 @@ impl Responses {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        text.push_str(delta);
-                        output.push(delta.to_owned()).await?;
+                        let commentary = frame
+                            .get("item_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| commentary_ids.contains(id))
+                            || frame
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|index| {
+                                    commentary_indices.contains(&(index as usize))
+                                });
+                        if commentary {
+                            saw_reasoning_delta = true;
+                            output.push_reasoning(delta.to_owned()).await?;
+                        } else {
+                            text.push_str(delta);
+                            output.push(delta.to_owned()).await?;
+                        }
                     }
                 }
                 "response.output_item.added" => {
@@ -1081,11 +1103,21 @@ impl Responses {
                             next_index += 1;
                             value
                         });
-                    if let Some(item) = frame.get("item")
-                        && let Ok(item) = serde_json::from_value::<OutputItem>(item.clone())
-                        && item.kind == "function_call"
-                    {
-                        pending_calls.insert(index, PendingCall::from_item(item));
+                    if let Some(item_value) = frame.get("item") {
+                        let id = item_value.get("id").and_then(Value::as_str);
+                        if item_value.get("type").and_then(Value::as_str) == Some("message")
+                            && is_commentary_phase(item_value.get("phase").and_then(Value::as_str))
+                        {
+                            if let Some(id) = id {
+                                commentary_ids.insert(id.to_owned());
+                            }
+                            commentary_indices.insert(index);
+                        }
+                        if let Ok(item) = serde_json::from_value::<OutputItem>(item_value.clone())
+                            && item.kind == "function_call"
+                        {
+                            pending_calls.insert(index, PendingCall::from_item(item));
+                        }
                     }
                 }
                 "response.function_call_arguments.delta" => {
@@ -1143,6 +1175,12 @@ impl Responses {
                             && item.arguments.is_none()
                         {
                             item.arguments = Some(pending.arguments);
+                        }
+                        if item.kind == "message" && is_commentary_phase(item.phase.as_deref()) {
+                            if let Some(id) = item.id.as_deref() {
+                                commentary_ids.insert(id.to_owned());
+                            }
+                            commentary_indices.insert(index);
                         }
                         completed_items.insert(index, item);
                     }
@@ -1258,7 +1296,7 @@ impl Responses {
                         })
                         .collect();
                     let item_text = parts.concat();
-                    if !item_text.is_empty() {
+                    if !item_text.is_empty() && !is_commentary_phase(item.phase.as_deref()) {
                         terminal_text.push_str(&item_text);
                     }
                     reasoning.push(capture_message_item(&item, &parts, index, calls.len()));
@@ -1778,6 +1816,15 @@ fn capture_message_item(
         raw["phase"] = json!(phase);
     }
     raw
+}
+
+fn is_commentary_phase(phase: Option<&str>) -> bool {
+    phase.is_some_and(|phase| {
+        matches!(
+            phase.trim().to_ascii_lowercase().as_str(),
+            "commentary" | "analysis"
+        )
+    })
 }
 
 fn normalize_message_status(value: Option<&str>) -> String {
@@ -3184,5 +3231,126 @@ mod policy_tests {
         assert_eq!(one, two);
         let other = content_cache_key("Stay concise.", &tools, "conv-2").unwrap();
         assert_ne!(one, other);
+    }
+
+    fn serve_responses_once(reply: &'static str) -> (String, std::thread::JoinHandle<Value>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let request: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
+            let content_type = if reply.contains("data:") {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            request
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn non_streaming_commentary_phase_routes_to_reasoning_and_is_captured() {
+        let reply = r#"{"status":"completed","output":[
+            {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the repo."}]},
+            {"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}
+        ],"usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let (base, server) = serve_responses_once(reply);
+        let client =
+            Responses::with_system_prompt(&base, "test-model".into(), false, Vec::new(), None)
+                .unwrap();
+        let mut model = crate::model::ChatModel::Responses(client);
+        let (reply, streamed, _) = hermes_runtime::complete_model_reply(&mut model, &[user("hi")])
+            .await
+            .unwrap();
+        assert_eq!(streamed, "");
+        let ModelReply::Text { chunks, reasoning } = reply else {
+            panic!("expected text reply");
+        };
+        assert_eq!(chunks, vec!["Done.".to_owned()]);
+        assert_eq!(
+            hermes_contracts::reasoning::reasoning_text(&reasoning),
+            "Checking the repo."
+        );
+        assert!(
+            reasoning
+                .iter()
+                .any(|item| { item["type"] == "message" && item["phase"] == "commentary" })
+        );
+        let request = server.join().unwrap();
+        assert!(request.get("stream").is_none(), "{request}");
+    }
+
+    #[tokio::test]
+    async fn streamed_commentary_deltas_stay_off_the_answer_and_stream_reasoning() {
+        let reply = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_c\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_c\",\"delta\":\"Planning. \"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_c\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"Planning. \"}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_f\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_f\",\"delta\":\"Answer.\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_f\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Answer.\"}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+        );
+        let (base, server) = serve_responses_once(reply);
+        let client =
+            Responses::with_system_prompt(&base, "test-model".into(), true, Vec::new(), None)
+                .unwrap();
+        let mut model = crate::model::ChatModel::Responses(client);
+        let (reply, streamed, _) = hermes_runtime::complete_model_reply(&mut model, &[user("hi")])
+            .await
+            .unwrap();
+        assert_eq!(streamed, "Answer.");
+        let ModelReply::Text { reasoning, .. } = reply else {
+            panic!("expected text reply");
+        };
+        assert_eq!(
+            hermes_contracts::reasoning::reasoning_text(&reasoning),
+            "Planning."
+        );
+        let request = server.join().unwrap();
+        assert_eq!(request["stream"], json!(true));
     }
 }

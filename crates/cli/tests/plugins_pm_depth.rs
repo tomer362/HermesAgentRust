@@ -575,3 +575,288 @@ fn hermes_pm_list_update_uninstall_and_lock_hash_edges() {
     assert!(listed.status.success(), "{}", stderr(&listed));
     assert!(stdout(&listed).contains("No PM-managed requirements recorded."));
 }
+
+fn fake_npm(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let script = dir.join("fake-npm.sh");
+    let log = dir.join("fake-npm.log");
+    let env_log = dir.join("fake-npm.env");
+    let log_text = log.to_string_lossy().replace('\'', "'\\''");
+    let env_text = env_log.to_string_lossy().replace('\'', "'\\''");
+    write_file(
+        &script,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log_text}'
+env | sort > '{env_text}'
+exit 0
+"#
+        ),
+    );
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    (script, log, env_log)
+}
+
+#[test]
+fn hermes_pm_receipts_status_doctor_and_gc_edges() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let (script, log, _env_log) = fake_pm_interpreter(temp.path());
+    let envs = [
+        ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+        ("FAKE_PM_LOG", log.to_str().unwrap()),
+    ];
+
+    let installed = cli_env(
+        &state,
+        &["pm", "install", "--package", "demo-pkg>=1,<2", "--yes"],
+        &envs,
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+    let status = cli_env(&state, &["pm", "status"], &envs);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let receipt: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(receipt["schema"], 1, "{receipt}");
+    assert_eq!(receipt["kind"], "sync");
+    assert_eq!(receipt["action"], "install");
+    assert_eq!(receipt["plugin"], "cli");
+    assert_eq!(receipt["outcome"], "ok");
+    assert_eq!(receipt["exit_code"], 0);
+    assert_eq!(receipt["steps"][0]["name"], "install_requirements");
+    assert_eq!(receipt["steps"][1]["name"], "verify_requirements");
+    let receipts_dir = profile.join("logs/update_receipts");
+    assert!(receipts_dir.join("latest.json").is_file());
+    assert!(
+        fs::read_dir(&receipts_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("pm_"))
+    );
+
+    let doctor = cli_env(&state, &["pm", "doctor", "--json"], &envs);
+    assert!(
+        doctor.status.success(),
+        "{}\n{}",
+        stdout(&doctor),
+        stderr(&doctor)
+    );
+    let report: Value = serde_json::from_str(&stdout(&doctor)).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["owners"], 1);
+    assert_eq!(report["lock_owners"], 1);
+    assert_eq!(report["state_present"], true);
+    assert_eq!(report["lock_present"], true);
+
+    let temp_file = profile.join("pm/.state.99.1.tmp");
+    write_file(&temp_file, "partial");
+    let denied_gc = cli_env(&state, &["pm", "gc"], &envs);
+    assert!(!denied_gc.status.success());
+    assert!(
+        (stderr(&denied_gc) + &stdout(&denied_gc)).contains("confirmation"),
+        "{}",
+        stderr(&denied_gc)
+    );
+    assert!(temp_file.is_file());
+    let gc = cli_env(&state, &["pm", "gc", "--yes", "--json"], &envs);
+    assert!(gc.status.success(), "{}\n{}", stdout(&gc), stderr(&gc));
+    let gc_json: Value = serde_json::from_str(&stdout(&gc)).unwrap();
+    assert_eq!(gc_json["removed_temp_files"].as_array().unwrap().len(), 1);
+    assert_eq!(gc_json["owners"], 1);
+    assert!(!temp_file.exists());
+    let doctor = cli_env(&state, &["pm", "doctor"], &envs);
+    assert!(doctor.status.success(), "{}", stderr(&doctor));
+
+    // A tampered lock makes doctor fail with a machine-readable finding.
+    let lock_path = profile.join("pm/lock.json");
+    let mut lock: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock["owners"]["cli"]["requirements"] = serde_json::json!(["tampered>=1"]);
+    write_file(&lock_path, &serde_json::to_string_pretty(&lock).unwrap());
+    let bad_doctor = cli_env(&state, &["pm", "doctor", "--json"], &envs);
+    assert!(!bad_doctor.status.success());
+    let report: Value = serde_json::from_str(&stdout(&bad_doctor)).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "lock_state_mismatch"),
+        "{report}"
+    );
+
+    // A gated refusal still writes a receipt describing the refusal.
+    let refused = cli_env(
+        &state,
+        &[
+            "pm",
+            "install",
+            "--package",
+            "offline-pkg>=1,<2",
+            "--yes",
+            "--offline",
+        ],
+        &envs,
+    );
+    assert!(!refused.status.success());
+    let refused_status = cli_env(&state, &["pm", "status"], &envs);
+    let receipt: Value = serde_json::from_str(&stdout(&refused_status)).unwrap();
+    assert_eq!(receipt["outcome"], "refused", "{receipt}");
+    assert_eq!(receipt["exit_code"], 1);
+    assert_eq!(receipt["refusal"]["code"], "network_disabled");
+}
+
+#[test]
+fn plugins_install_pyproject_package_installs_package_with_fake_pm() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let plugin = temp.path().join("pyproject-plugin");
+    write_plugin(&plugin, "pyproject-plugin", "");
+    write_file(
+        &plugin.join("pyproject.toml"),
+        "[project]\nname = \"demo-pyproject-plugin\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n",
+    );
+    let (script, log, _env_log) = fake_pm_interpreter(temp.path());
+    let output = cli_env(
+        &state,
+        &[
+            "plugins",
+            "install",
+            plugin.to_str().unwrap(),
+            "--yes-deps",
+            "--enable",
+        ],
+        &[
+            ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+            ("FAKE_PM_LOG", log.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(enabled_plugins(&profile).contains(&"pyproject-plugin".to_owned()));
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("-m pip install"), "{log_text}");
+    assert!(log_text.contains("--no-deps"), "{log_text}");
+    assert!(
+        log_text.contains(&format!(
+            "profiles{}coder{}plugins{}pyproject-plugin",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )),
+        "{log_text}"
+    );
+    let receipt: Value = serde_json::from_str(
+        &fs::read_to_string(profile.join("logs/update_receipts/latest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["action"], "install");
+    assert_eq!(receipt["outcome"], "ok");
+    assert_eq!(receipt["steps"][0]["name"], "install_plugin_package");
+}
+
+#[test]
+fn plugins_install_node_sidecar_requires_consent_and_runs_npm_ci() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let (npm, npm_log, npm_env) = fake_npm(temp.path());
+    let npm_envs = [
+        ("HERMES_PM_NPM", npm.to_str().unwrap()),
+        ("FAKE_NPM_LOG", npm_log.to_str().unwrap()),
+        ("FAKE_NPM_ENV_LOG", npm_env.to_str().unwrap()),
+        ("OPENAI_API_KEY", "sk-ambient-secret"),
+    ];
+
+    let plugin = temp.path().join("node-plugin");
+    write_plugin(&plugin, "node-plugin", "");
+    write_file(&plugin.join("package.json"), "{\"name\":\"node-plugin\"}\n");
+    write_file(&plugin.join("package-lock.json"), "{}\n");
+    let skipped = cli_env(
+        &state,
+        &["plugins", "install", plugin.to_str().unwrap(), "--enable"],
+        &npm_envs,
+    );
+    assert!(
+        skipped.status.success(),
+        "{}\n{}",
+        stdout(&skipped),
+        stderr(&skipped)
+    );
+    assert!(
+        !npm_log.exists(),
+        "Node sidecar must not run without consent: {}",
+        fs::read_to_string(&npm_log).unwrap_or_default()
+    );
+
+    let installed = cli_env(
+        &state,
+        &[
+            "plugins",
+            "install",
+            plugin.to_str().unwrap(),
+            "--force",
+            "--yes-node",
+        ],
+        &npm_envs,
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+    let log_text = fs::read_to_string(&npm_log).unwrap();
+    assert!(log_text.contains("ci --no-audit --no-fund"), "{log_text}");
+    let env_text = fs::read_to_string(&npm_env).unwrap();
+    assert!(env_text.contains("NPM_CONFIG_CACHE="), "{env_text}");
+    assert!(env_text.contains("cache/pm/npm"), "{env_text}");
+    assert!(!env_text.contains("OPENAI_API_KEY"), "{env_text}");
+    assert!(!env_text.contains("sk-ambient-secret"), "{env_text}");
+    let receipt: Value = serde_json::from_str(
+        &fs::read_to_string(profile.join("logs/update_receipts/latest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["action"], "node", "{receipt}");
+    assert_eq!(receipt["outcome"], "ok");
+
+    // Without a lockfile the sidecar uses `npm install`.
+    let plugin_no_lock = temp.path().join("node-plugin-install");
+    write_plugin(&plugin_no_lock, "node-plugin-install", "");
+    write_file(
+        &plugin_no_lock.join("package.json"),
+        "{\"name\":\"node-plugin-install\"}\n",
+    );
+    let installed = cli_env(
+        &state,
+        &[
+            "plugins",
+            "install",
+            plugin_no_lock.to_str().unwrap(),
+            "--yes-node",
+        ],
+        &npm_envs,
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+    let log_text = fs::read_to_string(&npm_log).unwrap();
+    assert!(
+        log_text.contains("install --no-audit --no-fund"),
+        "{log_text}"
+    );
+}

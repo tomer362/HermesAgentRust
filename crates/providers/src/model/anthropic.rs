@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -51,6 +52,15 @@ pub struct Messages {
     /// Durable-equivalent in-memory suppression for thinking blocks the
     /// upstream rejected on signature validation.
     rejected_thinking: Mutex<HashSet<String>>,
+    /// Session whose persisted rejection fingerprints were merged into
+    /// `rejected_thinking` (lazy load once per session).
+    rejected_loaded_for: Mutex<Option<String>>,
+    session_id: Option<String>,
+    rejected_store: Option<Arc<dyn super::rejected_thinking::RejectedThinkingStore>>,
+    /// OAuth subscription rejected the 1M-context beta: omit it for this client.
+    drop_context_1m_beta: AtomicBool,
+    /// Anthropic returned 429 with a zero fast-mode limit: stop sending `speed` for this model.
+    fast_mode_unavailable: AtomicBool,
     pub(super) output_tokens_cap: Option<u32>,
 }
 
@@ -157,6 +167,11 @@ impl Messages {
             request_trace: None,
             native: hermes_config::model::NativeConfig::default(),
             rejected_thinking: Mutex::new(HashSet::new()),
+            rejected_loaded_for: Mutex::new(None),
+            session_id: None,
+            rejected_store: None,
+            drop_context_1m_beta: AtomicBool::new(false),
+            fast_mode_unavailable: AtomicBool::new(false),
             output_tokens_cap: None,
         })
     }
@@ -165,6 +180,93 @@ impl Messages {
     /// priority/fast). Other tiers are not part of the Messages wire.
     pub fn set_service_tier(&mut self, service_tier: Option<String>) {
         self.service_tier = service_tier;
+    }
+
+    /// Bind the active session id used to load/persist rejected-thinking fingerprints.
+    pub fn set_session_scope(&mut self, scope: Option<String>) {
+        let next = scope
+            .map(|scope| scope.trim().to_owned())
+            .filter(|scope| !scope.is_empty());
+        if self.session_id != next {
+            self.rejected_thinking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        self.session_id = next;
+        *self
+            .rejected_loaded_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Attach a durable rejected-thinking fingerprint store.
+    pub fn set_rejected_thinking_store(
+        &mut self,
+        store: Arc<dyn super::rejected_thinking::RejectedThinkingStore>,
+    ) {
+        self.rejected_store = Some(store);
+        *self
+            .rejected_loaded_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn ensure_rejected_loaded(&self) {
+        let Some(store) = self.rejected_store.as_deref() else {
+            return;
+        };
+        let Some(session) = self.session_id.as_deref() else {
+            return;
+        };
+        let mut loaded = self
+            .rejected_loaded_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if loaded.as_deref() == Some(session) {
+            return;
+        }
+        let persisted = store.load(session);
+        if !persisted.is_empty() {
+            self.rejected_thinking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(persisted);
+        }
+        *loaded = Some(session.to_owned());
+    }
+
+    fn persist_rejected(&self, rejected: &HashSet<String>) {
+        let (Some(store), Some(session)) =
+            (self.rejected_store.as_deref(), self.session_id.as_deref())
+        else {
+            return;
+        };
+        let mut fingerprints: Vec<String> = rejected.iter().cloned().collect();
+        fingerprints.sort_unstable();
+        store.save(session, &fingerprints);
+    }
+
+    /// The `anthropic-beta` values for one request body. `context-1m` is omitted after an OAuth
+    /// rejection; fast mode adds its beta on native Anthropic routes only.
+    fn request_betas(&self, body: &Value) -> Vec<&'static str> {
+        let mut betas = common_betas_for_base_url_opts(
+            &self.base_url,
+            self.drop_context_1m_beta.load(Ordering::Relaxed),
+        );
+        if body.get("speed").and_then(Value::as_str) == Some("fast")
+            && !is_third_party_anthropic_endpoint(&self.base_url)
+        {
+            betas.push(FAST_MODE_BETA);
+        }
+        betas
+    }
+
+    fn is_oauth_request(&self) -> bool {
+        self.key
+            .as_ref()
+            .and_then(|key| key.to_str().ok())
+            .is_some_and(is_oauth_token)
     }
 
     /// Store the configured provider name for request-time policy/headers.
@@ -435,6 +537,7 @@ impl Messages {
 
     /// The request body for a turn, with the prompt-cache breakpoints placed.
     pub fn request_body(&self, history: &[Message]) -> io::Result<Value> {
+        self.ensure_rejected_loaded();
         let tools_enabled = !self.tools.is_empty();
         let (mut messages, mut carriers) =
             messages_with_carriers(history, tools_enabled, &self.thinking)?;
@@ -477,6 +580,7 @@ impl Messages {
                 "priority" | "fast"
             )
             && crate::capabilities::is_anthropic_fast_mode_model(&self.model)
+            && !self.fast_mode_unavailable.load(Ordering::Relaxed)
         {
             body["speed"] = json!("fast");
         }
@@ -611,21 +715,26 @@ impl Messages {
             &body,
         );
         let endpoint = self.request_endpoint()?;
-        let betas = common_betas_for_base_url(&self.base_url);
         let mut retried_signature = false;
+        let mut retried_context_1m = false;
+        let mut retried_fast = false;
         loop {
             let mut request = self
                 .client
                 .post(endpoint.clone())
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
+            let betas = self.request_betas(&body);
             request = self.authorize(request, &betas)?;
             let response = request.send().await.map_err(reqwest::Error::without_url)?;
             if !response.status().is_success() {
+                let fast_limit_zero = fast_mode_limit_zero(response.headers());
                 let (status, headers, raw) = super::read_error_response(response).await;
-                if status.as_u16() == 400 && !retried_signature {
+                if status.as_u16() == 400 {
                     let detail = String::from_utf8_lossy(&raw);
-                    if reasoning_replay::is_thinking_signature_rejection(&detail) {
+                    if !retried_signature
+                        && reasoning_replay::is_thinking_signature_rejection(&detail)
+                    {
                         let fingerprints = body["messages"]
                             .as_array()
                             .map(|messages| {
@@ -643,6 +752,9 @@ impl Messages {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 rejected.extend(fingerprints);
+                                let snapshot = rejected.clone();
+                                drop(rejected);
+                                self.persist_rejected(&snapshot);
                             }
                             let rejected = locked_rejected(&self.rejected_thinking);
                             if let Some(messages) = body["messages"].as_array_mut() {
@@ -655,6 +767,27 @@ impl Messages {
                         retried_signature = true;
                         continue;
                     }
+                    if !retried_context_1m
+                        && self.is_oauth_request()
+                        && is_context_1m_beta_rejection(&detail)
+                    {
+                        self.drop_context_1m_beta.store(true, Ordering::Relaxed);
+                        retried_context_1m = true;
+                        continue;
+                    }
+                }
+                if status.as_u16() == 429
+                    && !retried_fast
+                    && fast_limit_zero
+                    && body.get("speed").and_then(Value::as_str) == Some("fast")
+                    && !self.fast_mode_unavailable.load(Ordering::Relaxed)
+                {
+                    self.fast_mode_unavailable.store(true, Ordering::Relaxed);
+                    if let Some(object) = body.as_object_mut() {
+                        object.remove("speed");
+                    }
+                    retried_fast = true;
+                    continue;
                 }
                 return Err(super::http_failure_with_body(status, headers, raw));
             }
@@ -718,14 +851,20 @@ pub(super) fn bedrock_thinking_fields(
 const TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OAUTH_ONLY_BETAS: [&str; 2] = ["claude-code-20250219", "oauth-2025-04-20"];
 /// `_CLAUDE_CODE_VERSION_FALLBACK`: the Claude Code version the OAuth identity claims.
 const CLAUDE_CODE_VERSION: &str = "2.1.332";
 
+#[cfg(test)]
 fn common_betas_for_base_url(base_url: &str) -> Vec<&'static str> {
+    common_betas_for_base_url_opts(base_url, false)
+}
+
+fn common_betas_for_base_url_opts(base_url: &str, drop_context_1m_beta: bool) -> Vec<&'static str> {
     let lower = base_url.trim().to_ascii_lowercase();
     let mut betas = vec![INTERLEAVED_THINKING_BETA, TOOL_STREAMING_BETA];
-    if lower.contains("azure.com") {
+    if lower.contains("azure.com") && !drop_context_1m_beta {
         betas.push(CONTEXT_1M_BETA);
     }
     let minimax = lower.starts_with("https://api.minimax.io/anthropic")
@@ -734,6 +873,36 @@ fn common_betas_for_base_url(base_url: &str) -> Vec<&'static str> {
         betas.retain(|beta| *beta != TOOL_STREAMING_BETA && *beta != CONTEXT_1M_BETA);
     }
     betas
+}
+
+/// `_is_third_party_anthropic_endpoint`: any non-anthropic.com endpoint. No base URL means
+/// direct Anthropic API.
+fn is_third_party_anthropic_endpoint(base_url: &str) -> bool {
+    let normalized = base_url.trim().to_ascii_lowercase();
+    !normalized.is_empty() && !normalized.contains("anthropic.com")
+}
+
+/// `FailoverReason.oauth_long_context_beta_forbidden` wording: HTTP 400 naming the long
+/// context beta as not yet available on the subscription.
+fn is_context_1m_beta_rejection(body: &str) -> bool {
+    let text = body.to_ascii_lowercase();
+    text.contains("long context beta") && text.contains("not yet available")
+}
+
+/// `fast_mode.fast_mode_unprovisioned`: a 429 on a `speed: "fast"` request whose documented
+/// fast-mode limit header is `0`.
+fn fast_mode_limit_zero(headers: &reqwest::header::HeaderMap) -> bool {
+    [
+        "anthropic-fast-input-tokens-limit",
+        "anthropic-fast-output-tokens-limit",
+    ]
+    .iter()
+    .any(|name| {
+        headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "0")
+    })
 }
 
 fn locked_rejected(rejected: &Mutex<HashSet<String>>) -> HashSet<String> {
@@ -1155,11 +1324,90 @@ fn output_limit(model: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::{
         CacheTtl, CacheTtlCeilings, Messages, common_betas_for_base_url, is_oauth_token,
         is_official_api_endpoint,
     };
     use hermes_contracts::{Message, ToolCall};
+
+    #[test]
+    fn fast_mode_beta_and_context_1m_drop_follow_request_state() {
+        let mut native = Messages::with_system_prompt(
+            "https://api.anthropic.com",
+            "claude-opus-5".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        native.set_service_tier(Some("fast".into()));
+        let body = native.request_body(&[user("hi")]).unwrap();
+        assert_eq!(body["speed"], json!("fast"));
+        assert!(
+            native
+                .request_betas(&body)
+                .contains(&"fast-mode-2026-02-01")
+        );
+        assert!(
+            !native
+                .request_betas(&body)
+                .contains(&"context-1m-2025-08-07")
+        );
+        native.fast_mode_unavailable.store(true, Ordering::Relaxed);
+        let body = native.request_body(&[user("hi")]).unwrap();
+        assert!(body.get("speed").is_none());
+        assert!(
+            !native
+                .request_betas(&body)
+                .contains(&"fast-mode-2026-02-01")
+        );
+
+        let mut azure = Messages::with_system_prompt(
+            "https://my-res.openai.azure.com/anthropic",
+            "claude-opus-5".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        azure.set_service_tier(Some("fast".into()));
+        let body = azure.request_body(&[user("hi")]).unwrap();
+        assert!(
+            azure
+                .request_betas(&body)
+                .contains(&"context-1m-2025-08-07")
+        );
+        assert!(!azure.request_betas(&body).contains(&"fast-mode-2026-02-01"));
+        azure.drop_context_1m_beta.store(true, Ordering::Relaxed);
+        assert!(
+            !azure
+                .request_betas(&body)
+                .contains(&"context-1m-2025-08-07")
+        );
+
+        let mut gateway = Messages::with_system_prompt(
+            "https://gateway.example/anthropic",
+            "claude-opus-5".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        gateway.set_service_tier(Some("fast".into()));
+        let body = gateway.request_body(&[user("hi")]).unwrap();
+        assert!(
+            !gateway
+                .request_betas(&body)
+                .contains(&"fast-mode-2026-02-01")
+        );
+
+        assert!(super::is_context_1m_beta_rejection(
+            "The long context beta is not yet available for this subscription."
+        ));
+        assert!(!super::is_context_1m_beta_rejection("model not found"));
+    }
 
     #[test]
     fn common_betas_follow_endpoint_family() {

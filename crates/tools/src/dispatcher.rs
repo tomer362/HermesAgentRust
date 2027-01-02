@@ -2484,6 +2484,106 @@ impl ToolDispatcher for Tools {
         )
     }
 
+    fn turn_changed_paths(&self) -> Vec<String> {
+        self.turn_mutated_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn max_verify_nudges(&self) -> usize {
+        let fallback = hermes_runtime::native_hooks::DEFAULT_MAX_VERIFY_NUDGES;
+        let Ok(text) = hermes_config::profile_config::read_config(&self.profile) else {
+            return fallback;
+        };
+        if text.trim().is_empty() {
+            return fallback;
+        }
+        let Ok(config) = hermes_config::document::parse_document(&text) else {
+            return fallback;
+        };
+        let Some(value) = hermes_config::document::get_path(&config, "agent.max_verify_nudges")
+            .ok()
+            .flatten()
+        else {
+            return fallback;
+        };
+        value
+            .as_i64()
+            .and_then(|configured| usize::try_from(configured.max(0)).ok())
+            .unwrap_or(fallback)
+    }
+
+    fn verify_coding_context(&self) -> bool {
+        let config = hermes_config::profile_config::read_config(&self.profile)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| hermes_config::document::parse_document(&text).ok());
+        let cwd = self
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let platform = self.identity.platform.as_deref().unwrap_or("");
+        hermes_runtime::coding_context::is_coding_context(platform, &cwd, config.as_ref())
+    }
+
+    fn hook_platform(&self) -> String {
+        self.identity
+            .platform
+            .clone()
+            .filter(|platform| !platform.trim().is_empty())
+            .unwrap_or_else(|| "native".to_owned())
+    }
+
+    fn approval_hook_details(
+        &self,
+        call: &ToolCall,
+    ) -> Option<hermes_runtime::native_hooks::ApprovalHookDetails> {
+        if let Some(request) = self.external_request(call) {
+            return Some(hermes_runtime::native_hooks::ApprovalHookDetails {
+                tool: request.tool,
+                description: request.description,
+                pattern_key: request.rule,
+            });
+        }
+        let call = self.resolved_for_effect(call).ok()?;
+        let _tool = self.selected(&call.name)?;
+        if call.name == "terminal" {
+            let command = call
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let description = if command.is_empty() {
+                "Run a terminal command".to_owned()
+            } else {
+                format!(
+                    "Run terminal command {}",
+                    hermes_runtime::native_hooks::bounded_text(command, 200)
+                )
+            };
+            return Some(hermes_runtime::native_hooks::ApprovalHookDetails {
+                tool: "terminal".to_owned(),
+                description,
+                pattern_key: "terminal".to_owned(),
+            });
+        }
+        Some(hermes_runtime::native_hooks::ApprovalHookDetails {
+            tool: call.name.clone(),
+            description: format!("Approve tool call {}", call.name),
+            pattern_key: format!("tool:{}", call.name),
+        })
+    }
+
+    fn approval_hook_surface(&self) -> String {
+        match self.identity.platform.as_deref().map(str::trim) {
+            Some("cli" | "tui" | "acp" | "desktop") => "cli".to_owned(),
+            _ => "gateway".to_owned(),
+        }
+    }
+
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         let mut owned_call: Option<ToolCall> = None;
         if let Some(catalog) = self.active_catalog() {

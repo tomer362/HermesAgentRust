@@ -69,6 +69,7 @@ pub(crate) fn prepare_install_dependencies(
     name: &str,
     plugin_dir: &Path,
     yes_deps: bool,
+    yes_node: bool,
     interactive: bool,
 ) -> Result<DependencyGate> {
     let declaration = match declaration_or_error(name, plugin_dir) {
@@ -80,53 +81,95 @@ pub(crate) fn prepare_install_dependencies(
             });
         }
     };
+    let mut node_warnings = Vec::new();
+    if pm::node_sidecar_present(plugin_dir) {
+        let install_node = if yes_node {
+            true
+        } else if interactive {
+            println!("\n{name} declares Node dependencies (package.json).");
+            ask_yes("  Install them into the plugin's own node_modules now? [y/N]: ")
+        } else {
+            false
+        };
+        if install_node {
+            let options = PmOptions::gated(true, offline_requested(false) || config_offline(root))
+                .with_env_timeout();
+            let runner = default_runner();
+            match pm::install_node_sidecar(root, plugin_dir, &options, &runner) {
+                Ok(Some(outcome)) => {
+                    println!(
+                        "\u{2713} Node dependencies installed for {name}: {}",
+                        outcome.executed_steps.join(", ")
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let warning = format!("Node dependencies for {name}: {error}");
+                    eprintln!("warning: {warning}");
+                    node_warnings.push(warning);
+                }
+            }
+        }
+    }
     let admission = pm::admit_requirements(Some(name), &declaration, None);
+    let mut warnings = admission.warnings.clone();
+    warnings.extend(node_warnings.clone());
     if !admission.admitted {
         return Ok(DependencyGate::Skipped {
             reason: format!(
                 "Python dependency admission refused: {}",
                 admission.errors.join("; ")
             ),
-            warnings: admission.warnings,
+            warnings,
         });
     }
-    if admission.requirements.is_empty() {
+    if admission.requirements.is_empty() && !declaration.installs_packages() {
         return Ok(DependencyGate::Ready {
             installed: Vec::new(),
-            warnings: admission.warnings,
+            warnings,
         });
     }
     if !yes_deps && !interactive {
         return Ok(DependencyGate::Skipped {
             reason: "dependency install skipped (non-interactive)".to_owned(),
-            warnings: admission.warnings,
+            warnings,
         });
     }
     if !yes_deps {
         println!("\n{name} declares Python dependencies:");
-        for requirement in &admission.requirements {
-            println!("  - {requirement}");
+        if admission.requirements.is_empty() {
+            println!("  - (declared in its pyproject.toml)");
+        } else {
+            for requirement in &admission.requirements {
+                println!("  - {requirement}");
+            }
         }
         if !ask_yes("  Prepare these with Hermes through PM now? [y/N]: ") {
             return Ok(DependencyGate::Skipped {
                 reason: "dependency install declined".to_owned(),
-                warnings: admission.warnings,
+                warnings,
             });
         }
     }
     let options =
         PmOptions::gated(true, offline_requested(false) || config_offline(root)).with_env_timeout();
     let runner = default_runner();
-    let outcome = pm::install_plugin_dependencies(root, name, plugin_dir, &options, &runner)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let outcome = match pm::install_plugin_dependencies(root, name, plugin_dir, &options, &runner) {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(anyhow::anyhow!("{error}")),
+    };
     print_warnings(&outcome.warnings);
     println!(
         "\u{2713} Python dependencies admitted for {name}: {}",
-        outcome.requirements.join(", ")
+        if outcome.requirements.is_empty() {
+            "(declared in pyproject.toml)".to_owned()
+        } else {
+            outcome.requirements.join(", ")
+        }
     );
     Ok(DependencyGate::Ready {
         installed: outcome.requirements,
-        warnings: admission.warnings,
+        warnings,
     })
 }
 
@@ -182,10 +225,12 @@ pub(crate) fn admit_after_update(
         }
         return Ok(());
     }
-    if admission.requirements.is_empty() {
+    if admission.requirements.is_empty() && !declaration.installs_packages() {
         return Ok(());
     }
-    if recorded_requirements(root, name) == admission.requirements {
+    if recorded_requirements(root, name) == admission.requirements
+        && !declaration.installs_packages()
+    {
         return Ok(());
     }
     if !yes_deps && !interactive {
@@ -198,8 +243,12 @@ pub(crate) fn admit_after_update(
     }
     if !yes_deps {
         println!("\n{name} declares new Python dependencies:");
-        for requirement in &admission.requirements {
-            println!("  - {requirement}");
+        if admission.requirements.is_empty() {
+            println!("  - (declared in its pyproject.toml)");
+        } else {
+            for requirement in &admission.requirements {
+                println!("  - {requirement}");
+            }
         }
         if !ask_yes("  Prepare these with Hermes through PM now? [y/N]: ") {
             crate::plugins_cmd::disable(root, name).ok();
@@ -244,7 +293,7 @@ pub(crate) fn install_deps_for_doctor(
             admission.errors.join("; ")
         );
     }
-    if admission.requirements.is_empty() {
+    if admission.requirements.is_empty() && !declaration.installs_packages() {
         return Ok(pm::PmOutcome {
             action: pm::PmAction::Install,
             plugin: Some(name.to_owned()),
@@ -262,8 +311,12 @@ pub(crate) fn install_deps_for_doctor(
             );
         }
         println!("\n{name} declares Python dependencies:");
-        for requirement in &admission.requirements {
-            println!("  - {requirement}");
+        if admission.requirements.is_empty() {
+            println!("  - (declared in its pyproject.toml)");
+        } else {
+            for requirement in &admission.requirements {
+                println!("  - {requirement}");
+            }
         }
         if !ask_yes("  Prepare these with Hermes through PM now? [y/N]: ") {
             bail!("Python dependency install declined.");
