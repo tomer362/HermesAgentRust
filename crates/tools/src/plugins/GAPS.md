@@ -201,9 +201,10 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
 - **Provider account-usage hook**: `PluginHost::fetch_account_usage_hook(provider, base_url,
   api_key)` dispatches the `fetch_account_usage` lifecycle hook with the provider slug plus
   optional route credentials through the same isolated `invoke_hook` path (plugin load order,
-  per-plugin timeout/error isolation). The CLI `hermes usage` fallback parses the returned JSON
-  snapshots through `hermes_providers::usage_windows::hooks` (bounded windows/results and an
-  injectable runner seam).
+  per-plugin timeout/error isolation). The CLI `hermes usage` fallback and the dashboard
+  background `UsageWarmer` fallback (`HookUsageFetcher`) parse the returned JSON snapshots
+  through `hermes_providers::usage_windows::hooks` (bounded windows/results and an injectable
+  runner seam).
 - **Lifecycle hook dispatch and native turn-loop wiring**: `invoke_hook` /
   `invoke_hook_with_cancel` iterate plugins that registered a hook in load order, isolate
   callback failures per plugin, treat observer hooks fail-open, and fail closed

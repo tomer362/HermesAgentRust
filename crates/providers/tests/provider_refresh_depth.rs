@@ -23,12 +23,17 @@ use hermes_providers::models_dev::{
     ModelsDevSource,
 };
 use hermes_providers::pricing::PricingCache;
+use hermes_providers::registry::{
+    PluginProviderProfile, register_plugin_profiles, unregister_plugin_profiles,
+};
 use hermes_providers::usage_windows::fetch::{
     BuiltinUsageFetcher, HttpUsageJsonSource, UsageJsonSource, parse_anthropic_usage_payload,
     parse_codex_usage_payload, parse_openrouter_usage_payload,
 };
+use hermes_providers::usage_windows::hooks::{AccountUsageHookRunner, HookUsageFetcher};
 use hermes_providers::usage_windows::warm::{
-    USAGE_REFRESH_AFTER_SECONDS, UsageFetcher, UsageWarmRequest, UsageWarmer, pooled_usage_requests,
+    USAGE_REFRESH_AFTER_SECONDS, UsageFetcher, UsageWarmRequest, UsageWarmer, has_account_usage,
+    pooled_usage_requests,
 };
 use hermes_providers::usage_windows::{self, UsageSnapshot, UsageWindow, load_usage_cache};
 use hermes_runtime::clock::{Clock, FakeClock};
@@ -771,6 +776,141 @@ fn usage_warmer_persists_provider_and_account_slots_with_throttle_and_fake_clock
     assert!(providers.contains(&"anthropic".to_owned()));
     let cache_text = std::fs::read_to_string(usage_windows::usage_cache_path(root.path())).unwrap();
     assert!(!cache_text.contains("tok-secret-1"));
+}
+
+type HookCall = (String, Option<String>, Option<String>);
+
+struct FakePluginUsageHooks {
+    calls: Mutex<Vec<HookCall>>,
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl AccountUsageHookRunner for FakePluginUsageHooks {
+    async fn fetch_account_usage(
+        &self,
+        provider: &str,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.calls.lock().unwrap().push((
+            provider.to_owned(),
+            base_url.map(str::to_owned),
+            api_key.map(str::to_owned),
+        ));
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("RuntimeError: opaque-secret-marker".to_owned());
+        }
+        Ok(vec![json!({
+            "provider": provider,
+            "source": "plugin_usage_api",
+            "title": "Plugin limits",
+            "plan": "Pro",
+            "windows": [{"label": "Weekly", "used_percent": 42.0, "scope": "account"}],
+            "details": ["Plugin detail"]
+        })])
+    }
+}
+
+struct PluginProfileCleanup(&'static str);
+
+impl Drop for PluginProfileCleanup {
+    fn drop(&mut self) {
+        unregister_plugin_profiles(self.0);
+    }
+}
+
+#[test]
+fn usage_warmer_falls_back_to_plugin_usage_hook_and_keeps_builtin_precedence() {
+    const OWNER: &str = "usage-warmer-plugin-owner";
+    let _cleanup = PluginProfileCleanup(OWNER);
+    unregister_plugin_profiles(OWNER);
+    register_plugin_profiles(
+        OWNER,
+        vec![PluginProviderProfile {
+            owner: OWNER.to_owned(),
+            name: "plugusage".to_owned(),
+            base_url: "https://plugin.test/v1".to_owned(),
+            key_env: Some("PLUG_USAGE_KEY".to_owned()),
+            aliases: Vec::new(),
+            api_mode: None,
+            display_name: None,
+            model: None,
+        }],
+    )
+    .unwrap();
+    assert!(has_account_usage("plugusage"));
+    assert!(has_account_usage("openrouter"));
+    assert!(!has_account_usage("not-a-provider"));
+
+    let root = tempdir().unwrap();
+    std::fs::write(root.path().join(".env"), "PLUG_USAGE_KEY=plugin-hook-key\n").unwrap();
+    let fake = Arc::new(FakeClock::new(20_000.0));
+    let clock: Arc<dyn Clock> = fake.clone();
+    let worker = ManualWorker::new();
+    let primary = Arc::new(FakeUsageFetcher::new(11.0));
+    let primary_dyn: Arc<dyn UsageFetcher> = primary.clone();
+    let hooks = Arc::new(FakePluginUsageHooks {
+        calls: Mutex::new(Vec::new()),
+        fail: AtomicBool::new(false),
+    });
+    let hook_fetcher: Arc<dyn UsageFetcher> =
+        Arc::new(HookUsageFetcher::new(root.path(), hooks.clone()));
+    let warmer = Arc::new(
+        UsageWarmer::new(root.path(), primary_dyn, clock, Arc::new(worker.clone()))
+            .with_hook_fetcher(hook_fetcher),
+    );
+
+    assert_eq!(
+        warmer.refresh_providers_async(&["openrouter".to_owned(), "plugusage".to_owned()]),
+        2
+    );
+    assert_eq!(worker.run_pending(), 2);
+    let primary_calls: Vec<String> = primary
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.provider.clone())
+        .collect();
+    assert_eq!(primary_calls, ["openrouter"]);
+    let hook_calls = hooks.calls.lock().unwrap().clone();
+    assert_eq!(
+        hook_calls,
+        [(
+            "plugusage".to_owned(),
+            Some("https://plugin.test/v1".to_owned()),
+            Some("plugin-hook-key".to_owned())
+        )]
+    );
+    let cache = load_usage_cache(root.path());
+    assert_eq!(
+        cache.provider("openrouter").unwrap().windows[0].used_percent,
+        Some(11.0)
+    );
+    let plugin = cache.provider("plugusage").unwrap();
+    assert_eq!(plugin.source, "plugin_usage_api");
+    assert_eq!(plugin.plan.as_deref(), Some("Pro"));
+    assert_eq!(plugin.windows[0].used_percent, Some(42.0));
+    assert_eq!(plugin.fetched_at, Some(20_000.0));
+
+    // Hook failure counts as a try, keeps the previous snapshot, never stores an error payload.
+    hooks.fail.store(true, Ordering::SeqCst);
+    fake.advance(USAGE_REFRESH_AFTER_SECONDS + 1.0);
+    assert_eq!(warmer.refresh_providers_async(&["plugusage".to_owned()]), 1);
+    assert_eq!(worker.run_pending(), 1);
+    assert_eq!(hooks.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        load_usage_cache(root.path())
+            .provider("plugusage")
+            .unwrap()
+            .windows[0]
+            .used_percent,
+        Some(42.0)
+    );
+    assert_eq!(warmer.refresh_providers_async(&["plugusage".to_owned()]), 0);
+    let cache_text = std::fs::read_to_string(usage_windows::usage_cache_path(root.path())).unwrap();
+    assert!(!cache_text.contains("opaque-secret-marker"));
 }
 
 type SeenRequests = Mutex<Vec<(String, Vec<(String, String)>)>>;
