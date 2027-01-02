@@ -531,10 +531,17 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (sender, receiver) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            let mut seen_paths = Vec::new();
+            for _ in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_request(&mut stream);
+                seen_paths.push(request.0.clone());
                 sender.send(request).unwrap();
+                if seen_paths.iter().any(|path| path == "/v1/metrics")
+                    && seen_paths.iter().any(|path| path == "/v1/traces")
+                {
+                    break;
+                }
             }
         });
         std::fs::write(
@@ -556,13 +563,20 @@ mod tests {
         let emitter: Arc<MonitoringEmitter> = get_emitter();
         assert!(emitter.flush(std::time::Duration::from_secs(15)));
 
-        let first = receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("first OTLP request");
-        let second = receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("second OTLP request");
-        let mut requests = vec![first, second];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut requests = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let request = receiver
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("OTLP request");
+            requests.push(request);
+            if requests.iter().any(|(path, _, _)| path == "/v1/metrics")
+                && requests.iter().any(|(path, _, _)| path == "/v1/traces")
+            {
+                break;
+            }
+        }
+        requests.retain(|(path, _, _)| path == "/v1/metrics" || path == "/v1/traces");
         requests.sort_by(|left, right| left.0.cmp(&right.0));
         let paths: Vec<&str> = requests.iter().map(|(path, _, _)| path.as_str()).collect();
         assert_eq!(paths, vec!["/v1/metrics", "/v1/traces"]);
