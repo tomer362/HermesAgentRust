@@ -184,6 +184,8 @@ pub struct CodeRequest<'a> {
     pub interrupt_reason: Option<&'a str>,
     /// Resolved `terminal.env_passthrough` values for the active profile.
     pub env_passthrough: BTreeMap<String, String>,
+    /// Environment names removed from the kernel child env (plugin session env `None` values).
+    pub env_unset: BTreeSet<String>,
 }
 
 /// The sandbox/backend seam. `LocalPythonBackend` runs the session kernel on this host; a
@@ -396,6 +398,7 @@ struct SpawnConfig<'a> {
     enabled_tools: &'a BTreeSet<String>,
     python: PathBuf,
     env_passthrough: &'a BTreeMap<String, String>,
+    env_unset: &'a BTreeSet<String>,
     python_path: &'a PythonPathSettings,
     process_tree: Arc<dyn ProcessTree>,
 }
@@ -436,6 +439,9 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
         toolchain: BTreeSet::new(),
     };
     let mut child_env = scrub_child_env_with_policy(source, &policy, cfg!(windows));
+    for name in config.env_unset {
+        child_env.remove(name);
+    }
     if let Some((key, value)) = parent_watchdog_env(cfg!(windows), std::process::id()) {
         child_env.insert(key.to_owned(), value);
     }
@@ -1035,6 +1041,7 @@ impl LocalPythonBackend {
                 enabled_tools: request.sandbox_tools,
                 python,
                 env_passthrough: &request.env_passthrough,
+                env_unset: &request.env_unset,
                 python_path: &self.python_path,
                 process_tree: Arc::clone(&self.process_tree),
             };
@@ -1612,6 +1619,7 @@ mod tests {
             cancel: None,
             interrupt_reason: None,
             env_passthrough: BTreeMap::new(),
+            env_unset: BTreeSet::new(),
         }
     }
 

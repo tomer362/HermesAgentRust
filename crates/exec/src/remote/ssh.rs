@@ -616,6 +616,9 @@ fn ssh_command(
     if !spec.env.is_empty() {
         command.envs(spec.env.iter().map(|(key, value)| (key, value)));
     }
+    for key in &spec.env_remove {
+        command.env_remove(key);
+    }
     Ok(command)
 }
 

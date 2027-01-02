@@ -825,7 +825,18 @@ impl DockerBackend {
     }
 
     fn resolved_env(&self, spec_env: &[(String, String)]) -> BTreeMap<String, String> {
+        self.resolved_env_removing(spec_env, &[])
+    }
+
+    fn resolved_env_removing(
+        &self,
+        spec_env: &[(String, String)],
+        remove: &[String],
+    ) -> BTreeMap<String, String> {
         let mut env = normalize_env(&self.config.env);
+        for name in remove {
+            env.remove(name);
+        }
         for name in normalize_forward(&self.config.forward_env) {
             let value = self
                 .config
@@ -1784,7 +1795,7 @@ impl ExecBackend for DockerBackend {
     async fn run(&self, spec: &CommandSpec) -> io::Result<RawOutcome> {
         let (docker, cid) = self.ensure_container().map_err(io_error)?;
         let workdir = self.container_workdir(&spec.cwd);
-        let env_values = self.resolved_env(&spec.env);
+        let env_values = self.resolved_env_removing(&spec.env, &spec.env_remove);
         let outcome = self
             .execute_docker_exec(
                 &docker,
@@ -1822,7 +1833,7 @@ impl ExecBackend for DockerBackend {
     fn spawn(&self, spec: &CommandSpec) -> io::Result<Spawned> {
         let (docker, cid) = self.ensure_container().map_err(io_error)?;
         let workdir = self.container_workdir(&spec.cwd);
-        let env_values = self.resolved_env(&spec.env);
+        let env_values = self.resolved_env_removing(&spec.env, &spec.env_remove);
         let env_names: Vec<String> = env_values.keys().cloned().collect();
         let argv = self.exec_argv(&docker, &cid, &workdir, &spec.command, &env_names, false);
         let mut child = command_for(&argv, &env_values, false).spawn()?;
@@ -2378,6 +2389,7 @@ esac
             command: "printf '%s:%s\\n' \"$FOO\" \"$FAKE_FORWARD_TOKEN\"".into(),
             cwd: workspace.path().to_path_buf(),
             env: Vec::new(),
+            env_remove: Vec::new(),
             pty: false,
             timeout: 5,
             login: false,
@@ -2594,6 +2606,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            env_remove: Vec::new(),
             pty: false,
             timeout: 5,
             login: false,
@@ -2647,6 +2660,7 @@ esac
                 command: "sleep 30".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                env_remove: Vec::new(),
                 pty: false,
                 timeout: 1,
                 login: false,
@@ -2674,6 +2688,7 @@ esac
                 command: "sleep 30".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                env_remove: Vec::new(),
                 pty: false,
                 timeout: 0,
                 login: false,
@@ -2708,6 +2723,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            env_remove: Vec::new(),
             pty: false,
             timeout: 5,
             login: false,
@@ -2770,6 +2786,7 @@ esac
                 command: "true".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                env_remove: Vec::new(),
                 pty: false,
                 timeout: 5,
                 login: false,
@@ -2805,6 +2822,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            env_remove: Vec::new(),
             pty: false,
             timeout: 5,
             login: false,
@@ -2897,6 +2915,7 @@ esac
                 command: "printf retried".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                env_remove: Vec::new(),
                 pty: false,
                 timeout: 5,
                 login: false,

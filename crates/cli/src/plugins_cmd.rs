@@ -949,6 +949,12 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<()> {
         fs::remove_dir_all(&entry.dir)
             .with_context(|| format!("remove {}", entry.dir.display()))?;
     }
+    if let Err(error) = crate::plugin_pm::cleanup_removed_plugin(root, &entry.name) {
+        eprintln!(
+            "warning: could not remove PM packages for '{}': {error:#}",
+            entry.name
+        );
+    }
     let record_key = entry
         .dir
         .file_name()
@@ -1195,6 +1201,7 @@ pub(crate) fn update(
     yes: bool,
     force: bool,
     yes_deps: bool,
+    yes_node: bool,
 ) -> Result<bool> {
     if let Some(name) = name {
         if yes {
@@ -1215,12 +1222,13 @@ pub(crate) fn update(
             force,
             crate::plugin_install::is_tty(),
             yes_deps,
+            yes_node,
         )
     } else {
         if force {
             bail!("--force applies to one named plugin: `hermes plugins update <name> --force`.");
         }
-        crate::plugin_updates::update_all(root, yes, yes_deps)
+        crate::plugin_updates::update_all(root, yes, yes_deps, yes_node)
     }
 }
 

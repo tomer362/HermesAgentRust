@@ -256,9 +256,52 @@ fn is_core_tool(name: &str) -> bool {
     CORE_TOOLS.contains(&name)
 }
 
+/// Toolsets whose tools are a direct GUI surface, never deferred unless named in the
+/// explicit/curated `defer` list (`tools/deferral.py::_DIRECT_SURFACE_TOOLSETS`).
+pub const DIRECT_SURFACE_TOOLSETS: &[&str] = &["catalog", "desktop_ui", "onboarding", "project"];
+
+fn registry_toolset(name: &str) -> Option<&'static str> {
+    crate::registry::lookup(name)
+        .and_then(|entry| entry.toolset)
+        .map(|toolset| toolset.name())
+}
+
+/// Fail-fast reason for a registered session-gated GUI tool outside this session's scope
+/// (`tools/deferral.py::out_of_scope_reason`): tool_search can never surface it here.
+pub fn out_of_scope_reason(name: &str) -> Option<String> {
+    if registry_toolset(name).is_some_and(|toolset| DIRECT_SURFACE_TOOLSETS.contains(&toolset)) {
+        return Some(format!(
+            "'{name}' needs a desktop-app session with a GUI surface (preview/terminal panes). This session has none: use it only from the Hermes desktop app, not via tool_search."
+        ));
+    }
+    None
+}
+
+/// Why a registered tool absent from this session cannot be reached, whatever its door.
+pub fn unavailable_in_session_reason(name: &str) -> String {
+    format!(
+        "'{name}' is not available in this execution context. Don't retry it \u{2014} state the assumption and proceed with the work."
+    )
+}
+
+/// Block message for a `tool_call` naming a tool outside the session's scope
+/// (`tools/deferral.py::scope_block_reason`).
+pub fn scope_block_reason(name: &str) -> String {
+    out_of_scope_reason(name)
+        .or_else(|| {
+            (is_core_tool(name) && crate::registry::lookup(name).is_some())
+                .then(|| unavailable_in_session_reason(name))
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "'{name}' is not available in this session. Use tool_search to find tools you can call."
+            )
+        })
+}
+
 /// Upstream `is_deferrable_tool_name`: bridge names never defer; curated/explicit `defer` list
-/// wins; core built-ins stay eager; MCP/plugin/other third-party tools defer by default unless
-/// they live on a direct GUI surface toolset.
+/// wins; core built-ins stay eager; every other registered toolset outside the direct GUI
+/// surface toolsets (MCP, plugin, opt-in built-ins) defers by default.
 pub fn is_deferrable_tool_name(
     name: &str,
     toolset: Option<&str>,
@@ -276,16 +319,7 @@ pub fn is_deferrable_tool_name(
     let Some(toolset) = toolset else {
         return false;
     };
-    if matches!(toolset, "project" | "desktop_ui" | "catalog") {
-        return false;
-    }
-    if toolset.starts_with("mcp-")
-        || toolset == "plugin"
-        || !crate::registry::ALL.iter().any(|entry| entry.name == name)
-    {
-        return true;
-    }
-    false
+    !DIRECT_SURFACE_TOOLSETS.contains(&toolset)
 }
 
 #[derive(Clone, Debug)]
@@ -595,6 +629,15 @@ impl ToolCatalog {
                         "'{name}' is a directly-listed tool, not a deferred one. Call it directly instead of via tool_call."
                     )),
                 );
+            } else if let Some(reason) = out_of_scope_reason(&name) {
+                errors.insert(name.clone(), json!(reason));
+            } else if is_core_tool(&name) && crate::registry::lookup(&name).is_some() {
+                errors.insert(name.clone(), json!(unavailable_in_session_reason(&name)));
+            } else if let Some(toolset) = registry_toolset(&name)
+                && crate::registry::lookup(&name).is_some()
+                && !is_deferrable_tool_name(&name, Some(toolset), &self.config)
+            {
+                errors.insert(name.clone(), json!(unavailable_in_session_reason(&name)));
             } else {
                 not_found.push(name);
             }
@@ -671,10 +714,13 @@ impl ToolCatalog {
             }
             return Ok((name, arguments));
         }
-        if self.visible_names.contains(&name) || crate::registry::lookup(&name).is_some() {
+        if self.visible_names.contains(&name) {
             return Err(format!(
                 "'{name}' is a directly-listed tool, not a deferred one. Call it directly instead of via tool_call."
             ));
+        }
+        if crate::registry::lookup(&name).is_some() {
+            return Err(scope_block_reason(&name));
         }
         let suffix = format!("__{name}");
         let candidates: Vec<&str> = self

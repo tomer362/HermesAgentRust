@@ -860,3 +860,216 @@ fn plugins_install_node_sidecar_requires_consent_and_runs_npm_ci() {
         "{log_text}"
     );
 }
+
+#[test]
+fn plugins_update_refreshes_node_sidecar_with_yes_node() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let plugin = temp.path().join("node-plugin");
+    write_plugin(&plugin, "node-plugin", "");
+    write_file(&plugin.join("package.json"), "{\"name\":\"node-plugin\"}\n");
+    write_file(&plugin.join("package-lock.json"), "{}\n");
+    let installed = cli_env(
+        &state,
+        &["plugins", "install", plugin.to_str().unwrap(), "--enable"],
+        &[],
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+
+    let npm = temp.path().join("fake-npm.sh");
+    let npm_log = temp.path().join("fake-npm.log");
+    let npm_env_log = temp.path().join("fake-npm.env");
+    let log_text = npm_log.to_string_lossy().replace('\'', "'\\''");
+    let env_text = npm_env_log.to_string_lossy().replace('\'', "'\\''");
+    write_file(
+        &npm,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log_text}'
+env | sort > '{env_text}'
+exit 0
+"#
+        ),
+    );
+    let mut permissions = fs::metadata(&npm).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&npm, permissions).unwrap();
+
+    // Update the source so the local-source update publishes a new revision.
+    write_file(
+        &plugin.join("plugin.yaml"),
+        "name: node-plugin\nversion: 1.0.1\ndescription: node plugin test\n",
+    );
+    write_file(&plugin.join("notes.md"), "updated\n");
+    let envs = [
+        ("HERMES_PM_NPM", npm.to_str().unwrap()),
+        ("FAKE_NPM_LOG", npm_log.to_str().unwrap()),
+        ("FAKE_NPM_ENV_LOG", npm_env_log.to_str().unwrap()),
+    ];
+    let skipped = cli_env(&state, &["plugins", "update", "node-plugin"], &envs);
+    assert!(
+        skipped.status.success(),
+        "{}\n{}",
+        stdout(&skipped),
+        stderr(&skipped)
+    );
+    assert!(
+        stderr(&skipped).contains("--yes-node"),
+        "{}",
+        stderr(&skipped)
+    );
+    assert!(!npm_log.exists(), "npm must not run without consent");
+
+    write_file(
+        &plugin.join("plugin.yaml"),
+        "name: node-plugin\nversion: 1.0.2\ndescription: node plugin test\n",
+    );
+    let updated = cli_env(
+        &state,
+        &["plugins", "update", "node-plugin", "--yes-node"],
+        &envs,
+    );
+    assert!(
+        updated.status.success(),
+        "{}\n{}",
+        stdout(&updated),
+        stderr(&updated)
+    );
+    let log_text = fs::read_to_string(&npm_log).unwrap();
+    assert!(log_text.contains("ci --no-audit --no-fund"), "{log_text}");
+    let env_text = fs::read_to_string(&npm_env_log).unwrap();
+    assert!(env_text.contains("NPM_CONFIG_CACHE="), "{env_text}");
+    assert!(env_text.contains("NPM_CONFIG_AUDIT=false"), "{env_text}");
+    assert!(enabled_plugins(&profile).contains(&"node-plugin".to_owned()));
+}
+
+#[test]
+fn plugins_remove_uninstalls_recorded_pyproject_package() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    let plugin = temp.path().join("pkg-cli");
+    write_plugin(&plugin, "pkg-cli", "");
+    write_file(
+        &plugin.join("pyproject.toml"),
+        "[project]\nname = \"demo-cli-pkg\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n",
+    );
+    let (script, log, _env_log) = fake_pm_interpreter(temp.path());
+    let installed = cli_env(
+        &state,
+        &[
+            "plugins",
+            "install",
+            plugin.to_str().unwrap(),
+            "--yes-deps",
+            "--enable",
+        ],
+        &[
+            ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+            ("FAKE_PM_LOG", log.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        installed.status.success(),
+        "{}\n{}",
+        stdout(&installed),
+        stderr(&installed)
+    );
+    let state_text = fs::read_to_string(profile.join("pm/state.json")).unwrap();
+    let state_json: Value = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(
+        state_json["owners"]["pkg-cli"]["plugin_package"], "demo-cli-pkg",
+        "{state_json}"
+    );
+
+    let removed = cli_env(
+        &state,
+        &["plugins", "remove", "pkg-cli"],
+        &[
+            ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+            ("FAKE_PM_LOG", log.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        removed.status.success(),
+        "{}\n{}",
+        stdout(&removed),
+        stderr(&removed)
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text.contains("-m pip uninstall -y demo-cli-pkg"),
+        "{log_text}"
+    );
+    let state_text = fs::read_to_string(profile.join("pm/state.json")).unwrap();
+    let state_json: Value = serde_json::from_str(&state_text).unwrap();
+    assert!(state_json["owners"]["pkg-cli"].is_null(), "{state_json}");
+}
+
+#[test]
+fn pm_config_mirror_and_release_age_policy_apply_to_commands() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let profile = seed(&state);
+    write_file(
+        &profile.join("config.yaml"),
+        "plugins:\n  pm:\n    index_url: https://mirror.example/simple\n    extra_index_url: https://extra.example/simple\n    trusted_host: mirror.example\n    release_age_days: 7\n",
+    );
+    let (script, log, env_log) = fake_pm_interpreter(temp.path());
+    let output = cli_env(
+        &state,
+        &["pm", "install", "--package", "demo-pkg>=1,<2", "--yes"],
+        &[
+            ("HERMES_PM_INTERPRETER", script.to_str().unwrap()),
+            ("FAKE_PM_LOG", log.to_str().unwrap()),
+            ("FAKE_PM_ENV_LOG", env_log.to_str().unwrap()),
+            ("OPENAI_API_KEY", "sk-ambient-secret"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("--uploaded-prior-to="), "{log_text}");
+    let env_text = fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_text.contains("PIP_INDEX_URL=https://mirror.example/simple"),
+        "{env_text}"
+    );
+    assert!(
+        env_text.contains("PIP_EXTRA_INDEX_URL=https://extra.example/simple"),
+        "{env_text}"
+    );
+    assert!(
+        env_text.contains("PIP_TRUSTED_HOST=mirror.example"),
+        "{env_text}"
+    );
+    assert!(!env_text.contains("OPENAI_API_KEY"), "{env_text}");
+
+    let disabled = cli_env(
+        &state,
+        &["pm", "plan", "--package", "demo-pkg>=1,<2", "--json"],
+        &[("HERMES_PM_RELEASE_AGE_DAYS", "0")],
+    );
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    let plan: Value = serde_json::from_str(&stdout(&disabled)).unwrap();
+    assert!(
+        !plan["steps"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg
+                .as_str()
+                .is_some_and(|arg| arg.starts_with("--uploaded-prior-to"))),
+        "{plan}"
+    );
+}

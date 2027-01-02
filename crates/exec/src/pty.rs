@@ -266,6 +266,9 @@ pub fn spawn(spec: &CommandSpec) -> io::Result<Spawned> {
     for (key, value) in &spec.env {
         builder.env(key, value);
     }
+    for key in &spec.env_remove {
+        builder.env_remove(key);
+    }
     // A PTY is a real terminal, so pager-happy tools would hang waiting for `q`.
     if builder.get_env("GIT_PAGER").is_none() {
         builder.env("GIT_PAGER", "cat");

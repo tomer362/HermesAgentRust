@@ -186,6 +186,7 @@ impl AcpRunner for ProfileTurnRunner {
                 })
                 .collect(),
             edit_approval: request.edit_approval,
+            onboarding_card_waiting: false,
         };
         self.backend.run(rpc_request, events, cancel).await
     }

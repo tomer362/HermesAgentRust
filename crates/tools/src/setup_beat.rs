@@ -1422,7 +1422,7 @@ pub fn start_onboarding(
 /// The `session_metadata.model_config` key holding the run record.
 const MODEL_CONFIG_KEY: &str = "onboarding_run";
 
-pub fn load_record(profile: &Path, session_id: &str) -> Option<OnboardingRecord> {
+fn load_record_exact(profile: &Path, session_id: &str) -> Option<OnboardingRecord> {
     if profile_store::session_metadata_exists(profile, session_id)
         && let Some(value) =
             profile_store::read_session_model_config_value(profile, session_id, MODEL_CONFIG_KEY)
@@ -1431,6 +1431,18 @@ pub fn load_record(profile: &Path, session_id: &str) -> Option<OnboardingRecord>
     }
     let text = fs::read_to_string(record_path(profile, session_id)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Load a session's onboarding record, reading at the live compression tip when the
+/// conversation has rotated (`agent/onboarding_record.py::load` callers resolve the tip).
+pub fn load_record(profile: &Path, session_id: &str) -> Option<OnboardingRecord> {
+    let tip = profile_store::resolve_session_tip(profile, session_id);
+    if tip != session_id
+        && let Some(record) = load_record_exact(profile, &tip)
+    {
+        return Some(record);
+    }
+    load_record_exact(profile, session_id)
 }
 
 /// End a session's onboarding run outside the model (the desktop Skip setup button).
@@ -1452,13 +1464,12 @@ pub fn end_onboarding(profile: &Path, session_id: &str) -> Result<OnboardingReco
 
 fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> Result<(), String> {
     let value = serde_json::to_value(record).map_err(|error| error.to_string())?;
-    let written = profile_store::write_session_model_config_value(
-        profile,
-        session_id,
-        MODEL_CONFIG_KEY,
-        &value,
-    )
-    .map_err(|error| error.to_string())?;
+    // Writes land at the compression tip so a transition never writes an older copy the
+    // conversation no longer reads (`advance_onboarding_run`).
+    let target = profile_store::resolve_session_tip(profile, session_id);
+    let written =
+        profile_store::write_session_model_config_value(profile, &target, MODEL_CONFIG_KEY, &value)
+            .map_err(|error| error.to_string())?;
     if !written {
         profile_store::write_private_json(&record_path(profile, session_id), &value)
             .map_err(|error| error.to_string())?;
@@ -1472,9 +1483,7 @@ fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> R
     Ok(())
 }
 
-/// Every stored onboarding record (SQLite `session_metadata.model_config` rows and legacy
-/// `<profile>/onboarding/session-*.json` files), ordered by session id.
-pub fn records(profile: &Path) -> Vec<(String, OnboardingRecord)> {
+fn legacy_record_ids(profile: &Path) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(profile.join("onboarding")) {
         for entry in entries.flatten() {
@@ -1490,17 +1499,163 @@ pub fn records(profile: &Path) -> Vec<(String, OnboardingRecord)> {
             }
         }
     }
+    ids
+}
+
+/// Session ids carrying an onboarding record, each resolved to its compression tip and
+/// deduplicated (upstream `run_tips`); sorted for deterministic checks.
+pub fn run_tips(profile: &Path) -> Vec<String> {
+    let mut ids = legacy_record_ids(profile);
+    ids.extend(profile_store::session_ids_with_model_config_key(
+        profile,
+        MODEL_CONFIG_KEY,
+    ));
+    let mut tips: Vec<String> = Vec::new();
+    for id in ids {
+        let tip = profile_store::resolve_session_tip(profile, &id);
+        if !tips.contains(&tip) {
+            tips.push(tip);
+        }
+    }
+    tips.sort();
+    tips
+}
+
+/// Every stored onboarding record (SQLite `session_metadata.model_config` rows and legacy
+/// `<profile>/onboarding/session-*.json` files) read at its compression tip, ordered by
+/// session id.
+pub fn records(profile: &Path) -> Vec<(String, OnboardingRecord)> {
+    let mut ids = legacy_record_ids(profile);
     ids.extend(profile_store::session_ids_with_model_config_key(
         profile,
         MODEL_CONFIG_KEY,
     ));
     ids.sort();
     ids.dedup();
-    ids.into_iter()
-        .filter_map(|session_id| {
-            load_record(profile, &session_id).map(|record| (session_id, record))
-        })
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for session_id in ids {
+        let tip = profile_store::resolve_session_tip(profile, &session_id);
+        if seen.contains(&tip) {
+            continue;
+        }
+        if let Some(record) =
+            load_record_exact(profile, &tip).or_else(|| load_record_exact(profile, &session_id))
+        {
+            seen.push(tip.clone());
+            out.push((tip, record));
+        }
+    }
+    out
+}
+
+/// The chats whose onboarding run is still in progress (`open_session_ids`).
+pub fn open_session_ids(profile: &Path) -> Vec<String> {
+    records(profile)
+        .into_iter()
+        .filter(|(_, record)| record.is_active())
+        .map(|(session_id, _)| session_id)
         .collect()
+}
+
+fn end_deleted(record: &mut OnboardingRecord, now: f64) {
+    let _ = apply(
+        record,
+        Event::End {
+            outcome: "deleted".to_owned(),
+            sessionless: false,
+        },
+        now,
+    );
+}
+
+fn end_run_copies_deleted(profile: &Path, session_id: &str, source: &OnboardingRecord) {
+    let now = now_secs();
+    // Each older compression copy is patched on its own row: a tip-routed write would
+    // land every copy on the newest one left.
+    for sid in profile_store::session_ids_with_model_config_key(profile, MODEL_CONFIG_KEY) {
+        if sid == session_id {
+            continue;
+        }
+        let Some(mut record) = load_record_exact(profile, &sid) else {
+            continue;
+        };
+        if record.run_id != source.run_id || !record.is_active() {
+            continue;
+        }
+        end_deleted(&mut record, now);
+        if let Ok(value) = serde_json::to_value(&record) {
+            let _ = profile_store::write_session_model_config_value(
+                profile,
+                &sid,
+                MODEL_CONFIG_KEY,
+                &value,
+            );
+        }
+    }
+    let current_file = safe_session(session_id);
+    for sid in legacy_record_ids(profile) {
+        let path = record_path(profile, &sid);
+        if sid == current_file {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Some(mut record) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<OnboardingRecord>(&text).ok())
+        else {
+            continue;
+        };
+        if record.run_id != source.run_id || !record.is_active() {
+            continue;
+        }
+        end_deleted(&mut record, now);
+        if let Ok(value) = serde_json::to_value(&record) {
+            let _ = profile_store::write_private_json(&path, &value);
+        }
+    }
+}
+
+/// Run a chat deletion and end the onboarding run it held, mirroring
+/// `agent/onboarding_record.py::delete_chat`: only deleting the compression tip that
+/// holds an active run ends it (`ended_by: "deleted"`) on every older copy; the install
+/// flag closes before the delete when this is the last open run and is restored when the
+/// delete is refused or fails.
+pub fn delete_chat(
+    profile: &Path,
+    session_id: &str,
+    delete: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let record = load_record_exact(profile, session_id);
+    let tip = profile_store::resolve_session_tip(profile, session_id);
+    let live = record.as_ref().is_some_and(OnboardingRecord::is_active) && tip == session_id;
+    let last = live
+        && open_session_ids(profile)
+            .iter()
+            .all(|open| open == session_id);
+    if last {
+        let _ = close_install_flag(profile);
+    }
+    match delete() {
+        Ok(true) => {
+            if live && let Some(record) = record.as_ref() {
+                end_run_copies_deleted(profile, session_id, record);
+            }
+            Ok(true)
+        }
+        Ok(false) => {
+            if last {
+                let _ = mark_install_running(profile);
+            }
+            Ok(false)
+        }
+        Err(error) => {
+            if last {
+                let _ = mark_install_running(profile);
+            }
+            Err(error)
+        }
+    }
 }
 
 /// The newest active onboarding run, if any.

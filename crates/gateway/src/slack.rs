@@ -81,7 +81,10 @@ pub use vault_code::{
     VAULT_CODE_BLOCK_ID, VAULT_CODE_INPUT_ACTION, VAULT_CODE_OPEN_ACTION, VAULT_CODE_VIEW_CALLBACK,
     VaultCodeSubmit,
 };
-pub use workspaces::{WorkspaceIdentity, configured_bot_tokens, saved_profile_tokens};
+pub use workspaces::{
+    SavedSlackToken, WorkspaceIdentity, apply_saved_token_metadata, configured_bot_tokens,
+    saved_profile_token_entries, saved_profile_tokens,
+};
 
 const STREAM_CURSOR_GLYPHS: [&str; 4] = ["\u{2589}", "▍", "▌", "…"];
 const STREAM_MAX_AGE: Duration = Duration::from_secs(15 * 60);
@@ -2555,6 +2558,8 @@ impl SlackPlatform {
             tracked.insert(marker);
         }
         let mut msg = MessageEvent::text(source, final_text);
+        msg.channel_prompt =
+            crate::channel_config::resolve_channel_prompt(&self.extra, &channel_id, None);
         if is_command_text {
             msg.message_type = MessageType::Command;
         } else if let Some(first) = media_items.first() {
@@ -5241,6 +5246,8 @@ impl SlackPlatform {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut event = MessageEvent::text(source, text);
+        event.channel_prompt =
+            crate::channel_config::resolve_channel_prompt(&self.extra, channel_id, None);
         event.message_type = if event.text.starts_with('/') {
             MessageType::Command
         } else {
@@ -6087,10 +6094,15 @@ impl Platform for SlackPlatform {
             }
         }
         let tokens = configured_bot_tokens(&self.bot_token, &self.extra, self.profile.as_deref());
+        let saved_metadata: HashMap<String, SavedSlackToken> =
+            saved_profile_token_entries(self.profile.as_deref())
+                .into_iter()
+                .map(|entry| (entry.token.clone(), entry))
+                .collect();
         let mut workspaces: HashMap<String, WorkspaceIdentity> = HashMap::new();
         let mut primary: Option<BotInfo> = None;
         for (index, token) in tokens.iter().enumerate() {
-            let info = match self.authenticate_token(token).await {
+            let mut info = match self.authenticate_token(token).await {
                 Ok(info) => info,
                 Err(error) => {
                     if acquired_new_lock {
@@ -6106,6 +6118,9 @@ impl Platform for SlackPlatform {
                     anyhow::bail!("Slack auth.test failed: {message}");
                 }
             };
+            if let Some(saved) = saved_metadata.get(token) {
+                apply_saved_token_metadata(&mut info, saved);
+            }
             let team_key = info
                 .team_id
                 .clone()

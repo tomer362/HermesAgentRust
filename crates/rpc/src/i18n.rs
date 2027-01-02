@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 
 use hermes_config::document::{merged_config, parse_document};
+use hermes_tools::plugins::PluginLocaleRegistration;
 use hermes_tools::plugins::manifest::{discover_plugins, enabled_selection, is_enabled};
 use serde_json::{Map, Value, json};
 
@@ -262,6 +263,35 @@ fn plugin_packs(profile_root: &Path) -> (PluginLanguages, PluginMessages) {
     (languages, messages)
 }
 
+fn merge_dynamic_packs(dynamic: &[PluginLocaleRegistration]) -> (PluginLanguages, PluginMessages) {
+    let mut languages: PluginLanguages = BTreeMap::new();
+    let mut messages: PluginMessages = BTreeMap::new();
+    for registration in dynamic {
+        let lang = normalize_lang(&registration.lang);
+        let surface = registration.surface.trim().to_ascii_lowercase();
+        if lang.is_empty() || !SURFACES.contains(&surface.as_str()) {
+            continue;
+        }
+        let entries = languages
+            .entry(lang.clone())
+            .or_insert_with(|| PackLanguage {
+                source: registration.source.clone(),
+                endonym: None,
+                rtl: false,
+                surfaces: BTreeSet::new(),
+            });
+        entries.source = registration.source.clone();
+        if entries.endonym.is_none() {
+            entries.endonym = registration.endonym.clone();
+        }
+        entries.rtl |= registration.rtl;
+        entries.surfaces.insert(surface.clone());
+        let map = messages.entry((lang, surface)).or_default();
+        map.extend(registration.messages.clone());
+    }
+    (languages, messages)
+}
+
 fn overlay_languages(
     profile_root: &Path,
 ) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
@@ -275,9 +305,24 @@ fn overlay_languages(
     (ids, surfaces)
 }
 
-fn languages(profile_root: &Path) -> Result<Value, RpcError> {
+fn languages(profile_root: &Path, dynamic: &[PluginLocaleRegistration]) -> Result<Value, RpcError> {
     let (overlay_ids, overlay_surfaces) = overlay_languages(profile_root);
-    let (packs, _) = plugin_packs(profile_root);
+    let (mut packs, _) = plugin_packs(profile_root);
+    let (dynamic_packs, _) = merge_dynamic_packs(dynamic);
+    for (lang, entry) in dynamic_packs {
+        let target = packs.entry(lang).or_insert_with(|| PackLanguage {
+            source: entry.source.clone(),
+            endonym: None,
+            rtl: false,
+            surfaces: BTreeSet::new(),
+        });
+        target.source = entry.source;
+        if target.endonym.is_none() {
+            target.endonym = entry.endonym;
+        }
+        target.rtl |= entry.rtl;
+        target.surfaces.extend(entry.surfaces);
+    }
     let mut ids: BTreeSet<String> = BUNDLED.iter().map(|(id, _, _)| (*id).to_owned()).collect();
     ids.extend(overlay_ids);
     ids.extend(packs.keys().cloned());
@@ -330,7 +375,11 @@ fn languages(profile_root: &Path) -> Result<Value, RpcError> {
     Ok(json!({"languages": rows}))
 }
 
-fn catalog(profile_root: &Path, params: &Map<String, Value>) -> Result<Value, RpcError> {
+fn catalog(
+    profile_root: &Path,
+    params: &Map<String, Value>,
+    dynamic: &[PluginLocaleRegistration],
+) -> Result<Value, RpcError> {
     let surface = params
         .get("surface")
         .and_then(Value::as_str)
@@ -349,9 +398,15 @@ fn catalog(profile_root: &Path, params: &Map<String, Value>) -> Result<Value, Rp
         .and_then(Value::as_str)
         .unwrap_or_default();
     let normalized = normalize_lang(requested);
+    let (_, mut packs) = plugin_packs(profile_root);
+    let (dynamic_packs, dynamic_messages) = merge_dynamic_packs(dynamic);
+    for (key, map) in dynamic_messages {
+        packs.entry(key).or_default().extend(map);
+    }
     let known = BUNDLED.iter().any(|(id, _, _)| *id == normalized)
         || overlay_languages(profile_root).0.contains(&normalized)
-        || plugin_packs(profile_root).0.contains_key(&normalized);
+        || plugin_packs(profile_root).0.contains_key(&normalized)
+        || dynamic_packs.contains_key(&normalized);
     let lang = if requested.trim().is_empty() || !known {
         "en".to_owned()
     } else {
@@ -359,7 +414,6 @@ fn catalog(profile_root: &Path, params: &Map<String, Value>) -> Result<Value, Rp
     };
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     if known {
-        let (_, packs) = plugin_packs(profile_root);
         if let Some(messages) = packs.get(&(lang.clone(), surface.clone())) {
             merged.extend(messages.clone());
         }
@@ -377,19 +431,63 @@ fn catalog(profile_root: &Path, params: &Map<String, Value>) -> Result<Value, Rp
     }))
 }
 
-pub(crate) fn handle(
+pub(crate) async fn handle(
     profile_root: &Path,
     method: &str,
     params: &Map<String, Value>,
+    runner: &dyn crate::backend::TurnRunner,
 ) -> Result<Value, RpcError> {
     match method {
         "i18n.languages" => {
-            languages(profile_root).map_err(|error| RpcError::new(I18N_ERR, error.message))
+            let dynamic = runner.plugin_locale_registrations().await;
+            languages(profile_root, &dynamic)
+                .map_err(|error| RpcError::new(I18N_ERR, error.message))
         }
-        "i18n.catalog" => catalog(profile_root, params),
+        "i18n.catalog" => {
+            let dynamic = runner.plugin_locale_registrations().await;
+            catalog(profile_root, params, &dynamic)
+        }
         _ => Err(RpcError::new(
             crate::protocol::METHOD_NOT_FOUND,
             crate::protocol::unknown_method_message(method),
         )),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registration(lang: &str, surface: &str, key: &str, value: &str) -> PluginLocaleRegistration {
+        let mut messages = BTreeMap::new();
+        messages.insert(key.to_owned(), value.to_owned());
+        PluginLocaleRegistration {
+            plugin_key: "demo".to_owned(),
+            lang: lang.to_owned(),
+            surface: surface.to_owned(),
+            messages,
+            source: "plugin:demo".to_owned(),
+            endonym: Some("Polski".to_owned()),
+            rtl: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_pack_merges_into_languages_and_catalog() {
+        let profile = tempfile::tempdir().unwrap();
+        let dynamic = vec![registration("pl", "core", "greeting", "Cześć")];
+        let languages = languages(profile.path(), &dynamic).unwrap();
+        let rows = languages["languages"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "pl")
+            .expect("dynamic language row");
+        assert_eq!(row["source"], "plugin:demo");
+        assert_eq!(row["endonym"], "Polski");
+        assert_eq!(row["surfaces"], json!(["core"]));
+
+        let params = Map::from_iter([("lang".to_owned(), json!("pl"))]);
+        let catalog = catalog(profile.path(), &params, &dynamic).unwrap();
+        assert_eq!(catalog["lang"], "pl");
+        assert_eq!(catalog["messages"]["greeting"], "Cześć");
     }
 }
