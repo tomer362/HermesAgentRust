@@ -359,7 +359,7 @@ impl LspService {
         let init_options = Value::Object(init_map);
         let wait = self.config.wait_timeout;
         let init_seconds = if wait.is_finite() && wait > 0.0 {
-            wait.clamp(1.0, 45.0)
+            wait.clamp(5.0, 45.0)
         } else {
             5.0
         };
