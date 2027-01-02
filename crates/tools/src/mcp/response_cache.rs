@@ -50,6 +50,102 @@ impl ResponseCacheConfig {
             && self.max_entries > 0
             && self.max_value_chars > 0
     }
+
+    /// Parse an `mcp.response_cache` mapping (or per-server `response_cache` mapping) over the
+    /// defaults. Valid fields are clamped to safe bounds; malformed/unknown fields are ignored
+    /// (matching the config loader's tolerant scalar parsing).
+    pub fn from_json(value: &Value) -> Self {
+        let mut config = Self::default();
+        if let Some(map) = value.as_object() {
+            config.apply_json_fields(map);
+        }
+        config
+    }
+
+    fn apply_json_fields(&mut self, map: &serde_json::Map<String, Value>) {
+        let number = |key: &str| -> Option<f64> {
+            let value = map.get(key)?;
+            match value {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+        };
+        if let Some(ttl) = number("ttl_secs").or_else(|| number("ttl_seconds"))
+            && ttl.is_finite()
+            && ttl > 0.0
+        {
+            self.ttl_secs = ttl.min(MAX_RESPONSE_CACHE_TTL_SECS);
+        }
+        if let Some(entries) = number("max_entries")
+            && entries.is_finite()
+            && entries >= 1.0
+        {
+            self.max_entries = (entries as usize).clamp(1, MAX_RESPONSE_CACHE_MAX_ENTRIES);
+        }
+        if let Some(chars) = number("max_value_chars")
+            && chars.is_finite()
+            && chars >= 1.0
+        {
+            self.max_value_chars = (chars as usize).clamp(1, MAX_RESPONSE_CACHE_VALUE_CHARS);
+        }
+    }
+}
+
+const MAX_RESPONSE_CACHE_TTL_SECS: f64 = 86_400.0;
+const MAX_RESPONSE_CACHE_MAX_ENTRIES: usize = 1024;
+const MAX_RESPONSE_CACHE_VALUE_CHARS: usize = 8 * 1024 * 1024;
+
+/// Parse `mcp_servers.<name>.response_cache`: a bool enables/disables with default bounds, a
+/// mapping supports `enabled` (default true) plus the TTL/max-entry/value-size bounds.
+pub fn parse_response_cache_setting(value: Option<&Value>) -> (bool, Option<ResponseCacheConfig>) {
+    match value {
+        None | Some(Value::Null) => (false, None),
+        Some(Value::Bool(enabled)) => (*enabled, None),
+        Some(Value::Object(map)) => {
+            let enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let mut config = ResponseCacheConfig::default();
+            config.apply_json_fields(map);
+            (enabled, Some(config))
+        }
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => (true, None),
+            _ => (false, None),
+        },
+        Some(Value::Number(number)) => (number.as_f64().is_some_and(|value| value != 0.0), None),
+        Some(_) => (false, None),
+    }
+}
+
+/// Read the top-level `mcp.response_cache` cache defaults from a profile config document.
+pub fn response_cache_config_from_yaml(source: &str) -> ResponseCacheConfig {
+    let Ok(document) = hermes_config::document::parse_document(source) else {
+        return ResponseCacheConfig::default();
+    };
+    match hermes_config::document::get_path(&document, "mcp.response_cache") {
+        Ok(Some(value)) => ResponseCacheConfig::from_json(value),
+        _ => ResponseCacheConfig::default(),
+    }
+}
+
+/// Read the profile's `mcp.response_cache` defaults (falling back to built-in defaults).
+pub fn response_cache_config_for_profile(profile: &Path) -> ResponseCacheConfig {
+    let Ok(source) = crate::profile_config::read_config(profile) else {
+        return ResponseCacheConfig::default();
+    };
+    response_cache_config_from_yaml(&source)
+}
+
+/// Resolve the effective cache config for one server: a per-server mapping overrides the
+/// profile defaults; a plain `response_cache: true` uses the profile defaults.
+pub fn response_cache_config_for_server(
+    profile: &Path,
+    server: &super::config::ServerConfig,
+) -> ResponseCacheConfig {
+    server
+        .response_cache_config
+        .clone()
+        .unwrap_or_else(|| response_cache_config_for_profile(profile))
 }
 
 /// Injectable wall clock returning unix seconds (fake clocks make TTL tests deterministic).
@@ -808,6 +904,7 @@ fn key_prompt_for(server_name: &str, name: &str, arguments: &Value) -> CacheKey 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::parse_servers;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1041,5 +1138,98 @@ mod tests {
         cache.invalidate_all();
         assert!(!lock_path.exists());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn cache_config_parses_mapping_bounds_and_profile_defaults() {
+        assert_eq!(parse_response_cache_setting(None), (false, None));
+        assert_eq!(
+            parse_response_cache_setting(Some(&json!(false))),
+            (false, None)
+        );
+        assert_eq!(
+            parse_response_cache_setting(Some(&json!(true))),
+            (true, None)
+        );
+        assert_eq!(
+            parse_response_cache_setting(Some(&json!("yes"))),
+            (true, None)
+        );
+        let (enabled, config) = parse_response_cache_setting(Some(&json!({
+            "enabled": true,
+            "ttl_secs": 12.5,
+            "max_entries": 100000,
+            "max_value_chars": 2048
+        })));
+        assert!(enabled);
+        assert_eq!(
+            config.unwrap(),
+            ResponseCacheConfig {
+                ttl_secs: 12.5,
+                max_entries: MAX_RESPONSE_CACHE_MAX_ENTRIES,
+                max_value_chars: 2048,
+            }
+        );
+        let (enabled, config) = parse_response_cache_setting(Some(&json!({
+            "enabled": false,
+            "ttl_seconds": "30",
+            "max_entries": 2
+        })));
+        assert!(!enabled);
+        let config = config.unwrap();
+        assert_eq!(config.ttl_secs, 30.0);
+        assert_eq!(config.max_entries, 2);
+        assert_eq!(
+            config.max_value_chars,
+            DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS
+        );
+        // Malformed/out-of-range fields fall back to valid defaults instead of disabling.
+        let (enabled, config) = parse_response_cache_setting(Some(&json!({
+            "ttl_secs": "soon",
+            "max_entries": -5,
+            "max_value_chars": 0
+        })));
+        assert!(enabled);
+        assert_eq!(config.unwrap(), ResponseCacheConfig::default());
+        // Top-level YAML `mcp.response_cache` defaults apply; malformed/missing sections fall back.
+        let yaml = "mcp:\n  response_cache:\n    ttl_secs: 45\n    max_entries: 12\n    max_value_chars: 4096\n";
+        let parsed = response_cache_config_from_yaml(yaml);
+        assert_eq!(parsed.ttl_secs, 45.0);
+        assert_eq!(parsed.max_entries, 12);
+        assert_eq!(parsed.max_value_chars, 4096);
+        assert_eq!(
+            response_cache_config_from_yaml("mcp:\n  response_cache: bad\n"),
+            ResponseCacheConfig::default()
+        );
+        assert_eq!(
+            response_cache_config_from_yaml("model: {}\n"),
+            ResponseCacheConfig::default()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        std::fs::write(profile.join("config.yaml"), yaml).unwrap();
+        assert_eq!(response_cache_config_for_profile(profile), parsed);
+        let servers = parse_servers(
+            "mcp_servers:\n  cached:\n    command: fake\n    response_cache: true\n  mapped:\n    command: fake\n    response_cache:\n      ttl_secs: 9\n      max_entries: 3\n      max_value_chars: 500\n  plain:\n    command: fake\n",
+        );
+        assert!(servers["cached"].response_cache);
+        assert!(servers["cached"].response_cache_config.is_none());
+        assert_eq!(
+            response_cache_config_for_server(profile, &servers["cached"]),
+            parsed
+        );
+        assert!(servers["mapped"].response_cache);
+        let mapped = response_cache_config_for_server(profile, &servers["mapped"]);
+        assert_eq!(
+            mapped,
+            ResponseCacheConfig {
+                ttl_secs: 9.0,
+                max_entries: 3,
+                max_value_chars: 500,
+            }
+        );
+        assert!(!servers["plain"].response_cache);
+        assert!(servers["plain"].response_cache_config.is_none());
     }
 }

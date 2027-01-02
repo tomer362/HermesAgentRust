@@ -2044,6 +2044,24 @@ enum McpAction {
         #[arg(long, num_args = 0.., value_name = "KEY=VALUE")]
         env: Vec<String>,
     },
+    /// Show or publish the OAuth Client ID Metadata Document for self-hosted CIMD.
+    Cimd {
+        /// Write the document to the profile (`<profile>/oauth/client-metadata.json`).
+        #[arg(long)]
+        publish: bool,
+        /// Client ID URL for the generated document (must be a valid HTTPS CIMD URL).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Write the document to a specific path instead of the profile.
+        #[arg(long)]
+        output: Option<std::path::PathBuf>,
+        /// Read the default document from a checkout's website/static/oauth/client-metadata.json.
+        #[arg(long)]
+        checkout: Option<std::path::PathBuf>,
+        /// Print stable JSON metadata for scripting.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5001,6 +5019,23 @@ async fn run() -> Result<()> {
                     if code != 0 {
                         std::process::exit(code);
                     }
+                }
+                McpAction::Cimd {
+                    publish,
+                    client_id,
+                    output,
+                    checkout,
+                    json,
+                } => {
+                    let root = profiles.select(cli.profile.as_deref())?;
+                    mcp_cmd::cimd(
+                        &root,
+                        json,
+                        publish,
+                        client_id.as_deref(),
+                        output.as_deref(),
+                        checkout.as_deref(),
+                    )?;
                 }
             }
         }
