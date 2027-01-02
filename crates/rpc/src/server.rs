@@ -353,6 +353,21 @@ impl RpcServer {
         )
     }
 
+    /// Test helper: construct a server without the background idle automation poller so
+    /// post-turn notice admission tests are deterministic.
+    #[doc(hidden)]
+    pub fn new_without_idle_poller(profile_root: PathBuf, runner: Arc<dyn TurnRunner>) -> Self {
+        let paused = Arc::new(AtomicBool::new(false));
+        Self::new_with_parts_inner(
+            profile_root,
+            runner,
+            Arc::new(Mutex::new(None)),
+            hermes_tools::mcp::HostInteractiveRegistry::new(),
+            paused,
+            false,
+        )
+    }
+
     fn new_with_parts(
         profile_root: PathBuf,
         runner: Arc<dyn TurnRunner>,

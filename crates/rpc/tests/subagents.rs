@@ -602,7 +602,7 @@ async fn rpc_background_subagent_completion_reenters_as_followup_turn() {
 async fn rpc_drains_completion_notices_at_admission_and_after_turns() {
     let dir = tempfile::tempdir().unwrap();
     let runner = Arc::new(NoticeRunner::new());
-    let server = RpcServer::new(
+    let server = RpcServer::new_without_idle_poller(
         dir.path().to_path_buf(),
         Arc::clone(&runner) as Arc<dyn TurnRunner>,
     );
@@ -627,7 +627,7 @@ async fn rpc_drains_completion_notices_at_admission_and_after_turns() {
     assert_eq!(second["text"], json!("reply-1"));
     // Let the post-turn loop observe no pending turns and go idle before injecting a notice
     // that should be drained at the next admission.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     {
         let texts = runner.texts.lock().unwrap();
         assert_eq!(texts.len(), 2, "{texts:?}");
