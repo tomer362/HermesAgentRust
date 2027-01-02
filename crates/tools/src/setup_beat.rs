@@ -8,14 +8,16 @@
 //! validation, unlisted-connector suggestion refusal, card payload shaping and the
 //! desktop-only fail-closed gate.
 //!
-//! Port adaptations and gaps: the run record lives in a private per-session JSON file under
-//! `<profile>/onboarding/` instead of `session_metadata.model_config` (the runtime session
-//! has no model_config writer exposed to tools yet); `set_theme`/`manage_connections`/`gui_tour`
-//! results auto-advance beats through [`observe_tool_result`] (wired by the dispatcher for
-//! onboarding-chat sessions); the name card question is localized from the run's locale and the
-//! first-task guidance body lives in `onboarding_guidance` (skill resolution is identity: missing
-//! skills are not filtered out). End-of-run install-flag writes (`onboarding.run: false`,
-//! `onboarding.seen.profile_build_offered: true`) and sessionless retirement are implemented.
+//! The run record is stored as `session_metadata.model_config.onboarding_run` through the
+//! tool-facing session metadata writer when the session exists in the profile's SQLite store; a
+//! legacy per-session JSON file under `<profile>/onboarding/` remains the fallback for standalone
+//! sessions without a DB row. `set_theme`/`manage_connections`/`gui_tour` results auto-advance
+//! beats through [`observe_tool_result`] (wired by the dispatcher for onboarding-chat sessions);
+//! the name card question is localized from the run's locale and the first-task guidance body
+//! lives in `onboarding_guidance`, resolving installed profile/plugin skills and dropping missing
+//! ones (falling back to identity when the profile exposes no skills at all). End-of-run
+//! install-flag writes (`onboarding.run: false`, `onboarding.seen.profile_build_offered: true`)
+//! and sessionless retirement are implemented.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -31,6 +33,7 @@ use crate::connections::HostedConnectors;
 use crate::desktop_ui::{DesktopBackend, NoDesktop};
 use crate::onboarding_guidance;
 use crate::profile_store;
+use crate::skills_tool::PluginSkill;
 
 pub const TOOL: &str = "setup_beat";
 pub const BEAT_IDS: [&str; 7] = [
@@ -774,13 +777,22 @@ pub fn observe_tool_result(
 }
 
 fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
+    apply_with(record, event, now, &|name| Some(name.to_owned()))
+}
+
+fn apply_with(
+    record: &mut OnboardingRecord,
+    event: Event,
+    now: f64,
+    resolve_skill: &dyn Fn(&str) -> Option<String>,
+) -> Step {
     let original = serde_json::to_value(&*record).unwrap_or(Value::Null);
     if !record.is_active() {
         let result = match event {
             Event::Done if record.phase == PHASE_COMPLETE => {
                 return Step {
                     result: json!({"completed": true}),
-                    reminder: reminder("complete", record),
+                    reminder: reminder_with("complete", record, resolve_skill),
                 };
             }
             Event::End { sessionless, .. } => {
@@ -810,7 +822,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 let next = next_field(record);
                 (
                     json!({"beat": beat, "skipped": true, "next": next}),
-                    reminder("moved_on", record),
+                    reminder_with("moved_on", record, resolve_skill),
                 )
             } else if beat == "build" {
                 let reuse = options
@@ -851,7 +863,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 if !has_suggestions {
                     (
                         json!({"error": "offer first"}),
-                        reminder("offer_first", record),
+                        reminder_with("offer_first", record, resolve_skill),
                     )
                 } else {
                     shown_mark(record, &beat, &tool_call_id, now);
@@ -891,7 +903,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 result.insert("next".to_owned(), json!(next));
                 (
                     Value::Object(result),
-                    reminder(&beat_after(&beat, &record.picks), record),
+                    reminder_with(&beat_after(&beat, &record.picks), record, resolve_skill),
                 )
             }
         }
@@ -904,7 +916,10 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             for (key, value) in values {
                 result.insert(key, value);
             }
-            (Value::Object(result), reminder("wrote", record))
+            (
+                Value::Object(result),
+                reminder_with("wrote", record, resolve_skill),
+            )
         }
         Event::TimedOut { beat, present } => {
             record.waiting = None;
@@ -915,7 +930,10 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             for (key, value) in values {
                 result.insert(key, value);
             }
-            (Value::Object(result), reminder("timed_out", record))
+            (
+                Value::Object(result),
+                reminder_with("timed_out", record, resolve_skill),
+            )
         }
         Event::Recorded {
             beat,
@@ -978,7 +996,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 result.insert("next".to_owned(), json!(next_field(record)));
                 (
                     Value::Object(result),
-                    reminder(&beat_after(&beat, &record.picks), record),
+                    reminder_with(&beat_after(&beat, &record.picks), record, resolve_skill),
                 )
             }
         }
@@ -992,7 +1010,10 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 result.insert(key, value);
             }
             result.insert("next".to_owned(), json!(next_field(record)));
-            (Value::Object(result), reminder("moved_on", record))
+            (
+                Value::Object(result),
+                reminder_with("moved_on", record, resolve_skill),
+            )
         }
         Event::End {
             outcome,
@@ -1009,7 +1030,10 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                     record.beats.insert(beat.to_owned(), SKIPPED.to_owned());
                 }
             }
-            (json!({"skipped_all": true}), reminder("skip_all", record))
+            (
+                json!({"skipped_all": true}),
+                reminder_with("skip_all", record, resolve_skill),
+            )
         }
         Event::Applied { tool, args, result } => {
             let mut settled = String::new();
@@ -1039,7 +1063,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             } else {
                 String::new()
             };
-            (json!({}), reminder(&key, record))
+            (json!({}), reminder_with(&key, record, resolve_skill))
         }
         Event::Done => {
             if record.beats.get("build").map(String::as_str) == Some(PENDING) {
@@ -1052,7 +1076,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 )
             } else {
                 record.beats.insert("build".to_owned(), DONE.to_owned());
-                (json!({}), reminder("complete", record))
+                (json!({}), reminder_with("complete", record, resolve_skill))
             }
         }
     };
@@ -1068,7 +1092,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             result = json!({"completed": true});
         }
         if reminder_text.is_empty() {
-            reminder_text = reminder("complete", record);
+            reminder_text = reminder_with("complete", record, resolve_skill);
         }
     }
     let updated = serde_json::to_value(&*record).unwrap_or(Value::Null);
@@ -1130,7 +1154,11 @@ fn next_reminder(record: &OnboardingRecord) -> String {
     }
 }
 
-fn reminder(key: &str, record: &OnboardingRecord) -> String {
+fn reminder_with(
+    key: &str,
+    record: &OnboardingRecord,
+    resolve_skill: &dyn Fn(&str) -> Option<String>,
+) -> String {
     if key.is_empty() {
         return String::new();
     }
@@ -1143,7 +1171,15 @@ fn reminder(key: &str, record: &OnboardingRecord) -> String {
                 .map(|waiting| waiting.beat.as_str())
                 .or_else(|| record.next_beat())
                 .unwrap_or("build");
-            format!("The {beat} card closed unanswered: they wrote a message instead. It comes next as their own turn; write nothing until it does.")
+            let mut text = format!("The {beat} card closed unanswered: they wrote a message instead. It comes next as their own turn; write nothing until it does.");
+            if matches!(beat, "theme" | "layout")
+                && let Some(typed) = onboarding_guidance::typed_answer(beat)
+            {
+                text.push_str(&format!(
+                    " If it asks what you think or which one fits, pick the {beat} yourself: look around first if they asked, then say your pick and why in one line and apply it ({typed})."
+                ));
+            }
+            text
         }
         "timed_out" => {
             let beat = record
@@ -1219,11 +1255,10 @@ fn reminder(key: &str, record: &OnboardingRecord) -> String {
                 .find(|option_row| option_row.id == option)
                 .map(|option_row| option_row.label.clone())
                 .unwrap_or_default();
-            let resolve_skill = |name: &str| Some(name.to_owned());
             onboarding_guidance::build_guidance(
                 option,
                 &record.facts,
-                &resolve_skill,
+                resolve_skill,
                 &label,
             )
         }
@@ -1384,7 +1419,16 @@ pub fn start_onboarding(
     Ok(record)
 }
 
+/// The `session_metadata.model_config` key holding the run record.
+const MODEL_CONFIG_KEY: &str = "onboarding_run";
+
 pub fn load_record(profile: &Path, session_id: &str) -> Option<OnboardingRecord> {
+    if profile_store::session_metadata_exists(profile, session_id)
+        && let Some(value) =
+            profile_store::read_session_model_config_value(profile, session_id, MODEL_CONFIG_KEY)
+    {
+        return serde_json::from_value(value).ok();
+    }
     let text = fs::read_to_string(record_path(profile, session_id)).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -1408,8 +1452,17 @@ pub fn end_onboarding(profile: &Path, session_id: &str) -> Result<OnboardingReco
 
 fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> Result<(), String> {
     let value = serde_json::to_value(record).map_err(|error| error.to_string())?;
-    profile_store::write_private_json(&record_path(profile, session_id), &value)
-        .map_err(|error| error.to_string())?;
+    let written = profile_store::write_session_model_config_value(
+        profile,
+        session_id,
+        MODEL_CONFIG_KEY,
+        &value,
+    )
+    .map_err(|error| error.to_string())?;
+    if !written {
+        profile_store::write_private_json(&record_path(profile, session_id), &value)
+            .map_err(|error| error.to_string())?;
+    }
     if !record.is_active()
         && record.sessionless != Some(true)
         && !has_active_record(profile, Some(session_id))
@@ -1419,35 +1472,55 @@ fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> R
     Ok(())
 }
 
-fn has_active_record(profile: &Path, except_session: Option<&str>) -> bool {
-    let Ok(entries) = fs::read_dir(profile.join("onboarding")) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name
-            .strip_prefix("session-")
-            .and_then(|rest| rest.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if except_session.is_some_and(|except| safe_session(except) == stem) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<OnboardingRecord>(&text) else {
-            continue;
-        };
-        if record.is_active() {
-            return true;
+/// Every stored onboarding record (SQLite `session_metadata.model_config` rows and legacy
+/// `<profile>/onboarding/session-*.json` files), ordered by session id.
+pub fn records(profile: &Path) -> Vec<(String, OnboardingRecord)> {
+    let mut ids: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(profile.join("onboarding")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if let Some(stem) = name
+                .strip_prefix("session-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            {
+                ids.push(stem.to_owned());
+            }
         }
     }
-    false
+    ids.extend(profile_store::session_ids_with_model_config_key(
+        profile,
+        MODEL_CONFIG_KEY,
+    ));
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|session_id| {
+            load_record(profile, &session_id).map(|record| (session_id, record))
+        })
+        .collect()
+}
+
+/// The newest active onboarding run, if any.
+pub fn active_record(profile: &Path) -> Option<(String, OnboardingRecord)> {
+    records(profile)
+        .into_iter()
+        .filter(|(_, record)| record.is_active())
+        .max_by(|(left_id, left), (right_id, right)| {
+            left.updated_at
+                .total_cmp(&right.updated_at)
+                .then(left.started_at.total_cmp(&right.started_at))
+                .then(left_id.cmp(right_id))
+        })
+}
+
+fn has_active_record(profile: &Path, except_session: Option<&str>) -> bool {
+    records(profile).into_iter().any(|(session_id, record)| {
+        record.is_active()
+            && !except_session.is_some_and(|except| safe_session(except) == session_id)
+    })
 }
 
 /// Mark the install mid-onboarding (`onboarding.run: true`) when a conversational run starts.
@@ -1497,29 +1570,9 @@ fn close_install_flag(profile: &Path) -> Result<(), String> {
 /// is stamped on the record, leaving the install flag to sessionless setup. Returns the ids of
 /// the runs that were active.
 pub fn retire_conversational_runs(profile: &Path) -> Vec<String> {
-    let dir = profile.join("onboarding");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
     let now = now_secs();
     let mut retired = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name
-            .strip_prefix("session-")
-            .and_then(|rest| rest.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(mut record) = serde_json::from_str::<OnboardingRecord>(&text) else {
-            continue;
-        };
+    for (session_id, mut record) in records(profile) {
         if record.sessionless == Some(true) {
             continue;
         }
@@ -1533,11 +1586,11 @@ pub fn retire_conversational_runs(profile: &Path) -> Vec<String> {
                 },
                 now,
             );
-            retired.push(stem.to_owned());
+            retired.push(session_id.clone());
         } else {
             record.sessionless = Some(true);
         }
-        let _ = save_record(profile, stem, &record);
+        let _ = save_record(profile, &session_id, &record);
     }
     retired
 }
@@ -1556,11 +1609,13 @@ fn default_session_id() -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
+#[derive(Clone)]
 pub struct SetupBeatTool {
     pub profile: PathBuf,
     pub backend: Arc<dyn DesktopBackend>,
     pub hosted: Arc<dyn HostedConnectors>,
     pub session_id: String,
+    pub plugin_skills: Vec<PluginSkill>,
 }
 
 impl SetupBeatTool {
@@ -1570,7 +1625,27 @@ impl SetupBeatTool {
             backend: Arc::new(NoDesktop),
             hosted: Arc::new(crate::connections::NoHostedConnectors),
             session_id: default_session_id(),
+            plugin_skills: Vec::new(),
         }
+    }
+
+    /// Attach read-only plugin skills registered by the plugin host for skill resolution.
+    pub fn with_plugin_skills(&self, skills: Vec<PluginSkill>) -> Self {
+        let mut next = self.clone();
+        for skill in skills {
+            if !next
+                .plugin_skills
+                .iter()
+                .any(|existing| existing.qualified_name == skill.qualified_name)
+            {
+                next.plugin_skills.push(skill);
+            }
+        }
+        next
+    }
+
+    fn skill_index(&self) -> onboarding_guidance::SkillIndex {
+        onboarding_guidance::SkillIndex::for_profile(&self.profile, &self.plugin_skills)
     }
 
     pub fn with_backend(&self, backend: Arc<dyn DesktopBackend>) -> Self {
@@ -1579,6 +1654,7 @@ impl SetupBeatTool {
             backend,
             hosted: Arc::clone(&self.hosted),
             session_id: self.session_id.clone(),
+            plugin_skills: self.plugin_skills.clone(),
         }
     }
 
@@ -1588,6 +1664,7 @@ impl SetupBeatTool {
             backend: Arc::clone(&self.backend),
             hosted,
             session_id: self.session_id.clone(),
+            plugin_skills: self.plugin_skills.clone(),
         }
     }
 
@@ -1599,6 +1676,7 @@ impl SetupBeatTool {
             session_id: session_id
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(default_session_id),
+            plugin_skills: self.plugin_skills.clone(),
         }
     }
 
@@ -1718,6 +1796,8 @@ impl SetupBeatTool {
     }
 
     pub fn invoke(&self, arguments: &Value) -> String {
+        let skill_index = self.skill_index();
+        let resolve_skill = |name: &str| skill_index.resolve(name);
         let beat = arguments.get("beat").and_then(Value::as_str).unwrap_or("");
         if !BEATS.contains(&beat) {
             return tool_error(format!("beat must be one of: {}.", BEATS.join(", ")));
@@ -1752,7 +1832,7 @@ impl SetupBeatTool {
                     })
             };
             if let Some(event) = direct {
-                let step = apply(&mut record, event, now);
+                let step = apply_with(&mut record, event, now, &resolve_skill);
                 let _ = save_record(&self.profile, &self.session_id, &record);
                 return finish_result(step);
             }
@@ -1795,7 +1875,7 @@ impl SetupBeatTool {
             .get("suggest")
             .filter(|value| !value.is_null())
             .cloned();
-        let shown = apply(
+        let shown = apply_with(
             &mut record,
             Event::Shown {
                 beat: effective_beat.to_owned(),
@@ -1804,6 +1884,7 @@ impl SetupBeatTool {
                 suggest,
             },
             now,
+            &resolve_skill,
         );
         let refused = shown.result.get("error").is_some()
             || shown.result.get("skipped").and_then(Value::as_bool) == Some(true);
@@ -1886,7 +1967,7 @@ impl SetupBeatTool {
                 present: self.present(effective_beat),
             },
         };
-        let step = apply(&mut record, event, now);
+        let step = apply_with(&mut record, event, now, &resolve_skill);
         let _ = save_record(&self.profile, &self.session_id, &record);
         finish_result(step)
     }

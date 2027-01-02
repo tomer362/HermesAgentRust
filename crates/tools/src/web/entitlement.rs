@@ -29,7 +29,7 @@ pub(super) fn now_epoch() -> f64 {
 }
 
 /// Decode a JWT payload claim object (`_decode_jwt_claims`).
-pub(super) fn decode_jwt_claims(token: &str) -> Option<Value> {
+pub(crate) fn decode_jwt_claims(token: &str) -> Option<Value> {
     let payload = token.trim().split('.').nth(1)?;
     use base64::Engine as _;
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;

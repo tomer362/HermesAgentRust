@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use serde_json::{Map, Value};
 
 use crate::profile_config;
 
@@ -55,4 +56,54 @@ pub fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<()> 
         .map_err(|error| error.error)
         .context("replace state file")?;
     Ok(())
+}
+
+/// Whether the profile's SQLite session store exists and holds `session_id`.
+pub fn session_metadata_exists(profile: &Path, session_id: &str) -> bool {
+    if !profile.join("sessions.sqlite3").is_file() {
+        return false;
+    }
+    hermes_sqlite::session_metadata_exists(profile, session_id).unwrap_or(false)
+}
+
+/// Read one top-level key from a session's `model_config` JSON object through the tool-facing
+/// session metadata store. `None` when the store/row/key is absent.
+pub fn read_session_model_config_value(
+    profile: &Path,
+    session_id: &str,
+    key: &str,
+) -> Option<Value> {
+    if !profile.join("sessions.sqlite3").is_file() {
+        return None;
+    }
+    let config = hermes_sqlite::session_model_config(profile, session_id)
+        .ok()
+        .flatten()?;
+    config.get(key).cloned()
+}
+
+/// Merge one top-level key into a session's `model_config` JSON object. Returns `Ok(false)` when
+/// no SQLite session row exists (the caller may fall back to its legacy per-file store).
+pub fn write_session_model_config_value(
+    profile: &Path,
+    session_id: &str,
+    key: &str,
+    value: &Value,
+) -> Result<bool> {
+    if !session_metadata_exists(profile, session_id) {
+        return Ok(false);
+    }
+    let mut patch = Map::new();
+    patch.insert(key.to_owned(), value.clone());
+    hermes_sqlite::merge_session_model_config(profile, session_id, &patch)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    Ok(true)
+}
+
+/// Session ids whose `model_config` JSON object carries `key`, newest first.
+pub fn session_ids_with_model_config_key(profile: &Path, key: &str) -> Vec<String> {
+    if !profile.join("sessions.sqlite3").is_file() {
+        return Vec::new();
+    }
+    hermes_sqlite::session_ids_with_model_config_key(profile, key).unwrap_or_default()
 }

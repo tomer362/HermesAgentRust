@@ -3148,6 +3148,9 @@ async fn run() -> Result<()> {
                 &root,
             )
             .with_project_cwd(project_cwd);
+            if !interactive_chat {
+                tools = tools.with_oneshot_footprint();
+            }
             if interactive_chat && crate::skills_secret_prompt::is_interactive_stdin() {
                 tools = tools.with_skill_secret_capture(
                     crate::skills_secret_prompt::terminal_secret_capture(&root),
