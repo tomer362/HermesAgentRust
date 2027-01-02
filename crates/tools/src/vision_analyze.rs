@@ -1345,7 +1345,7 @@ fn vision_response_usage(provider: &str, response: &Value) -> Option<hermes_cont
 
 /// Mirror upstream `normalize_gemini_base_url`: ensure the native base carries a version segment
 /// (`v1beta`, `v1`, ...), appending `/v1beta` to a bare host/root and stripping `/openai`.
-fn gemini_base_url(base: &str) -> String {
+pub(crate) fn gemini_base_url(base: &str) -> String {
     let trimmed = base.trim().trim_end_matches('/');
     let trimmed = if trimmed.to_ascii_lowercase().ends_with("/openai") {
         trimmed[..trimmed.len() - "/openai".len()].trim_end_matches('/')

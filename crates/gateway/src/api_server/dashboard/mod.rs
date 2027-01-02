@@ -2080,6 +2080,7 @@ fn is_public_path(path: &str) -> bool {
                 | "/auth/password-login"
                 | "/auth/logout"
                 | "/api/auth/providers"
+                | "/oauth/client-metadata.json"
         )
         || path.starts_with("/assets/")
         || path.starts_with("/dashboard-plugins/")
@@ -3203,6 +3204,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route(
             "/api/mcp/oauth/callback/{server_name}",
             get(mcp_oauth::mcp_oauth_callback),
+        )
+        .route(
+            "/oauth/client-metadata.json",
+            get(mcp_oauth::client_metadata_document),
         )
         .route("/api/model/auxiliary", get(models_admin::get_auxiliary))
         .route(

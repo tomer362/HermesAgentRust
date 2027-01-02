@@ -534,6 +534,24 @@ impl VideoGenConfig {
     }
 }
 
+/// `tts.streaming`: sentence chunker gate and streaming provider selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtsStreamingConfig {
+    /// `tts.streaming.min_len`: shortest first sentence spoken on its own (default 20, floor 1).
+    pub min_len: usize,
+    /// `tts.streaming.provider`: pinned streamer name or `auto` (blank = configured provider).
+    pub provider: String,
+}
+
+impl Default for TtsStreamingConfig {
+    fn default() -> Self {
+        Self {
+            min_len: 20,
+            provider: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TtsOpenAiConfig {
     pub model: String,
@@ -542,6 +560,12 @@ pub struct TtsOpenAiConfig {
     pub api_key: String,
     pub key_env: String,
     pub max_text_length: Option<usize>,
+    /// `tts.openai.consent_attestation`: forwarded as the OpenAI-compatible body field.
+    pub consent_attestation: String,
+    /// `tts.openai.language`: sent as `lang_code` on OpenAI-compatible servers.
+    pub language: String,
+    /// `tts.openai.pcm_sample_rate`: expected streaming PCM rate (endpoint headers override).
+    pub pcm_sample_rate: u32,
 }
 
 impl Default for TtsOpenAiConfig {
@@ -553,6 +577,9 @@ impl Default for TtsOpenAiConfig {
             api_key: String::new(),
             key_env: String::new(),
             max_text_length: None,
+            consent_attestation: String::new(),
+            language: String::new(),
+            pcm_sample_rate: 24_000,
         }
     }
 }
@@ -561,6 +588,8 @@ impl Default for TtsOpenAiConfig {
 pub struct TtsElevenlabsConfig {
     pub voice_id: String,
     pub model_id: String,
+    /// `tts.elevenlabs.streaming_model_id` (fallback to `model_id`).
+    pub streaming_model_id: String,
     pub base_url: String,
     pub max_text_length: Option<usize>,
 }
@@ -570,6 +599,7 @@ impl Default for TtsElevenlabsConfig {
         Self {
             voice_id: "pNInz6obpgDQGcFmaJgB".to_owned(),
             model_id: "eleven_multilingual_v2".to_owned(),
+            streaming_model_id: String::new(),
             base_url: String::new(),
             max_text_length: None,
         }
@@ -583,6 +613,16 @@ pub struct TtsXaiConfig {
     pub base_url: String,
     pub auto_speech_tags: bool,
     pub max_text_length: Option<usize>,
+    /// `tts.xai.optimize_streaming_latency` (clamped 0..2 on the wire).
+    pub optimize_streaming_latency: i64,
+    /// `tts.xai.sample_rate` (default 24000).
+    pub sample_rate: u32,
+    /// `tts.xai.bit_rate` (MP3 bitrate, default 128000).
+    pub bit_rate: u32,
+    /// `tts.xai.text_normalization` (optional body field).
+    pub text_normalization: bool,
+    /// `tts.xai.streaming_url`: WebSocket endpoint override for streaming TTS.
+    pub streaming_url: String,
 }
 
 impl Default for TtsXaiConfig {
@@ -593,6 +633,11 @@ impl Default for TtsXaiConfig {
             base_url: String::new(),
             auto_speech_tags: false,
             max_text_length: None,
+            optimize_streaming_latency: 0,
+            sample_rate: 24_000,
+            bit_rate: 128_000,
+            text_normalization: false,
+            streaming_url: String::new(),
         }
     }
 }
@@ -632,6 +677,7 @@ pub struct TtsConfig {
     pub provider: String,
     pub speed: f64,
     pub use_gateway: bool,
+    pub streaming: TtsStreamingConfig,
     pub openai: TtsOpenAiConfig,
     pub elevenlabs: TtsElevenlabsConfig,
     pub xai: TtsXaiConfig,
@@ -655,6 +701,7 @@ impl Default for TtsConfig {
             provider: "edge".to_owned(),
             speed: 1.0,
             use_gateway: false,
+            streaming: TtsStreamingConfig::default(),
             openai: TtsOpenAiConfig::default(),
             elevenlabs: TtsElevenlabsConfig::default(),
             xai: TtsXaiConfig::default(),
@@ -716,6 +763,7 @@ impl TtsConfig {
                     _ => None,
                 })
         };
+        let streaming = mapping(section, "streaming");
         let openai = mapping(section, "openai");
         let elevenlabs = mapping(section, "elevenlabs");
         let xai = mapping(section, "xai");
@@ -779,6 +827,7 @@ impl TtsConfig {
                 "provider",
                 "speed",
                 "use_gateway",
+                "streaming",
                 "openai",
                 "elevenlabs",
                 "xai",
@@ -829,10 +878,58 @@ impl TtsConfig {
                 );
             }
         }
+        let integer_value = |node: Option<&Yaml<'_>>, key: &str| -> Option<i64> {
+            field(node?, key)
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::Integer(number) => Some(number),
+                    Scalar::FloatingPoint(number) => {
+                        let float = f64::from(number);
+                        float.is_finite().then(|| float.trunc() as i64)
+                    }
+                    Scalar::String(text) => text.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+        };
+        let positive_integer_value = |node: Option<&Yaml<'_>>, key: &str| -> Option<i64> {
+            integer_value(node, key).filter(|value| *value > 0)
+        };
+        let min_len = integer_value(streaming, "min_len")
+            .map(|value| value.max(1) as usize)
+            .unwrap_or(default.streaming.min_len);
+        let pcm_sample_rate = positive_integer_value(openai, "pcm_sample_rate")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(default.openai.pcm_sample_rate);
+        let xai_sample_rate = positive_integer_value(xai, "sample_rate")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(default.xai.sample_rate);
+        let xai_bit_rate = positive_integer_value(xai, "bit_rate")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(default.xai.bit_rate);
+        let xai_latency = xai
+            .and_then(|node| field(node, "optimize_streaming_latency"))
+            .and_then(scalar)
+            .and_then(|value| match value {
+                Scalar::Integer(number) => Some(number),
+                Scalar::FloatingPoint(number) => Some(f64::from(number).trunc() as i64),
+                Scalar::String(text) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(default.xai.optimize_streaming_latency);
+        let streaming_provider = string_or(
+            streaming.and_then(|node| field(node, "provider")),
+            &default.streaming.provider,
+        )
+        .trim()
+        .to_ascii_lowercase();
         Self {
             provider: string_or(field(section, "provider"), &default.provider),
             speed: f64_or(field(section, "speed"), default.speed),
             use_gateway: bool_or(field(section, "use_gateway"), false),
+            streaming: TtsStreamingConfig {
+                min_len,
+                provider: streaming_provider,
+            },
             openai: TtsOpenAiConfig {
                 model: string_or(
                     openai.and_then(|node| field(node, "model")),
@@ -846,6 +943,12 @@ impl TtsConfig {
                 api_key: string_or(openai.and_then(|node| field(node, "api_key")), ""),
                 key_env: string_or(openai.and_then(|node| field(node, "key_env")), ""),
                 max_text_length: text_len(openai),
+                consent_attestation: string_or(
+                    openai.and_then(|node| field(node, "consent_attestation")),
+                    "",
+                ),
+                language: string_or(openai.and_then(|node| field(node, "language")), ""),
+                pcm_sample_rate,
             },
             elevenlabs: TtsElevenlabsConfig {
                 voice_id: string_or(
@@ -856,6 +959,12 @@ impl TtsConfig {
                     elevenlabs.and_then(|node| field(node, "model_id")),
                     &default.elevenlabs.model_id,
                 ),
+                streaming_model_id: string_or(
+                    elevenlabs.and_then(|node| field(node, "streaming_model_id")),
+                    "",
+                )
+                .trim()
+                .to_owned(),
                 base_url: string_or(elevenlabs.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: text_len(elevenlabs),
             },
@@ -874,6 +983,14 @@ impl TtsConfig {
                     false,
                 ),
                 max_text_length: text_len(xai),
+                optimize_streaming_latency: xai_latency,
+                sample_rate: xai_sample_rate,
+                bit_rate: xai_bit_rate,
+                text_normalization: bool_or(
+                    xai.and_then(|node| field(node, "text_normalization")),
+                    false,
+                ),
+                streaming_url: string_or(xai.and_then(|node| field(node, "streaming_url")), ""),
             },
             gemini: TtsProviderConfig {
                 model: string_or(
@@ -1493,8 +1610,15 @@ mod tests {
         assert_eq!(config.image_gen.provider, "");
         assert_eq!(config.video_gen.provider, "");
         assert_eq!(config.tts.provider, "edge");
+        assert_eq!(config.tts.streaming.min_len, 20);
+        assert!(config.tts.streaming.provider.is_empty());
         assert_eq!(config.tts.openai.model, "gpt-4o-mini-tts");
         assert_eq!(config.tts.openai.voice, "alloy");
+        assert_eq!(config.tts.openai.pcm_sample_rate, 24_000);
+        assert!(config.tts.openai.consent_attestation.is_empty());
+        assert_eq!(config.tts.xai.sample_rate, 24_000);
+        assert_eq!(config.tts.xai.bit_rate, 128_000);
+        assert_eq!(config.tts.xai.optimize_streaming_latency, 0);
         assert_eq!(config.stt.provider, "local");
         assert!(!config.stt.provider_configured);
         assert_eq!(config.stt.openai.model, "whisper-1");
@@ -1583,6 +1707,52 @@ security:
         assert_eq!(config.vision.temperature, 0.35);
         assert_eq!(config.vision_section.embed_target_bytes, Some(4096));
         assert_eq!(allow_private_urls(document).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn parses_tts_streaming_and_vendor_knobs() {
+        let document = r#"
+tts:
+  streaming:
+    min_len: 6
+    provider: Auto
+  openai:
+    consent_attestation: "I have consent"
+    language: pt-BR
+    pcm_sample_rate: "22050"
+  elevenlabs:
+    streaming_model_id: eleven_flash_v2_5
+  xai:
+    optimize_streaming_latency: 2
+    sample_rate: 44100
+    bit_rate: 64000
+    text_normalization: true
+    streaming_url: ws://127.0.0.1:9/tts
+"#;
+        let config = MediaConfig::parse(document).unwrap();
+        assert_eq!(config.tts.streaming.min_len, 6);
+        assert_eq!(config.tts.streaming.provider, "auto");
+        assert_eq!(config.tts.openai.consent_attestation, "I have consent");
+        assert_eq!(config.tts.openai.language, "pt-BR");
+        assert_eq!(config.tts.openai.pcm_sample_rate, 22_050);
+        assert_eq!(
+            config.tts.elevenlabs.streaming_model_id,
+            "eleven_flash_v2_5"
+        );
+        assert_eq!(config.tts.xai.optimize_streaming_latency, 2);
+        assert_eq!(config.tts.xai.sample_rate, 44_100);
+        assert_eq!(config.tts.xai.bit_rate, 64_000);
+        assert!(config.tts.xai.text_normalization);
+        assert_eq!(config.tts.xai.streaming_url, "ws://127.0.0.1:9/tts");
+        assert!(config.tts.providers.is_empty());
+
+        let clamped = MediaConfig::parse(
+            "tts:\n  streaming:\n    min_len: 0\n  openai:\n    pcm_sample_rate: bogus\n  xai:\n    sample_rate: -5\n",
+        )
+        .unwrap();
+        assert_eq!(clamped.tts.streaming.min_len, 1);
+        assert_eq!(clamped.tts.openai.pcm_sample_rate, 24_000);
+        assert_eq!(clamped.tts.xai.sample_rate, 24_000);
     }
 
     #[test]
