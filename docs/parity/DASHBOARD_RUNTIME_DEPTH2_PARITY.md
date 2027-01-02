@@ -125,8 +125,10 @@ behavior or explicit refusals.
 - `WEBSOCKET /api/audio/speak-stream`: shared `ws_authenticate` (one-use socket ticket,
   unnamed native ticket, token/cookie; login cookie sockets tracked for logout revocation),
   origin check, profile scope, bounded WS slots, 256 KiB frame/message cap.
-  Client text deltas + `{"done":true}` incrementally sentence-chunk (idle flush omitted),
-  strip markdown, split at 4000-char provider cap and synthesize through the injectable
+  Client text deltas + `{"done":true}` incrementally sentence-chunk through the shared
+  `speech_tts_streaming::SentenceChunker` (config `tts.streaming.min_len`, reasoning-block
+  stripping, overflow cap and 500ms idle-flush polls), clean through
+  `speech_text::strip_markdown_for_tts`, split at 4000-char provider cap and synthesize through the injectable
   `AudioRuntime::synthesize_sentence` seam; default decodes 16-bit mono PCM WAV from the shared
   Rust TTS tool and returns `fallback` for non-WAV/no-audio failure. Server protocol: deferred
   `{"type":"start","sample_rate":N,"channels":1}` on first PCM, binary PCM chunks ≤ 32 KiB,
@@ -209,8 +211,13 @@ behavior or explicit refusals.
   are not embedded in the RFB WebSocket bridge (the RPC display lease and viewer hashes are
   ported separately); the bridge relies on the single-use display ticket + transport seam.
 - Audio streaming: default `speak-stream` supports WAV PCM providers only (no ffmpeg decode
-  fallback; non-WAV/failed synthesis answers `fallback`), sentence chunking omits upstream's
-  idle-time flush timers, and markdown stripping is simplified. Default `transcribe-stream`
-  has no live streaming provider and answers the typed "no live STT" error so clients fall
-  back to `POST /api/audio/transcribe`; live sessions are injectable for provider adapters/tests.
+  fallback; non-WAV/failed synthesis answers `fallback`). It now uses the shared
+  `speech_text::strip_markdown_for_tts` cleaner and `speech_tts_streaming::SentenceChunker` with
+  `tts.streaming.min_len`, reasoning-block stripping, buffer cap and upstream-style idle flush
+  polls (punctuation-ending buffers flush after 500ms, others after ~2s); the config voice-config
+  route reports the parsed `min_len` (default 20). Provider-agnostic streaming TTS wires exist in
+  `hermes-tools` with injectable HTTP/WebSocket seams, but the default dashboard runtime still
+  synthesizes per sentence through the sync TTS tool. Default `transcribe-stream` has no live
+  streaming provider and answers the typed "no live STT" error so clients fall back to
+  `POST /api/audio/transcribe`; live sessions are injectable for provider adapters/tests.
   Lease warm-up remains the existing no-op seam.

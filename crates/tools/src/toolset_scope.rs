@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use hermes_config::toolsets as config_toolsets;
 
-use crate::registry::{self, TOOLSETS};
+use crate::registry::{self, TOOLSETS, Toolset};
 
 /// Legacy toolsets upstream still accepts in `agent.disabled_toolsets`.
 const LEGACY_TOOLSET_TOOLS: [(&str, &[&str]); 8] = [
@@ -73,6 +73,45 @@ pub fn tool_names_for_toolset(name: &str) -> Vec<&'static str> {
         return tools;
     }
     Vec::new()
+}
+
+/// Toolsets enabled by a saved `platform_toolsets.<platform>` list naming legacy toolsets or
+/// composites (`debugging`, `safe`, `web_tools`): every registry toolset whose static tool
+/// membership is contained in the composite's resolved tools (upstream
+/// `_explicit_toolsets` / `_configurable_subset_of`). Bundles/meta names and directly
+/// named toolsets are handled by the caller.
+pub fn expand_saved_composite_toolsets(
+    names: &[String],
+    platform: &str,
+    disabled: &DisabledToolsets,
+) -> Vec<Toolset> {
+    let mut composite_tools: Vec<&'static str> = Vec::new();
+    for name in names {
+        if Toolset::from_name(name).is_some()
+            || config_toolsets::is_platform_meta_toolset(platform, name)
+        {
+            continue;
+        }
+        for tool in tool_names_for_toolset(name) {
+            if !composite_tools.contains(&tool) {
+                composite_tools.push(tool);
+            }
+        }
+    }
+    if composite_tools.is_empty() {
+        return Vec::new();
+    }
+    TOOLSETS
+        .iter()
+        .copied()
+        .filter(|toolset| {
+            let tools = tool_names_for_toolset(toolset.name());
+            !tools.is_empty()
+                && tools.iter().all(|tool| composite_tools.contains(tool))
+                && config_toolsets::toolset_allowed_for_platform(toolset.name(), platform)
+                && !disabled.is_disabled(toolset.name())
+        })
+        .collect()
 }
 
 /// `agent.disabled_toolsets` resolved against the registry.

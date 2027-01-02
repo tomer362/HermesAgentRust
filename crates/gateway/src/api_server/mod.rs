@@ -1563,6 +1563,16 @@ fn gateway_tools(
     if explicitly("search") {
         toolsets.push(Toolset::SEARCH);
     }
+    // Saved legacy toolsets/composites reverse-map by tool membership.
+    if let Some(names) = &selected {
+        for toolset in
+            hermes_tools::toolset_scope::expand_saved_composite_toolsets(names, platform, &disabled)
+        {
+            if !toolsets.contains(&toolset) {
+                toolsets.push(toolset);
+            }
+        }
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = explicitly("web");
