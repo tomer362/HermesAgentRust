@@ -535,6 +535,7 @@ where
     .await??;
     let watcher_shutdown = CancellationToken::new();
     spawn_catalog_refresh_watcher(state.profile_root.clone(), watcher_shutdown.clone());
+    spawn_cimd_config_watcher(state.profile_root.clone(), watcher_shutdown.clone());
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
@@ -608,6 +609,53 @@ fn spawn_catalog_refresh_watcher(profile_root: PathBuf, shutdown: CancellationTo
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs_f64(interval.max(60.0))) => {}
+            }
+        }
+    });
+}
+
+/// Watch the profile's `config.yaml` content and live-rebind the saved self-hosted CIMD
+/// document (`<profile>/oauth/client-metadata.json`) after edits made outside the dashboard
+/// config routes (CLI `mcp add/configure/remove`, manual edits). An initial reconciliation also
+/// picks up edits made while the gateway was down; reconciliation errors keep the last saved
+/// document and are retried on the next interval.
+fn spawn_cimd_config_watcher(profile_root: PathBuf, shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let initial_root = profile_root.clone();
+        let initial = tokio::task::spawn_blocking(move || {
+            hermes_tools::mcp::reconcile_profile_cimd_document(&initial_root)
+        })
+        .await;
+        if let Ok(Err(error)) = initial {
+            let _ = crate::logging::append(
+                &profile_root,
+                "gateway.log",
+                "WARN",
+                "gateway.mcp.cimd",
+                "",
+                &format!("CIMD document reconciliation failed: {error}"),
+            );
+        }
+        let mut watch = hermes_tools::mcp::CimdConfigWatch::new(&profile_root);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            match watch.poll() {
+                hermes_tools::mcp::CimdWatchPoll::Failed { error, first_time } if first_time => {
+                    let _ = crate::logging::append(
+                        &profile_root,
+                        "gateway.log",
+                        "WARN",
+                        "gateway.mcp.cimd",
+                        "",
+                        &format!("CIMD document reconciliation failed: {error}"),
+                    );
+                }
+                hermes_tools::mcp::CimdWatchPoll::Unchanged
+                | hermes_tools::mcp::CimdWatchPoll::Rebound(_)
+                | hermes_tools::mcp::CimdWatchPoll::Failed { .. } => {}
             }
         }
     });

@@ -165,21 +165,29 @@ impl SnapshotHub {
     /// Latest snapshots for one profile (or all profiles when `profile` is `None`), keyed by
     /// server name. A profile-specific lookup prefers that profile's entry.
     pub fn snapshots(&self, profile: Option<&Path>) -> BTreeMap<String, SupervisedServerSnapshot> {
+        self.latest_events(profile)
+            .into_iter()
+            .map(|event| (event.server_name.clone(), event.snapshot))
+            .collect()
+    }
+
+    /// Retained latest events for one profile (exact match; `None` returns every profile).
+    /// Deterministic order by profile path and server name; used by dashboard JSON/stream routes.
+    pub fn latest_events(&self, profile: Option<&Path>) -> Vec<SnapshotEvent> {
         let wanted = profile.map(normalize_path);
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out = BTreeMap::new();
-        for ((entry_profile, server), event) in &inner.latest {
-            if let Some(wanted) = wanted.as_ref()
-                && entry_profile.as_ref() != Some(wanted)
-            {
-                continue;
-            }
-            out.insert(server.clone(), event.snapshot.clone());
-        }
-        out
+        inner
+            .latest
+            .iter()
+            .filter(|((entry_profile, _), _)| match wanted.as_ref() {
+                Some(wanted) => entry_profile.as_ref() == Some(wanted),
+                None => true,
+            })
+            .map(|(_, event)| event.clone())
+            .collect()
     }
 
     /// Remove the retained latest event for a server (for example after permanent removal).

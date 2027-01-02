@@ -310,9 +310,29 @@ pub fn subscribe_snapshot_frames(
     tokio::sync::broadcast::Receiver<String>,
     SnapshotSubscription,
 ) {
+    subscribe_snapshot_frames_filtered(hub, mode, capacity, |_| true)
+}
+
+/// Like [`subscribe_snapshot_frames`], but only encodes and forwards events matching `filter`
+/// (for example a dashboard stream bound to one profile). Filtering happens before channel
+/// insertion so unrelated profile events never consume the bounded buffer.
+pub fn subscribe_snapshot_frames_filtered<F>(
+    hub: &Arc<SnapshotHub>,
+    mode: SnapshotStreamMode,
+    capacity: usize,
+    filter: F,
+) -> (
+    tokio::sync::broadcast::Receiver<String>,
+    SnapshotSubscription,
+)
+where
+    F: Fn(&SnapshotEvent) -> bool + Send + Sync + 'static,
+{
     let (sender, receiver) = tokio::sync::broadcast::channel(capacity.clamp(1, 1024));
     let subscription = hub.subscribe(Arc::new(move |event| {
-        let _ = sender.send(encode_snapshot_frame(mode, event));
+        if filter(event) {
+            let _ = sender.send(encode_snapshot_frame(mode, event));
+        }
     }));
     (receiver, subscription)
 }
@@ -803,8 +823,35 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_stream_frames_encode_sse_and_websocket_frames() {
+    fn snapshot_stream_frames_filter_by_profile_and_encode_sse_and_websocket_frames() {
         let hub = Arc::new(SnapshotHub::new());
+        let (mut receiver, subscription) =
+            subscribe_snapshot_frames_filtered(&hub, SnapshotStreamMode::Sse, 4, |event| {
+                event.profile.is_some()
+            });
+        assert_eq!(hub.subscriber_count(), 1);
+        hub.publish(event("unscoped", 1));
+        assert!(receiver.try_recv().is_err());
+        hub.publish(SnapshotEvent {
+            profile: Some(std::path::PathBuf::from("/tmp/profile-a")),
+            server_name: "srv".to_owned(),
+            change: crate::mcp::snapshot_hub::SnapshotChange::Connected,
+            snapshot: snapshot("srv", 2),
+        });
+        let frame = receiver.try_recv().unwrap();
+        assert!(frame.starts_with("event: mcp.snapshot\ndata: "), "{frame}");
+        assert!(frame.ends_with("\n\n"), "{frame:?}");
+        let payload: Value = serde_json::from_str(
+            frame
+                .trim_start_matches("event: mcp.snapshot\ndata: ")
+                .trim_end(),
+        )
+        .unwrap();
+        assert_eq!(payload["type"], "mcp.snapshot");
+        assert_eq!(payload["event"]["server"], "srv");
+        assert_eq!(payload["event"]["generation"], 2);
+        drop(subscription);
+
         let (mut receiver, subscription) =
             subscribe_snapshot_frames(&hub, SnapshotStreamMode::Sse, 4);
         assert_eq!(hub.subscriber_count(), 1);

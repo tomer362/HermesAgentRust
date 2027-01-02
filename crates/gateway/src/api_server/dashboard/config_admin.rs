@@ -359,6 +359,7 @@ pub(super) async fn put_config(
         }
         hermes_tools::profile_store::write_config(&root, &updated)
             .map_err(|error| internal(format!("Failed to save config: {error:#}")))?;
+        let _ = hermes_tools::mcp::reconcile_profile_cimd_document(&root);
         Ok(json!({"ok": true, "changed": changed}))
     })
     .await;
@@ -463,7 +464,9 @@ pub(super) async fn put_config_raw(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to save config: {error:#}"),
             )
-        })
+        })?;
+        let _ = hermes_tools::mcp::reconcile_profile_cimd_document(&root);
+        Ok(())
     })
     .await;
     match result {

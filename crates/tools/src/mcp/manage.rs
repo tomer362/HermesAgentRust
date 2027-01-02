@@ -123,7 +123,15 @@ fn write_entry(profile_root: &Path, name: &str, entry: &Value) -> Result<(), Man
         document::set_text(source, &server_path(name, ""), entry, false)
     })
     .map_err(|error| request_error(format!("failed to save MCP server '{name}': {error:#}")))?;
+    rebind_cimd_document(profile_root);
     Ok(())
+}
+
+/// Best-effort live rebind of the profile's saved self-hosted CIMD document after MCP config
+/// edits. Reconciliation errors never fail the config write; the next login/CLI publish or
+/// watcher poll retries.
+fn rebind_cimd_document(profile_root: &Path) {
+    let _ = crate::mcp::cimd_watch::reconcile_profile_cimd_document(profile_root);
 }
 
 /// Safe summary of one configured server, matching upstream `summarize_server` plus the
@@ -459,6 +467,7 @@ pub fn remove_server(profile_root: &Path, raw_name: &str) -> Result<bool, Manage
     })
     .map_err(|error| request_error(format!("failed to remove MCP server '{name}': {error:#}")))?;
     let _ = updated;
+    rebind_cimd_document(profile_root);
     Ok(true)
 }
 
@@ -500,6 +509,7 @@ pub fn set_enabled(
         Ok(text)
     })
     .map_err(|error| request_error(format!("failed to update MCP server '{name}': {error:#}")))?;
+    rebind_cimd_document(profile_root);
     let updated = configured_servers(profile_root)
         .remove(&name)
         .unwrap_or(Value::Null);
@@ -539,6 +549,7 @@ pub fn replace_servers(
         }
     })
     .map_err(|error| request_error(format!("failed to replace mcp_servers: {error:#}")))?;
+    rebind_cimd_document(profile_root);
     Ok(())
 }
 

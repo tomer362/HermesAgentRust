@@ -220,6 +220,11 @@ fn html_page(status: StatusCode, body: &'static str) -> Response {
 /// fetches it without dashboard credentials) and token-free. A valid profile-published document
 /// (`<profile>/oauth/client-metadata.json`) wins; otherwise the built-in default is served.
 pub(super) async fn client_metadata_document(State(state): State<GatewayState>) -> Response {
+    let root = state.profile_root.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        hermes_tools::mcp::reconcile_profile_cimd_document(&root)
+    })
+    .await;
     let document = hermes_tools::mcp::load_profile_document(&state.profile_root)
         .unwrap_or_else(CimdDocument::hermes_default);
     let rendered = serve_cimd_document(CIMD_HOSTING_PATH, &document);

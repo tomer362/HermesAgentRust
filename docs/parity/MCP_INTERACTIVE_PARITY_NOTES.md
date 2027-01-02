@@ -862,6 +862,50 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   durable profile cache hits through an in-memory transport) and `snapshot_delivery.rs` (SSE/WS
   frames, loopback reqwest POST headers/body truncation, invalid URL/header failures).
 
+## Implemented (dashboard snapshot push bindings and live CIMD document rebinding)
+
+- **Dashboard MCP snapshot push routes** (`gateway/src/api_server/dashboard/mcp_snapshots.rs`,
+  `mod.rs`, `ws.rs`, `tools/src/mcp/snapshot_hub.rs`, `snapshot_delivery.rs`):
+  - `GET /api/mcp/snapshots` returns the retained latest supervisor events for the resolved
+    profile (`?profile=` sibling scoping like other dashboard routes) as `{profile, snapshots}`.
+  - `GET /api/mcp/snapshots/stream` is an authenticated SSE stream of `event: mcp.snapshot`
+    frames from `subscribe_snapshot_frames` (raw wire frames, `Cache-Control: no-cache`,
+    `x-accel-buffering: no`, bounded 64-event broadcast buffer, 15s keepalive comments).
+  - `GET /api/mcp/snapshots/ws` is a WebSocket text-frame stream authenticated through the
+    existing ticket/token/cookie `ws_authenticate` gate (new `mcp-snapshots`/`snapshots` ticket
+    socket name; `mcp-snapshots` path exempted from the generic gate like other sockets), shares
+    the bounded WebSocket permit pool, closes with 4401 on session sign-out, and emits bounded
+    `lagged` notices on slow readers.
+  - New `subscribe_snapshot_frames_filtered` filters events before channel insertion; the
+    dashboard streams filter to the resolved profile (events published without a profile stay
+    visible to every stream). `SnapshotHub::latest_events` exposes deterministic retained events
+    for the JSON route; tests inject an isolated hub through
+    `DashboardState::set_mcp_snapshot_hub` (default `global_snapshot_hub()`).
+- **Live profile CIMD document rebinding** (`tools/src/mcp/cimd_watch.rs`, `cimd.rs`,
+  `manage.rs`, `gateway/src/api_server/dashboard/{config_admin,mcp_oauth}.rs`,
+  `gateway/src/api_server/mod.rs`):
+  - `profile_document_for_config` factors the document builder out of
+    `publish_profile_document_for_config`; `reconcile_profile_cimd_document` reads the profile's
+    `config.yaml` and rebinds `<profile>/oauth/client-metadata.json` when the selected OAuth MCP
+    entry changes (first server in name order declaring `oauth.client_metadata_url`, else first
+    `auth: oauth` server). Custom URLs publish immediately; ordinary OAuth servers only update an
+    existing document; configs with no OAuth entry preserve manually published documents; an
+    OAuth entry that disables/pins CIMD clears the saved document. Malformed YAML or config read
+    failures return an error and keep the last saved document.
+  - `CimdConfigWatch` hashes `config.yaml` content and reconciles only on change, retrying a
+    failed version with a single first-failure notice (`CimdWatchPoll::{Unchanged, Rebound,
+    Failed { error, first_time }}`). `manage` config writers (`write_entry`/`remove_server`/
+    `set_enabled`/`replace_servers`, covering CLI/RPC/dashboard/card ownership) rebind best-effort
+    after writes; dashboard `PUT /api/config` and `PUT /api/config/raw` rebind synchronously;
+    the public `GET /oauth/client-metadata.json` route reconciles before serving; and the gateway
+    API server runs a cancellation-aware 5s config watcher with an initial startup reconcile.
+- **Tests**: `crates/gateway/src/api_server/dashboard/mcp_tests.rs` (snapshot list auth/profile
+  filtering, SSE frame delivery/auth/header, WebSocket token + named-ticket delivery and
+  unauthenticated rejection, dashboard config edit rebind/direct-edit lazy reconcile/disable
+  clear), and unit tests in `cimd_watch.rs` (custom URL publish/rebind/default fallback/removal,
+  manual-document preservation, watcher failure retry/first-time notice, manage-write hook) and
+  `snapshot_delivery.rs` (filtered frame forwarding).
+
 ## Remaining gaps
 
 - **Session wiring**: RPC/gateway turns and interactive CLI refresh between turns (and the CLI
@@ -886,8 +930,10 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   probe_with_mode`) used by post-login verification probes. CIMD document generation/validation,
   checkout static-document loading, automatic profile publishing on CIMD login, the
   `hermes mcp cimd` CLI and the public dashboard hosting route are ported; pinned CIMD/cached
-  ports take a cross-process lease before binding. There is still no live rebind of a profile's
-  saved CIMD document after config edits beyond the next login/CLI publish.
+  ports take a cross-process lease before binding. Saved profile CIMD documents are
+  live-rebound/cleared on config edits through manage config writes, dashboard config routes,
+  the public document route and a gateway config watcher (selection by first configured OAuth
+  server, manual documents preserved when no OAuth server is configured).
   Provider-specific token/registration humanizers cover the common
   invalid_grant/invalid_client/invalid_scope/invalid_token/login-required/device/registration-
   metadata classes above, and device flow remains deliberately atomic (failed grants preserve
@@ -914,8 +960,9 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   ownership/adoption ledger (`OwnershipStore`/`FileOwnershipStore`) and an injectable snapshot
   push hub with an HTTP/webhook delivery sink seam (retry/backoff/redaction/history) plus
   `subscribe_snapshot_delivery`; a built-in `ReqwestSnapshotTransport` and SSE/WebSocket frame
-  broadcast seam (`encode_snapshot_frame`, `subscribe_snapshot_frames`) are provided, but no
-  dashboard HTTP/SSE/WebSocket route binding that receiver is mounted yet, and per-call
+  broadcast seam (`encode_snapshot_frame`, `subscribe_snapshot_frames`) are provided, and the
+  dashboard mounts `/api/mcp/snapshots` (JSON), `/api/mcp/snapshots/stream` (SSE) and
+  `/api/mcp/snapshots/ws` (WebSocket) over an injectable hub with profile filtering. Per-call
   in-flight cancellation remains session-bound. Lifecycle decisions are available synchronously
   via `run_maintenance(now)` and an optional background task driven by injectable timers.
 - **CLI/dashboard**: curses/arrow-key interaction remains unported (the numbered catalog picker,
