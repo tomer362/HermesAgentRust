@@ -1451,6 +1451,9 @@ impl ProfileBackend {
                 Some(route) => providers::finish(built, route)?,
                 None => built,
             };
+            let built = built
+                .with_session_scope(Some(request.session_id.as_str()))
+                .with_profile_rejected_thinking(&root);
             let pool_key =
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =

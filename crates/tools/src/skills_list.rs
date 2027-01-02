@@ -293,6 +293,34 @@ fn yaml_string_set(value: Option<&Yaml<'_>>) -> HashSet<String> {
     names.into_iter().filter(|name| !name.is_empty()).collect()
 }
 
+/// Map each installed skill's frontmatter name and directory name to the byte size of its
+/// `SKILL.md` (`hermes_cli/prompt_size.py::_skill_md_paths_by_name`). Local/profile precedence
+/// wins on collisions; only stat is used (the skill body is never read or parsed for `/context`).
+pub fn skill_md_sizes(profile_root: &Path) -> std::collections::BTreeMap<String, u64> {
+    let mut sizes = std::collections::BTreeMap::new();
+    let disabled = HashSet::new();
+    let Ok(skills) = read_profile_skills_with_cwd(profile_root, "all", false, &disabled, None)
+    else {
+        return sizes;
+    };
+    for meta in skills {
+        let path = meta.root.join(&meta.path).join(SKILL_FILE);
+        let Ok(size) = std::fs::metadata(&path).map(|metadata| metadata.len()) else {
+            continue;
+        };
+        let dir_name = Path::new(&meta.path)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(&meta.name)
+            .to_owned();
+        let declared = meta.declared_name.unwrap_or_else(|| meta.name.clone());
+        sizes.entry(declared).or_insert(size);
+        sizes.entry(meta.name).or_insert(size);
+        sizes.entry(dir_name).or_insert(size);
+    }
+    sizes
+}
+
 pub(crate) fn read_profile_skills(
     profile_root: &Path,
     source: &str,

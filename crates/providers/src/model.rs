@@ -26,6 +26,7 @@ mod bedrock;
 mod gemini;
 mod reasoning_replay;
 mod reasoning_stream;
+mod rejected_thinking;
 mod repetition;
 mod responses;
 mod truncation;
@@ -33,6 +34,10 @@ mod truncation;
 pub use anthropic::Messages;
 pub use bedrock::{Bedrock, reset_bedrock_cache_point_rejections};
 pub use gemini::Gemini;
+pub use rejected_thinking::{
+    ProfileRejectedThinkingStore, REJECTED_THINKING_MODEL_CONFIG_KEY, RejectedThinkingStore,
+    profile_rejected_thinking_store,
+};
 pub use responses::Responses;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -42,6 +47,30 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const TRUNCATED_SUMMARY: &str = "summary was truncated (finish_reason=length): generation hit the output token cap and the summary is incomplete";
 
 impl ChatModel {
+    /// Persist Anthropic rejected-thinking fingerprints into the profile session's
+    /// `model_config` (`_anthropic_rejected_thinking`) so suppression survives restarts.
+    #[must_use]
+    pub fn with_profile_rejected_thinking(mut self, root: &std::path::Path) -> Self {
+        if let Self::Messages(model) = &mut self {
+            model.set_rejected_thinking_store(
+                crate::model::rejected_thinking::profile_rejected_thinking_store(root),
+            );
+        }
+        self
+    }
+
+    /// Attach an explicit rejected-thinking persistence seam (tests / custom stores).
+    #[must_use]
+    pub fn with_rejected_thinking_store(
+        mut self,
+        store: Arc<dyn crate::model::RejectedThinkingStore>,
+    ) -> Self {
+        if let Self::Messages(model) = &mut self {
+            model.set_rejected_thinking_store(store);
+        }
+        self
+    }
+
     /// Apply `auxiliary.compression.model`: summary calls go to it, with one retry on the main
     /// model when it fails.
     #[must_use]
@@ -260,7 +289,9 @@ impl ChatModel {
                     .map(crate::custom::affinity_key_from_session)
                     .filter(|scope| !scope.is_empty());
             }
-            Self::Messages(_) => {}
+            Self::Messages(model) => {
+                model.set_session_scope(scope.map(str::to_owned));
+            }
             Self::Responses(model) => {
                 if model.cache_scope.is_none() {
                     model.cache_scope = scope

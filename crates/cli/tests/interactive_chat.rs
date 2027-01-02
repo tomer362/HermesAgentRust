@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -340,11 +340,44 @@ fn unanswered_prompt_times_out_and_blocks_the_write() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"write it\n").unwrap();
     stdin.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(3000));
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    all.extend_from_slice(&chunk[..count]);
+                    let _ = chunks.send(all.clone());
+                }
+            }
+        }
+        all
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut observed = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match received.recv_timeout(remaining) {
+            Ok(bytes) => {
+                observed = String::from_utf8_lossy(&bytes).into_owned();
+                if observed.contains("No answer in 1 second") {
+                    break;
+                }
+            }
+            Err(_) => panic!("approval timeout prompt did not time out: {observed}"),
+        }
+    }
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let out = stdout(&output);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let stdout_bytes = reader.join().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut stderr_bytes = Vec::new();
+    stderr_pipe.read_to_end(&mut stderr_bytes).unwrap();
+    let out = String::from_utf8_lossy(&stdout_bytes).into_owned();
     assert!(out.contains("No answer in 1 second"), "{out}");
     assert!(
         out.contains("hermes config set approvals.timeout 3"),

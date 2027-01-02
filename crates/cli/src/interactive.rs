@@ -3932,6 +3932,14 @@ impl Repl {
                 host.warming_disabled(),
             )
         });
+        let cwd = checkpoint_cwd(self);
+        let context_files = hermes_runtime::reliability::context::list_context_file_sources(
+            Some(&cwd),
+            Some(&self.root),
+            (limit > 0).then_some(limit),
+            true,
+            false,
+        );
         for line in crate::context_cmd::render(
             self.model.name(),
             &prompt,
@@ -3942,6 +3950,7 @@ impl Repl {
             expanded,
             &self.root,
             prompt_cache.as_ref(),
+            &context_files,
             now,
         ) {
             say(self.json, &line);
@@ -4780,7 +4789,11 @@ impl Repl {
             })
             .map(|built| built.with_native_options(&config.native))
             .and_then(|built| built.with_default_headers(&config.default_headers))
-            .map(|built| built.with_session_scope(Some(session_id.as_str())))
+            .map(|built| {
+                built
+                    .with_session_scope(Some(session_id.as_str()))
+                    .with_profile_rejected_thinking(&self.root)
+            })
             .and_then(|built| match &custom {
                 Some(route) => crate::providers::finish(built, route),
                 None => Ok(built),

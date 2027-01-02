@@ -415,6 +415,230 @@ fn rejected_anthropic_thinking_signature_is_stripped_and_retried() {
 }
 
 #[test]
+fn rejected_thinking_suppression_persists_across_resume() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "agent:\n  reasoning_effort: medium\n",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = native_base(&listener);
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            seen.push(read_request(&socket));
+            let (status, body) = match turn {
+                0 => (
+                    "200 OK",
+                    json!({
+                        "role": "assistant",
+                        "stop_reason": "tool_use",
+                        "content": [
+                            {"type": "thinking", "thinking": "plan it", "signature": "sig-rejected"},
+                            text("Looking."),
+                            {"type": "tool_use", "id": "toolu_1", "name": "fixture_echo",
+                             "input": {"text": "Echo result"}}
+                        ],
+                        "usage": {"input_tokens": 12, "output_tokens": 40}
+                    }),
+                ),
+                1 => (
+                    "400 Bad Request",
+                    json!({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages.1.content.0: Invalid `signature` in `thinking` block"
+                    }}),
+                ),
+                2 => (
+                    "200 OK",
+                    json!({
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [text("Recovered.")],
+                        "usage": {"input_tokens": 12, "output_tokens": 2}
+                    }),
+                ),
+                _ => unreachable!(),
+            };
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        seen
+    });
+    let reply = chat(home.path(), &base, "claude-opus-4-7", "Hi", None, false);
+    assert_eq!(reply["response"], "Recovered.");
+    let session = reply["session_id"].as_str().unwrap().to_owned();
+    let stored = hermes_sqlite::session_model_config(home.path(), &session)
+        .unwrap()
+        .unwrap();
+    let fingerprints = stored["_anthropic_rejected_thinking"]
+        .as_array()
+        .expect("persisted fingerprint list");
+    assert_eq!(fingerprints.len(), 1);
+    assert!(fingerprints[0].as_str().unwrap().len() == 64);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = native_base(&listener);
+    let server2 = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = read_request(&socket);
+        let body = json!({
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [text("Again.")],
+            "usage": {"input_tokens": 12, "output_tokens": 2}
+        })
+        .to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request
+    });
+    let resumed = chat(
+        home.path(),
+        &base,
+        "claude-opus-4-7",
+        "More",
+        Some(&session),
+        false,
+    );
+    assert_eq!(resumed["response"], "Again.");
+    let request = server2.join().unwrap().1;
+    assert!(
+        !request.to_string().contains("sig-rejected"),
+        "persisted suppression stripped the rejected block on resume: {request}"
+    );
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["content"]
+                .as_array()
+                .is_none_or(|blocks| blocks.iter().all(|block| block["type"] != "thinking"))),
+        "{request}"
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 3);
+}
+
+#[test]
+fn oauth_context_1m_beta_is_dropped_after_rejection() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/azure.com/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            seen.push(read_request(&socket));
+            let (status, body) = if turn == 0 {
+                (
+                    "400 Bad Request",
+                    json!({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "The long context beta is not yet available for this subscription."
+                    }}),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [text("ok")],
+                        "usage": {"input_tokens": 12, "output_tokens": 2}
+                    }),
+                )
+            };
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        seen
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env(
+            "HERMES_ANTHROPIC_MESSAGES_API_KEY",
+            "sk-ant-oat01-test-token",
+        )
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .arg("--state-dir")
+        .arg(home.path())
+        .args(["chat", "-q", "Hi", "--model", "claude-opus-5"])
+        .args([
+            "--base-url",
+            &base,
+            "--api-mode",
+            "anthropic_messages",
+            "--json",
+        ]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    let beta_header = |headers: &[String]| -> String {
+        headers
+            .iter()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("anthropic-beta")
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default()
+    };
+    assert!(
+        beta_header(&seen[0].0)
+            .split(',')
+            .any(|item| item == "context-1m-2025-08-07"),
+        "{:?}",
+        seen[0].0
+    );
+    assert!(
+        !beta_header(&seen[1].0)
+            .split(',')
+            .any(|item| item == "context-1m-2025-08-07"),
+        "{:?}",
+        seen[1].0
+    );
+    assert!(
+        beta_header(&seen[1].0)
+            .split(',')
+            .any(|item| item == "interleaved-thinking-2025-05-14")
+    );
+}
+
+#[test]
 fn live_thinking_loop_is_cut() {
     let line = "I keep thinking the very same thought over and over again.\n";
     let looped = line.repeat(20_000 / line.len() + 1);

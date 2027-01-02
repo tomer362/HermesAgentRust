@@ -88,10 +88,22 @@ New module `crates/runtime/src/reliability/`:
   runtime empty retries. Unsigned reasoning mirrors are redacted before commit; signed/opaque
   replay blobs stay byte-exact.
 
+### CLI `/context all` skill-file IO and context-file lines
+
+- `hermes_tools::skills_list::skill_md_sizes(profile_root)` exposes the scanned skill map
+  (frontmatter and directory names -> `SKILL.md` byte size, local precedence first) with metadata
+  stat only; CLI `/context all` now attributes `SKILL.md` tokens from this map instead of calling
+  `SkillsTool::view` and parsing its JSON.
+- Interactive `/context [all]` computes the session's context-file manifest through the shared
+  runtime `list_context_file_sources` (workspace cwd + profile root) and appends
+  `render_context_file_lines` output after the breakdown/tables/hint lines.
+
 ### CLI, RPC and config wiring
 
 - `crates/cli/src/context_cmd.rs` now computes categories/grid/table/summary through the shared
-  runtime context module while keeping the CLI `/context [all]` detail rows and output shape.
+  runtime context module while keeping the CLI `/context [all]` detail rows and output shape;
+  expanded skill rows use the scanned skill-file byte map and `/context` renders context-file
+  status lines when the workspace/profile has instruction files.
   Interactive `/context` also projects the live prompt-cache host window through the shared
   `render_prompt_cache_line` renderer when a cache window is known.
 - `crates/rpc/src/server.rs` `session.stats` now reports `context_used`, `context_percent`,
@@ -145,9 +157,10 @@ New module `crates/runtime/src/reliability/`:
 - Deterministic-empty cost estimation uses the bundled pricing snapshot via the model's
   `billing_route`; unknown pricing fails open to the default budget.
 - CLI `/context` renders the provider-cache clock line from the live prompt-cache host window;
-  `/context all` skill-file IO still uses `SkillsTool::view` (not upstream's scanned skill-path
-  map). RPC stats use local estimates because provider prompt anchors are not persisted per
-  session; context-file lines are not printed by CLI `/context`.
+  `/context all` uses the scanned profile skill map (project-scoped skill paths require a project
+  cwd seam and are not included in that map yet). RPC stats use local estimates because provider
+  prompt anchors are not persisted per session; RPC `session.stats` already reports
+  `context_files`/`prompt_cache`, and CLI `/context` now prints the same context-file lines.
 - `/context` and `/usage` CLI output shape is preserved; no new root-level files or
   `PORT_SPEC` edits.
 
@@ -168,7 +181,7 @@ Modified: `crates/contracts/src/{lib,reasoning}.rs`, `crates/runtime/src/lib.rs`
 `crates/runtime/src/reliability/mod.rs`, `crates/runtime/tests/reliability.rs`,
 `crates/runtime/src/compaction.rs`,
 `crates/providers/src/model/{repetition,truncation,responses}.rs`,
-`crates/config/src/model.rs`, `crates/tools/src/redact.rs`,
+`crates/config/src/model.rs`, `crates/tools/src/redact.rs`, `crates/tools/src/skills_list.rs`,
 `crates/cli/src/{context_cmd,interactive,main,cron_run}.rs`,
 `crates/gateway/src/background_review.rs`,
 `crates/gateway/src/api_server/{mod,responses,runs,sessions}.rs`,

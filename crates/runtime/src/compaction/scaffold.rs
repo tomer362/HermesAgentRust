@@ -32,7 +32,7 @@ const TRAILING_BLOCK_ENDS: [(&str, &str); 3] = [
     ("[This skill has supporting files", SUPPORTING_FILES_END),
 ];
 /// Where a preview query joined the head and tail of a long scaffolded message.
-const SKILL_EXCERPT_JOINT: char = '\x1e';
+pub const SKILL_EXCERPT_JOINT: char = '\x1e';
 
 fn auto_load_header() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -137,7 +137,15 @@ fn invocation_instruction(content: &str) -> Option<String> {
         );
     }
     if content.contains(SINGLE_SKILL_MARKER) {
-        return cut_after(content, SINGLE_SKILL_INSTRUCTION, RUNTIME_NOTE, true);
+        let instruction = cut_after(content, SINGLE_SKILL_INSTRUCTION, RUNTIME_NOTE, true)?;
+        // A flattened preview excerpt turns the blank line before the runtime note into a
+        // single space; still stop there rather than echoing the note into the preview.
+        let text = instruction
+            .split("[Runtime note:")
+            .next()
+            .unwrap_or("")
+            .trim();
+        return (!text.is_empty()).then(|| text.to_owned());
     }
     None
 }
@@ -154,9 +162,10 @@ fn describe_auto_loaded_skill_turn(content: &str) -> Option<String> {
     Some(collapse(&tail))
 }
 
-/// Upstream `describe_skill_invocation(content, separator=" ")`: the turn as typed
-/// (`/work fix the title leak`), or `None` when `content` is not scaffolding.
-fn describe_skill_invocation(content: &str) -> Option<String> {
+/// Upstream `describe_skill_invocation(content, separator)`: the turn as typed
+/// (`/work — fix the title leak` with the default separator, `/work fix` with `" "`), or
+/// `None` when `content` is not scaffolding.
+pub fn describe_skill_invocation(content: &str, separator: &str) -> Option<String> {
     if content.starts_with(AUTO_LOAD_PREFIX) {
         return describe_auto_loaded_skill_turn(content);
     }
@@ -179,7 +188,7 @@ fn describe_skill_invocation(content: &str) -> Option<String> {
             return Some(if name.is_empty() {
                 instruction
             } else {
-                format!("{label} {instruction}")
+                format!("{label}{separator}{instruction}")
             });
         }
     }
@@ -192,7 +201,7 @@ pub fn typed_user_text(content: &str) -> String {
     if skills_loaded_by_scaffold(content).is_empty() {
         return content.to_owned();
     }
-    describe_skill_invocation(content).unwrap_or_default()
+    describe_skill_invocation(content, " ").unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -3546,7 +3546,8 @@ async fn run() -> Result<()> {
                     })?
                     .with_native_options(&config.native)
                     .with_default_headers(&config.default_headers)?
-                    .with_session_scope(Some(id.as_str()));
+                    .with_session_scope(Some(id.as_str()))
+                    .with_profile_rejected_thinking(&root);
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
