@@ -7,9 +7,14 @@
 //! and the multiplier chip. It never fetches or derives prices from catalog numbers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use crate::nous_account::{
+    DefaultPortalAccountSeams, NousPortalAccountInfo, PortalAccountOptions, PortalAccountSeams,
+    cached_nous_portal_account_info_at, get_nous_portal_account_info_with,
+};
 use crate::pricing::{PricingEntry, price_float};
 use crate::usage_gauges::{WindowGauge, all_scope, parse_gauges_at};
 
@@ -207,6 +212,62 @@ impl PickerUsage {
             free_ids: BTreeSet::new(),
             subscription_ids: list("subscription_model_ids").into_iter().collect(),
             credits_pay: object.get("credits_pay").and_then(Value::as_bool),
+        })
+    }
+
+    /// `picker_usage_from_account`: a normalized Portal account snapshot → plan chrome, or None
+    /// when there is nothing to gauge (only a complete usage-window plan has chrome). Never panics.
+    pub fn from_portal_account(info: Option<&NousPortalAccountInfo>) -> Option<Self> {
+        let info = info?;
+        if !info.logged_in {
+            return None;
+        }
+        let window = info.usage_window.as_ref()?;
+        if !window.is_complete_window() {
+            return None;
+        }
+        let gauges: Vec<UsageGauge> = window
+            .gauges
+            .as_deref()?
+            .iter()
+            .map(UsageGauge::from_window_gauge)
+            .collect();
+        let plan = info
+            .subscription
+            .as_ref()
+            .and_then(|subscription| subscription.plan.clone());
+        let mut featured_model_ids = Vec::new();
+        for model in window
+            .featured_model_ids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .take(MAX_HOOK_FEATURED)
+        {
+            if !featured_model_ids.iter().any(|known| known == model) {
+                featured_model_ids.push(model.clone());
+            }
+        }
+        let paused_reason = window
+            .paused_reason
+            .clone()
+            .filter(|reason| !reason.is_empty());
+        let credits_pay = if window.keep_going_on_credits == Some(false) {
+            Some(false)
+        } else {
+            info.paid_service_access_info
+                .as_ref()
+                .and_then(|access| access.purchased_credits_remaining)
+                .map(|purchased| purchased > 0.0)
+        };
+        Some(Self {
+            plan,
+            gauges,
+            paused_reason,
+            featured_model_ids,
+            free_ids: BTreeSet::new(),
+            subscription_ids: BTreeSet::new(),
+            credits_pay,
         })
     }
 
@@ -497,6 +558,55 @@ pub fn featured_first(model_ids: &[String], featured: &[String]) -> Vec<String> 
     let (mut head, rest) = split_recommended(model_ids, featured);
     head.extend(rest);
     head
+}
+
+/// `nous_picker_usage`: PickerUsage from the cached Portal account snapshot. Cache-only by default
+/// so a picker never adds a round trip; `warm` fetches once (filling the 60s cache) when no fresh
+/// snapshot is present, forcing a fetch only for a known window plan (a JWT snapshot carries no
+/// gauges). `any_age` reads the last snapshot past the 60s TTL for plan-shape callers. Never fails.
+pub fn nous_picker_usage(
+    profile_root: &Path,
+    warm: bool,
+    any_age: bool,
+    now_ms: i64,
+) -> Option<PickerUsage> {
+    let options = PortalAccountOptions::default();
+    nous_picker_usage_with(
+        profile_root,
+        warm,
+        any_age,
+        now_ms,
+        &DefaultPortalAccountSeams,
+        &options,
+    )
+}
+
+/// [`nous_picker_usage`] with injected account seams and clock options.
+pub fn nous_picker_usage_with(
+    profile_root: &Path,
+    warm: bool,
+    any_age: bool,
+    _now_ms: i64,
+    seams: &dyn PortalAccountSeams,
+    options: &PortalAccountOptions,
+) -> Option<PickerUsage> {
+    if warm
+        && cached_nous_portal_account_info_at(profile_root, seams, false, options.monotonic_now)
+            .is_none()
+    {
+        let stale =
+            cached_nous_portal_account_info_at(profile_root, seams, true, options.monotonic_now);
+        let on_window = stale
+            .as_ref()
+            .and_then(|info| info.usage_window.as_ref())
+            .is_some_and(|window| window.is_complete_window());
+        let mut fetch_options = options.clone();
+        fetch_options.force_fresh = on_window;
+        let _ = get_nous_portal_account_info_with(profile_root, seams, &fetch_options);
+    }
+    let snapshot =
+        cached_nous_portal_account_info_at(profile_root, seams, any_age, options.monotonic_now);
+    PickerUsage::from_portal_account(snapshot.as_ref())
 }
 
 #[cfg(test)]

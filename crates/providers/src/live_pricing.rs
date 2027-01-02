@@ -15,6 +15,7 @@ use hermes_runtime::clock::{Clock, SystemClock};
 use serde_json::Value;
 
 use crate::background::{BackgroundWorker, ThreadWorker};
+pub use crate::pricing::UsageBasis;
 use crate::pricing::{self, PricingCache, PricingEntry};
 
 /// Default live catalog fetch timeout (`fetch_models_with_pricing(timeout=8.0)`).
@@ -124,6 +125,14 @@ pub fn parse_openrouter_payload(payload: &Value) -> BTreeMap<String, PricingEntr
 /// `usage_multiplier`, display name, tools/generation flags).
 pub fn parse_nous_payload(payload: &Value) -> BTreeMap<String, PricingEntry> {
     pricing::parse_pricing_payload(payload, "prompt", "completion", true)
+}
+
+/// Top-level `usage_basis` (`{"model_id", "name"}`) on a Nous Portal catalog payload, sanitized
+/// for display. Only Nous catalogs carry one; malformed/absent values return `None`.
+pub fn parse_nous_usage_basis(payload: &Value) -> Option<UsageBasis> {
+    payload
+        .get("usage_basis")
+        .and_then(pricing::sanitize_usage_basis)
 }
 
 /// Vercel AI Gateway `/v1/models` pricing (`input`/`output` translated to prompt/completion).
@@ -434,12 +443,18 @@ pub async fn fetch_provider_pricing_with(
     if !force_refresh && let Some(cached) = cache.get(&scope, api_key, now) {
         return cached;
     }
-    let rows = match source.get_json(&url, &headers, timeout_seconds).await {
-        Ok(payload) => parse_for_provider(&canonical, &payload),
-        Err(_) => BTreeMap::new(),
+    let (rows, usage_basis) = match source.get_json(&url, &headers, timeout_seconds).await {
+        Ok(payload) => {
+            let rows = parse_for_provider(&canonical, &payload);
+            let usage_basis = (canonical == "nous")
+                .then(|| parse_nous_usage_basis(&payload))
+                .flatten();
+            (rows, usage_basis)
+        }
+        Err(_) => (BTreeMap::new(), None),
     };
     let ttl = (canonical == "nous").then_some(NOUS_CATALOG_TTL_SECONDS);
-    cache.store(&scope, api_key, rows, now, ttl)
+    cache.store_with_usage_basis(&scope, api_key, rows, usage_basis, now, ttl)
 }
 
 /// Nous Portal org-policy JWT claim (`policy_present`): `None` when the token is absent,
@@ -658,6 +673,41 @@ pub fn peek_provider_pricing(
         .trim_end_matches("/models")
         .to_owned();
     global_cache().get(&scope, api_key, now).unwrap_or_default()
+}
+
+/// Cached-only top-level `usage_basis` for a provider without any I/O (hot paths: dashboard
+/// plan chrome). Only the Nous catalog retains one.
+pub fn peek_provider_usage_basis(
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<UsageBasis> {
+    if crate::catalog::normalize_provider(provider) != "nous" {
+        return None;
+    }
+    let scope = pricing_cache_scope("nous", base_url, api_key)?;
+    global_cache().get_usage_basis(&scope, api_key, now)
+}
+
+/// Cached-only Nous catalog `usage_basis` against an explicit cache instance.
+pub fn nous_usage_basis_cached_with(
+    cache: &PricingCache,
+    base_url: &str,
+    api_key: &str,
+    now: f64,
+) -> Option<UsageBasis> {
+    let scope = pricing_cache_scope("nous", base_url, api_key)?;
+    cache.get_usage_basis(&scope, api_key, now)
+}
+
+/// `nous_usage_basis`: the `{"model_id", "name"}` the profile's cached Nous catalog was priced
+/// against, or `None`. Cache-only: reads what the last `/v1/models` fetch for the stored
+/// credential returned without dialing.
+pub fn nous_usage_basis_cached(profile_root: &Path) -> Option<UsageBasis> {
+    let (base_url, api_key, _) = crate::live_catalog::catalog_credentials(profile_root, "nous");
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    nous_usage_basis_cached_with(global_cache(), &base_url, &api_key, now)
 }
 
 /// Fetch-or-cache one provider's live pricing catalog with the default HTTP source.
@@ -1223,6 +1273,106 @@ mod tests {
         write_token(false);
         assert!(
             nous_policy_allowed_ids_cached_with(&cache, root.path(), base, key, 100.0).is_none()
+        );
+    }
+
+    struct SequenceSource {
+        payloads: Mutex<std::collections::VecDeque<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PricingJsonSource for SequenceSource {
+        async fn get_json(
+            &self,
+            _url: &str,
+            _headers: &[(String, String)],
+            _timeout_seconds: f64,
+        ) -> Result<Value, String> {
+            self.payloads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "exhausted".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn nous_catalog_retains_sanitized_usage_basis_and_clears_it_on_refresh() {
+        let source = SequenceSource {
+            payloads: Mutex::new(
+                [
+                    json!({
+                        "data": [{"id": "a/m", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}],
+                        "usage_basis": {"model_id": " base/m ", "name": "Base Model"}
+                    }),
+                    json!({
+                        "data": [{"id": "a/m", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]
+                    }),
+                    json!({
+                        "data": [{"id": "a/m", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}],
+                        "usage_basis": {"model_id": "base/m", "name": "N".repeat(500)}
+                    }),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let cache = PricingCache::new();
+        let base = "https://nous.example/v1";
+        let key = "portal-key";
+        let _ = fetch_provider_pricing_with(&source, &cache, "nous", base, key, 2.0, false, 100.0)
+            .await;
+        assert_eq!(
+            nous_usage_basis_cached_with(&cache, base, key, 101.0),
+            Some(UsageBasis {
+                model_id: "base/m".to_owned(),
+                name: "Base Model".to_owned(),
+            })
+        );
+        // Expired/catalog miss exposes no basis, and another credential never sees it.
+        assert!(nous_usage_basis_cached_with(&cache, base, key, 401.0).is_none());
+        assert!(nous_usage_basis_cached_with(&cache, base, "other-key", 101.0).is_none());
+
+        let _ =
+            fetch_provider_pricing_with(&source, &cache, "nous", base, key, 2.0, true, 100.0).await;
+        assert!(nous_usage_basis_cached_with(&cache, base, key, 101.0).is_none());
+
+        let _ =
+            fetch_provider_pricing_with(&source, &cache, "nous", base, key, 2.0, true, 100.0).await;
+        let basis = nous_usage_basis_cached_with(&cache, base, key, 101.0).unwrap();
+        assert_eq!(basis.model_id, "base/m");
+        assert_eq!(basis.name.chars().count(), 64);
+        assert!(basis.name.ends_with('…'));
+
+        assert_eq!(
+            parse_nous_usage_basis(&json!({"usage_basis": {"model_id": 7}})),
+            None
+        );
+        // Other catalogs never keep a top-level basis even when the payload has one.
+        let openrouter_source = SequenceSource {
+            payloads: Mutex::new(
+                [json!({
+                    "data": [{"id": "a/m", "pricing": {"prompt": "0.000001"}}],
+                    "usage_basis": {"model_id": "base/m"}
+                })]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let _ = fetch_provider_pricing_with(
+            &openrouter_source,
+            &cache,
+            "openrouter",
+            "https://openrouter.example/api",
+            key,
+            2.0,
+            false,
+            100.0,
+        )
+        .await;
+        assert!(
+            peek_provider_usage_basis("openrouter", "https://openrouter.example/api", key, 101.0)
+                .is_none()
         );
     }
 }

@@ -201,6 +201,122 @@ pub fn snapshot_delivery_payload(event: &SnapshotEvent) -> Value {
     })
 }
 
+/// Production HTTP transport backed by `reqwest::blocking::Client`. Redirects are never followed
+/// (so bearer tokens cannot be replayed to another origin), bodies and errors are bounded, and
+/// the client is injectable for tests/embedders.
+#[derive(Clone)]
+pub struct ReqwestSnapshotTransport {
+    client: reqwest::blocking::Client,
+    timeout: Duration,
+}
+
+impl fmt::Debug for ReqwestSnapshotTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReqwestSnapshotTransport")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl ReqwestSnapshotTransport {
+    /// Build a client with a bounded total timeout and no redirect following.
+    pub fn new(timeout: Duration) -> Result<Self, String> {
+        let timeout = timeout.clamp(Duration::from_millis(50), Duration::from_secs(120));
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| {
+                bounded_error(&format!("could not build snapshot HTTP client: {error}"))
+            })?;
+        Ok(Self { client, timeout })
+    }
+
+    /// Wrap an existing blocking client (tests/embedders); `timeout` bounds each request.
+    pub fn with_client(client: reqwest::blocking::Client, timeout: Duration) -> Self {
+        Self {
+            client,
+            timeout: timeout.clamp(Duration::from_millis(50), Duration::from_secs(120)),
+        }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl SnapshotHttpTransport for ReqwestSnapshotTransport {
+    fn post(&self, request: &SnapshotDeliveryRequest) -> Result<SnapshotDeliveryResponse, String> {
+        let mut builder = self
+            .client
+            .post(&request.url)
+            .timeout(self.timeout)
+            .body(request.body.clone());
+        for (name, value) in &request.headers {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+                .map_err(|error| {
+                    bounded_error(&format!("invalid delivery header name: {error}"))
+                })?;
+            let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|error| {
+                bounded_error(&format!("invalid delivery header value: {error}"))
+            })?;
+            builder = builder.header(header_name, header_value);
+        }
+        let response = builder.send().map_err(|error| {
+            let message = if error.is_timeout() {
+                "snapshot delivery request timed out".to_owned()
+            } else {
+                format!("snapshot delivery request failed: {error}")
+            };
+            bounded_error(&message)
+        })?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .ok()
+            .map(|text| text.chars().take(512).collect::<String>());
+        Ok(SnapshotDeliveryResponse { status, body })
+    }
+}
+
+/// Wire encoding for the streaming delivery bindings (SSE / WebSocket) that servers can expose
+/// for supervisor push events. Pure framing so transports stay injectable and testable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotStreamMode {
+    Sse,
+    WebSocket,
+}
+
+/// Encode one snapshot event as an SSE frame (`event: mcp.snapshot` + JSON `data`) or a
+/// WebSocket text frame (the same JSON payload).
+pub fn encode_snapshot_frame(mode: SnapshotStreamMode, event: &SnapshotEvent) -> String {
+    let payload = snapshot_delivery_payload(event);
+    match mode {
+        SnapshotStreamMode::Sse => format!("event: mcp.snapshot\ndata: {payload}\n\n"),
+        SnapshotStreamMode::WebSocket => payload.to_string(),
+    }
+}
+
+/// Forward hub events into a bounded broadcast channel of pre-encoded SSE/WebSocket frames.
+/// Typical server bindings await `receiver.recv()` from an SSE/WebSocket handler; dropping the
+/// returned subscription unregisters the forwarding callback.
+pub fn subscribe_snapshot_frames(
+    hub: &Arc<SnapshotHub>,
+    mode: SnapshotStreamMode,
+    capacity: usize,
+) -> (
+    tokio::sync::broadcast::Receiver<String>,
+    SnapshotSubscription,
+) {
+    let (sender, receiver) = tokio::sync::broadcast::channel(capacity.clamp(1, 1024));
+    let subscription = hub.subscribe(Arc::new(move |event| {
+        let _ = sender.send(encode_snapshot_frame(mode, event));
+    }));
+    (receiver, subscription)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotDeliveryOutcome {
     Delivered { attempts: usize, status: u16 },
@@ -684,5 +800,144 @@ mod tests {
         assert_eq!(hub.subscriber_count(), 0);
         hub.publish(event("srv", 2));
         assert_eq!(sink.count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn snapshot_stream_frames_encode_sse_and_websocket_frames() {
+        let hub = Arc::new(SnapshotHub::new());
+        let (mut receiver, subscription) =
+            subscribe_snapshot_frames(&hub, SnapshotStreamMode::Sse, 4);
+        assert_eq!(hub.subscriber_count(), 1);
+        hub.publish(event("srv", 2));
+        let frame = receiver.try_recv().unwrap();
+        assert!(frame.starts_with("event: mcp.snapshot\ndata: "), "{frame}");
+        assert!(frame.ends_with("\n\n"), "{frame:?}");
+        let payload: Value = serde_json::from_str(
+            frame
+                .trim_start_matches("event: mcp.snapshot\ndata: ")
+                .trim_end(),
+        )
+        .unwrap();
+        assert_eq!(payload["type"], "mcp.snapshot");
+        assert_eq!(payload["event"]["server"], "srv");
+        assert_eq!(payload["event"]["generation"], 2);
+
+        let frame = encode_snapshot_frame(SnapshotStreamMode::WebSocket, &event("srv", 3));
+        assert!(!frame.contains("event:"), "{frame}");
+        let payload: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(payload["type"], "mcp.snapshot");
+        assert_eq!(payload["event"]["generation"], 3);
+
+        drop(subscription);
+        assert_eq!(hub.subscriber_count(), 0);
+        hub.publish(event("srv", 4));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    fn find_header_end(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    #[test]
+    fn reqwest_transport_posts_headers_and_bounds_response_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let (header_end, body_start) = loop {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "client closed before sending the request");
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(header_end) = find_header_end(&buffer) {
+                    break (header_end, header_end + 4);
+                }
+            };
+            let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buffer.len() < body_start + content_length {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "client closed before sending the body");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let captured =
+                String::from_utf8_lossy(&buffer[..body_start + content_length]).into_owned();
+            let body = "x".repeat(600);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            captured
+        });
+
+        let transport = ReqwestSnapshotTransport::new(Duration::from_secs(5)).unwrap();
+        assert_eq!(transport.timeout(), Duration::from_secs(5));
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+        headers.insert("Authorization".to_owned(), "Bearer secret-token".to_owned());
+        let request = SnapshotDeliveryRequest {
+            url: format!("http://{address}/hook"),
+            headers,
+            body: "{\"ok\":true}".to_owned(),
+        };
+        let response = transport.post(&request).unwrap();
+        assert_eq!(response.status, 200);
+        // Response bodies are bounded to 512 chars.
+        assert_eq!(response.body.as_deref().map(str::len), Some(512));
+        let captured = server.join().unwrap();
+        assert!(captured.starts_with("POST /hook HTTP/1.1"), "{captured}");
+        let lower = captured.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: bearer secret-token"),
+            "{captured}"
+        );
+        assert!(captured.ends_with("{\"ok\":true}"), "{captured}");
+
+        // Invalid URLs/headers fail before any request without echoing header values.
+        let invalid = transport
+            .post(&SnapshotDeliveryRequest {
+                url: "not a url".to_owned(),
+                headers: BTreeMap::new(),
+                body: String::new(),
+            })
+            .unwrap_err();
+        assert!(!invalid.is_empty());
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert("X-Bad".to_owned(), "line\nbreak".to_owned());
+        let error = transport
+            .post(&SnapshotDeliveryRequest {
+                url: "https://hooks.example.test/mcp".to_owned(),
+                headers: bad_headers,
+                body: String::new(),
+            })
+            .unwrap_err();
+        assert!(error.contains("invalid delivery header value"), "{error}");
+        assert!(!error.contains("line"));
+        assert!(!error.contains('\n'));
+        assert_eq!(
+            ReqwestSnapshotTransport::new(Duration::ZERO)
+                .unwrap()
+                .timeout(),
+            Duration::from_millis(50)
+        );
+        assert!(format!("{transport:?}").contains("ReqwestSnapshotTransport"));
     }
 }

@@ -350,13 +350,58 @@ pub(super) fn xai_credentials(profile: Option<&Path>) -> (Option<String>, Option
     }
 }
 
+/// Adopt a token pair another process rotated into the same persisted xAI pool row without
+/// re-spending the single-use refresh token (`_sync_entry_from_pool_store` / `try_refresh_matching`
+/// adoption). Rejects empty, stale, dead/exhausted or expiring rows.
+fn peer_rotated_xai_pool_token(
+    profile: &Path,
+    previous: &hermes_providers::pool::Credential,
+    stale_token: &str,
+) -> Option<String> {
+    let env = |name: &str| hermes_config::credentials::secret(name);
+    let strategy = Strategy::for_profile(profile, "xai-oauth");
+    let pool = Pool::load_with_env(profile, "xai-oauth", strategy, &env).ok()?;
+    let row = pool.entries().iter().find(|entry| entry.id == previous.id);
+    if let Some(row) = row {
+        let token = row.runtime_key().trim();
+        if !token.is_empty()
+            && token != stale_token
+            && token != previous.access_token.trim()
+            && !matches!(row.last_status.as_deref(), Some("dead" | "exhausted"))
+            && !hermes_providers::oauth::is_expiring(row, hermes_providers::pool::now())
+        {
+            return Some(token.to_owned());
+        }
+    }
+    // Upstream's singleton-seeded `device_code` row may also adopt a peer rotation written to
+    // `providers.xai-oauth.tokens` before the peer's pool row update lands.
+    if previous.source == "device_code"
+        && let Ok(document) = hermes_providers::oauth::store::read_document(profile)
+        && let Some(state) = document
+            .get("providers")
+            .and_then(|providers| providers.get("xai-oauth"))
+        && let Some(candidate) = hermes_providers::oauth::xai::credential_from_state(state)
+    {
+        let token = candidate.runtime_key().trim();
+        if !token.is_empty()
+            && token != stale_token
+            && token != previous.access_token.trim()
+            && !hermes_providers::oauth::is_expiring(&candidate, hermes_providers::pool::now())
+        {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
 /// Force-refresh the xAI OAuth credential that issued `stale_token` after a 401, mirroring
 /// `resolve_xai_http_credentials(force_refresh=True, api_key_hint=stale)`:
 /// - find the pool row (or seeded singleton) whose runtime key matches the rejected bearer,
+/// - adopt a peer-rotated row without spending the refresh token,
 /// - refresh it once with the persisted cross-process auth lock (`refresh_credential_for_root`),
 /// - on success store the rotated row in the pool and return the new bearer,
-/// - on failure quarantine/bench that row and fall through to the next healthy pool entry
-///   (`try_refresh_matching` then `pool.select()`).
+/// - on failure adopt a peer rotation, else quarantine/bench that row and fall through to the
+///   next healthy pool entry (`try_refresh_matching` then `pool.select()`).
 ///
 /// `XAI_API_KEY` credentials never come through here (`Settings::xai_oauth` is false).
 pub(super) async fn refresh_xai_token(profile: &Path, stale_token: &str) -> Option<String> {
@@ -381,6 +426,9 @@ pub(super) async fn refresh_xai_token(profile: &Path, stale_token: &str) -> Opti
                 .cloned()
         });
     if let Some(previous) = target {
+        if let Some(peer) = peer_rotated_xai_pool_token(profile, &previous, stale) {
+            return Some(peer);
+        }
         return match hermes_providers::oauth::refresh_credential_for_root(Some(profile), &previous)
             .await
         {
@@ -395,6 +443,9 @@ pub(super) async fn refresh_xai_token(profile: &Path, stale_token: &str) -> Opti
                 Some(token)
             }
             Err(error) => {
+                if let Some(peer) = peer_rotated_xai_pool_token(profile, &previous, stale) {
+                    return Some(peer);
+                }
                 let failure = Failure {
                     status: Some(401),
                     reason: error.code.clone(),

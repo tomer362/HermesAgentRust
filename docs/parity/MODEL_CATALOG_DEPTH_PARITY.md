@@ -123,7 +123,9 @@ changed.
   provider-wide gauge). Late/older fetches cannot overwrite a fresher slot. The built-in
   `BuiltinUsageFetcher` resolves profile credentials read-only and parses Codex/Anthropic/
   OpenRouter payloads through an injectable blocking `UsageJsonSource`
-  (`HttpUsageJsonSource`: HTTPS/loopback HTTP only, no redirects, timeout).
+  (`HttpUsageJsonSource`: HTTPS/loopback HTTP only, no redirects, timeout). `UsageWarmer` can
+  attach a `HookUsageFetcher` plugin/profile fallback (built-ins keep precedence);
+  `has_account_usage` recognizes built-ins or registered plugin profiles.
 - Dashboard `/api/model/options` non-refresh reads trigger the background pricing prewarm and
   usage refresh (providers with account-usage support plus pooled per-account requests) through
   `DashboardState` warmers (production default wired in `GatewayState::from_environment`, tests
@@ -303,10 +305,11 @@ changed.
   auxiliary ladder helper (cached allowlist only on hot reads). See
   [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md).
 - Account usage windows are warmed in the background and persisted to the profile cache;
-  plugin `fetch_account_usage` hooks are wired on the `hermes usage` CLI fallback (see
-  [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md)) while background
-  picker warming remains bounded to the built-in fetchers. Codex/Anthropic 401 credential repair
-  retries on the interactive path remain unported; portal/Nous usage gauges are ported.
+  plugin `fetch_account_usage` hooks are wired on the `hermes usage` CLI fallback and as the
+  dashboard `UsageWarmer` fallback for providers without built-in fetchers (`HookUsageFetcher`,
+  see [`MODEL_PRICING_USAGE_DEPTH_PARITY.md`](MODEL_PRICING_USAGE_DEPTH_PARITY.md)); dashboard
+  Python plugin provider rows remain unported. Codex/Anthropic 401 credential repair retries on
+  the interactive path remain unported; portal/Nous usage gauges are ported.
 - Plugin auxiliary task discovery is bounded to `plugins.isolation: host` with enabled plugins
   (the external Python worker); `in_process` profiles do not execute Python registrations and
   keep the built-in slots. MoA interactive CLI `configure`, `save_traces`/trace runtime and

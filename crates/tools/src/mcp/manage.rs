@@ -588,6 +588,24 @@ pub struct ProbeFailure {
     pub initialized: bool,
 }
 
+/// Probe mode. `login_mode` mirrors upstream `interactive_login` / `request_authorization`:
+/// the probe is verifying an explicit sign-in, so an OAuth server that serves `initialize` and
+/// `tools/list` anonymously must not pass unless an OAuth token actually landed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeOptions {
+    pub login_mode: bool,
+}
+
+impl ProbeOptions {
+    pub fn normal() -> Self {
+        Self::default()
+    }
+
+    pub fn login() -> Self {
+        Self { login_mode: true }
+    }
+}
+
 /// Connect (with the config's timeout), list tools/resources/prompts, and disconnect.
 pub async fn probe_server_async(name: &str, config: &ServerConfig) -> Result<ProbeReport, String> {
     probe_server_detailed(name, config)
@@ -600,6 +618,35 @@ pub async fn probe_server_detailed(
     name: &str,
     config: &ServerConfig,
 ) -> Result<ProbeReport, ProbeFailure> {
+    probe_server_detailed_with_options(name, config, ProbeOptions::normal()).await
+}
+
+/// Probe with an explicit login-mode flag (see [`ProbeOptions`]).
+pub async fn probe_server_with_options(
+    name: &str,
+    config: &ServerConfig,
+    options: ProbeOptions,
+) -> Result<ProbeReport, ProbeFailure> {
+    probe_server_detailed_with_options(name, config, options).await
+}
+
+/// Like [`probe_server_detailed`] with an explicit login-mode flag.
+pub async fn probe_server_detailed_with_options(
+    name: &str,
+    config: &ServerConfig,
+    options: ProbeOptions,
+) -> Result<ProbeReport, ProbeFailure> {
+    if options.login_mode && config.is_oauth() {
+        let storage = TokenStorage::new(name, config.hermes_home.as_deref());
+        if !storage.has_cached_tokens() {
+            return Err(ProbeFailure {
+                message: format!(
+                    "MCP server '{name}': login-mode probe requires an OAuth token, but none is cached; run `hermes mcp login {name}`"
+                ),
+                initialized: false,
+            });
+        }
+    }
     let total = config.connect_timeout.saturating_mul(2) + Duration::from_secs(5);
     let name_owned = name.to_owned();
     let config_owned = config.clone();
@@ -684,6 +731,24 @@ pub async fn probe_configured_server_detailed(
     entry: &Value,
     connect_timeout: Option<f64>,
 ) -> Result<ProbeReport, ProbeFailure> {
+    probe_configured_server_with_options(
+        profile_root,
+        name,
+        entry,
+        connect_timeout,
+        ProbeOptions::normal(),
+    )
+    .await
+}
+
+/// Validate, resolve and live-probe one configured server with an explicit probe mode.
+pub async fn probe_configured_server_with_options(
+    profile_root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+    options: ProbeOptions,
+) -> Result<ProbeReport, ProbeFailure> {
     let issues = crate::mcp::security::validate_mcp_server_entry(name, entry);
     if !issues.is_empty() {
         return Err(ProbeFailure {
@@ -698,7 +763,7 @@ pub async fn probe_configured_server_detailed(
                 initialized: false,
             }
         })?;
-    probe_server_detailed(name, &config).await
+    probe_server_detailed_with_options(name, &config, options).await
 }
 
 /// Cached runtime status for all configured servers; never connects or probes.
