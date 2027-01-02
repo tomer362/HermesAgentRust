@@ -38,6 +38,7 @@ pub mod oauth;
 pub mod picker;
 pub mod pool;
 pub mod pricing;
+pub mod pricing_mirror;
 pub mod probes;
 pub mod profiles;
 pub mod prompt_cache;

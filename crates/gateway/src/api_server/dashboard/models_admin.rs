@@ -307,7 +307,7 @@ fn row_metadata_fields(
             && catalog::normalize_provider(provider) == "nous"
         {
             let (base_url, key) = live_provider_credentials(root, "nous");
-            live_pricing::peek_provider_usage_basis("nous", &base_url, &key, now)
+            live_pricing::peek_provider_usage_basis_for_profile(root, "nous", &base_url, &key, now)
         } else {
             None
         };
@@ -367,7 +367,7 @@ pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -
         if let Some(prewarmer) = state.dashboard.pricing_prewarmer() {
             let targets = live_pricing::prewarm_targets_for_profile(root);
             let profile_key = root.display().to_string();
-            let _ = prewarmer.prewarm_async(&profile_key, &targets, false);
+            let _ = prewarmer.prewarm_async_for_profile(root, &profile_key, &targets, false);
         }
         if let Some(warmer) = state.dashboard.usage_warmer() {
             let mut providers: Vec<String> = payload["providers"]
@@ -478,6 +478,9 @@ pub(super) async fn collect_live_pricing_for_dashboard(
     refresh: bool,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, pricing::PricingEntry>> {
     let _ = config;
+    if refresh {
+        live_pricing::clear_pricing_disk_mirror(root);
+    }
     let mut out = std::collections::BTreeMap::new();
     for entry in catalog::canonical_providers() {
         if !live_pricing::supports_live_pricing(entry.slug) {
@@ -493,9 +496,10 @@ pub(super) async fn collect_live_pricing_for_dashboard(
             continue;
         }
         let rows = if refresh {
-            live_pricing::provider_pricing(entry.slug, &base_url, &key, true, now).await
+            live_pricing::provider_pricing_for_profile(root, entry.slug, &base_url, &key, true, now)
+                .await
         } else {
-            live_pricing::peek_provider_pricing(entry.slug, &base_url, &key, now)
+            live_pricing::peek_provider_pricing_for_profile(root, entry.slug, &base_url, &key, now)
         };
         if !rows.is_empty() {
             out.insert(entry.slug.to_owned(), rows);

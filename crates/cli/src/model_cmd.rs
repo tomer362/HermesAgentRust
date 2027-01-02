@@ -486,13 +486,19 @@ pub(crate) async fn collect_live_pricing(
         if !authenticated && !loopback {
             continue;
         }
-        if !(refresh || loopback) {
-            continue;
-        }
-        let rows = hermes_providers::live_pricing::provider_pricing(
-            &canonical, &base_url, &key, refresh, now,
-        )
-        .await;
+        let rows = if refresh || loopback {
+            // Explicit refresh (or a loopback fixture) fetches and mirrors successful rows.
+            hermes_providers::live_pricing::provider_pricing_for_profile(
+                root, &canonical, &base_url, &key, refresh, now,
+            )
+            .await
+        } else {
+            // Normal opens read the process cache, then the cross-process disk mirror, with no
+            // network I/O.
+            hermes_providers::live_pricing::peek_provider_pricing_for_profile(
+                root, &canonical, &base_url, &key, now,
+            )
+        };
         if !rows.is_empty() {
             out.insert(slug.to_owned(), rows);
         }
@@ -676,6 +682,7 @@ pub async fn run_with_console(
         let _ = std::fs::remove_file(live_catalog::manifest_cache_path(root));
         let _ = models_dev::load_models_dev_from_config(root, &config_value, now, true);
         let _ = catalog_manifest::load_manifest_from_config(root, &config_value, now, true);
+        hermes_providers::live_pricing::clear_pricing_disk_mirror(root);
         if !options.json {
             console.line("  Cleared model picker cache.");
             console.line("Live model-catalog refresh: fetching provider catalogs.");
