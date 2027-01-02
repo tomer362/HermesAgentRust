@@ -13,6 +13,7 @@ pub mod auxiliary_client;
 pub mod auxiliary_recovery;
 pub mod auxiliary_structured_output;
 pub mod background;
+pub mod billing_usage;
 pub mod capabilities;
 pub mod catalog;
 mod catalog_data;

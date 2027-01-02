@@ -238,18 +238,84 @@ and the matching upstream tests. Existing web behavior, redaction and SSRF tests
   the stale refresh POST with `invalid_grant`, proving the retry adopts the peer bearer and the
   row is not marked dead/exhausted.
 
+### Depth slice 5: normalized billing usage and snapshot consumers
+
+- **Billing usage model** (`crates/providers/src/billing_usage.rs`): ports
+  `agent/billing_usage.py`'s dollar-denominated `UsageModel`/`UsageBar` from the normalized
+  `NousPortalAccountInfo` snapshot (`free`/`low`/`healthy`/`depleted` status classification,
+  exclusive `$5` low-balance threshold, plan/top-up bar math and clamp, non-finite degradation,
+  window-plan accounts falling back to `available: false`), `format_renews` (`Jul 1, 2026`),
+  grouped/2dp USD formatting and the TUI wire serializer (`usage_model_json`: display strings,
+  `pct_used`, `fill_fraction`, `has_topup`).
+- **Normalized credits snapshot builder** (`crates/providers/src/usage_windows/nous.rs`):
+  `build_nous_credits_snapshot_from_account` builds the `/usage` snapshot from a normalized Portal
+  account snapshot (window gauges, top-tier/pause/keep-going lines, top-up credits, formatted
+  renewal date, org-pinned top-up URL, `PickerUsage` plan chrome, classic subscription-cap gauge
+  and dollar details); the raw payload builder now normalizes through
+  `info_from_account_payload` (legacy `paid_service_access_info` / top-level org fields included).
+  `fetch_nous_credits_snapshot_from_profile` and `fetch_nous_portal_snapshot` resolve the Portal
+  account through `get_nous_portal_account_info_with` with injected `PortalAccountSeams`/
+  `PortalAccountOptions` (force-fresh account API for gauges), and CLI `hermes usage --provider
+  nous` now reads that normalized snapshot path instead of its own HTTP/parser copy.
+- **RPC billing/usage/subscription read routes** (`crates/rpc/src/billing_portal.rs`,
+  `crates/rpc/src/server.rs`): the default `BillingBackend` is now `ProfileBillingBackend`, which
+  fetches `/api/billing/state` and `/api/billing/subscription` through the injectable
+  `BillingPortal` seam (`HttpBillingPortal` resolves the stored Nous bearer/portal base with a
+  bounded blocking client, never refreshing tokens), parses decimal strings and role/card/cap/
+  auto-reload/tier/current-subscription shapes with upstream display formatting, and attaches
+  `usage` from the normalized account snapshot plus window-plan `plan_usage` from the snapshot
+  cache. `usage.bars` uses the normalized account snapshot cache (reusing fresh `account_api`
+  snapshots). Fail-open logged-out envelopes and the existing RPC action validation are preserved;
+  the test/embed seam remains `BillingBackend`.
+- **CLI status entitlement copy** (`crates/cli/src/status_probes.rs`, `status_cmd.rs`): the
+  no-network `--full` Nous state resolves a local normalized account snapshot from the cache or
+  a verified unexpired JWT claims snapshot and renders
+  `format_nous_portal_entitlement_message` guidance when the account is not tool-gateway
+  entitled (paid JWT accounts render no warning; opaque tokens keep the existing local state).
+- **Dashboard model options** (`crates/gateway/src/api_server/dashboard/models_admin.rs`): the
+  Nous provider row prefers `nous_picker_usage` (normalized snapshot cache, cache-only) for its
+  plan chrome before falling back to the legacy usage cache.
+- **xAI `manual:device_code` singleton adoption** (`crates/tools/src/web/managed.rs`): the 401
+  peer-rotation adoption also reads `providers.xai-oauth.tokens` for Rust's
+  `manual:device_code`-seeded xAI rows (previously only upstream `device_code`), without spending
+  the single-use refresh token or marking the row dead.
+
+## Tests (slice 5)
+
+- `crates/providers/src/billing_usage.rs`: status classification boundaries, plan/top-up bar math,
+  non-finite/logged-out/window-plan fail-open, renews formatting, USD formatting and wire JSON.
+- `crates/providers/src/usage_windows/nous.rs`: normalized account window/credit builders,
+  plan_usage chrome and top-up URL, logged-out/error `None`; existing raw payload tests preserved.
+- `crates/providers/tests/provider_usage_depth.rs`: normalized fetch surfaces Portal error payloads.
+- `crates/cli/tests/usage_account.rs`: existing loopback `hermes usage --provider nous` test now
+  runs through the normalized snapshot path.
+- `crates/cli/tests/status_cli.rs`: local JWT paid/unpaid Nous entitlement copy without network or
+  token leakage.
+- `crates/rpc/src/billing_portal.rs`: money parsing/formatting, billing/subscription payload
+  parsing (roles, keep-going bool gating, cards/payment methods/caps/auto-reload, tiers/current/
+  pending changes, paid-plan inference) and wire serialization.
+- `crates/rpc/tests/billing_profile_depth.rs`: injected Portal/account seams for `usage.bars`
+  cache reuse, `billing.state` usage + window `plan_usage`, `subscription.state`,
+  subscription/usage fail-open envelopes and auth-vs-outage state errors.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: dashboard Nous row plan chrome
+  from a pre-populated normalized account snapshot cache without a legacy usage cache entry.
+- `crates/tools/src/web/backend_tests.rs`: `xai_oauth_401_adopts_manual_device_code_singleton_rotation_without_marking_dead`.
+
 ## Remaining gaps
 
-- Dashboard/CLI billing, usage and status routes still format from their existing payload
-  builders; wiring every UI surface through the new normalized Portal snapshot cache is a
-  follow-up (the normalized snapshot and picker usage seam are in place).
+- Dashboard/CLI billing, usage and status surfaces are now partially wired to the normalized
+  Portal snapshot cache (CLI `usage`/`status`, RPC billing/usage/subscription read routes and
+  dashboard model-options plan chrome); remaining UI surfaces (dashboard `/api/portal` account
+  detail, interactive `/billing topup|upgrade` flows, RPC billing write actions and
+  `session.account_usage` provider/Nous lines) still use their existing builders or fail-open
+  envelopes.
 - Exa/Parallel are REST clients rather than lazy Python SDKs: the SDK-missing path is an injected
   error seam, and only one bounded transient retry is performed instead of the vendors' full SDK
   retry/timeout policy.
-- xAI OAuth adopts peer rotations persisted in its own pool row (and `device_code` singletons) and
-  falls back to the next healthy pool row on failed refresh; the generic `try_refresh_matching`
-  adopt-peer path for non-xAI pool providers, and singleton adoption for Rust's
-  `manual:device_code`-seeded xAI rows, remain outside this web slice.
+- xAI OAuth adopts peer rotations persisted in its own pool row and in the `providers.xai-oauth`
+  singleton for both `device_code` and `manual:device_code` rows, and falls back to the next
+  healthy pool row on failed refresh; the generic `try_refresh_matching` adopt-peer path for
+  non-xAI pool providers remains outside this web slice.
 - `WEB_TOOLS_DEBUG` still records call parameters verbatim (matching upstream) and the env
   snapshot is per-process first use rather than literally at module import.
 - Host-allowlisted media fetches (dashboard `/api/media/proxy`, Buzz attachments and shared

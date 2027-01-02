@@ -275,11 +275,18 @@ fn row_metadata_fields(
     }
     let usage = catalog_metadata::usage_summary(root, pool_provider, usage_cache, now);
     let plan_chrome = if catalog::normalize_provider(provider) == "nous" {
-        usage
-            .as_ref()
-            .and_then(|usage| usage.get("plan_usage"))
+        let snapshot_plan =
+            model_picker_usage::nous_picker_usage(root, false, true, (now * 1000.0).round() as i64)
+                .map(|usage| usage.to_payload());
+        snapshot_plan
+            .or_else(|| {
+                usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("plan_usage"))
+                    .cloned()
+            })
             .and_then(|plan_usage| {
-                model_picker_usage::decorate_plan_usage(plan_usage, models, &raw_pricing)
+                model_picker_usage::decorate_plan_usage(&plan_usage, models, &raw_pricing)
             })
     } else {
         None
@@ -292,6 +299,11 @@ fn row_metadata_fields(
             object.insert("plan_usage".to_owned(), chrome.plan_usage.clone());
         }
         row.insert("usage".to_owned(), usage);
+    } else if let Some(chrome) = &plan_chrome {
+        row.insert(
+            "usage".to_owned(),
+            json!({"provider": "nous", "plan_usage": chrome.plan_usage.clone()}),
+        );
     }
     if let Some(chrome) = &plan_chrome {
         row.insert("plan_usage".to_owned(), chrome.plan_usage.clone());

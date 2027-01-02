@@ -429,9 +429,15 @@ for the slice notes.
   envelopes and `{available:false, connectors:[]}` list. No credential/guest
   identity minting or live operation watcher is built in.
 - Billing/subscription/usage: fail-open envelopes and request validation match
-  upstream; the default `BillingBackend` answers logged-out/portal-unavailable
-  envelopes with no network I/O; all portal calls are delegated to the injected
-  backend.
+  upstream. The default `BillingBackend` (`crates/rpc/src/billing_portal.rs`
+  `ProfileBillingBackend`) reads `/api/billing/state` and `/api/billing/subscription`
+  through the injectable `BillingPortal` seam, serializes role/card/cap/auto-reload/
+  tier/current-subscription shapes, and attaches `usage` + window `plan_usage` from
+  the normalized Nous Portal account snapshot cache; `usage.bars` reads the same
+  normalized snapshot cache. Logged-out/failed reads keep the existing fail-open
+  envelopes. Billing write/action routes (`billing.charge`, `subscription.*` etc.)
+  still delegate to `BillingBackend::call` (default typed invalid-token envelope),
+  and `HttpBillingPortal` never refreshes tokens.
 - `cron.manage` delegates to the shared `cronjob_manage` tool store; canonical
   `cron.submit/status/cancel/recover` admit/observe records in the durable
   `gateway_admissions` ledger and `state_meta` request mapping. The in-process

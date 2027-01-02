@@ -38,12 +38,7 @@ pub trait BillingBackend: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct UnavailableBillingBackend;
-
-impl BillingBackend for UnavailableBillingBackend {}
-
-fn billing_error_envelope(error: &str, message: &str) -> Value {
+pub(crate) fn billing_error_envelope(error: &str, message: &str) -> Value {
     json!({
         "ok": false,
         "error": error,
@@ -61,7 +56,7 @@ fn invalid_request(message: &str) -> Value {
     json!({"ok": false, "error": "invalid_request", "message": message})
 }
 
-fn logged_out_state() -> Value {
+pub(crate) fn logged_out_state() -> Value {
     json!({
         "ok": true,
         "logged_in": false,

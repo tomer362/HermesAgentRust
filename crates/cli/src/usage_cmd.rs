@@ -763,76 +763,29 @@ fn from_provider_snapshot(snapshot: hermes_providers::usage_windows::UsageSnapsh
     }
 }
 
-fn nous_login_state(root: &Path) -> (Option<String>, Option<String>) {
-    let state = hermes_providers::oauth::store::load_provider_state(root, "nous");
-    let token = state.as_ref().and_then(|state| {
-        state
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                state
-                    .get("tokens")
-                    .and_then(|tokens| tokens.get("access_token"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_owned)
-            })
-    });
-    let portal = state
-        .as_ref()
-        .and_then(|state| state.get("portal_base_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/').to_owned());
-    (token, portal)
-}
-
 async fn fetch_nous(root: &Path) -> Result<Option<Snapshot>, Failure> {
-    let (state_token, stored_portal) = nous_login_state(root);
-    let token = state_token.or_else(|| {
-        pool_pick(root, "nous")
-            .ok()
-            .flatten()
-            .filter(|entry| entry.auth_type == pool::AUTH_TYPE_OAUTH)
-            .map(|entry| entry.access_token.trim().to_owned())
-            .filter(|token| !token.is_empty())
-    });
-    let Some(token) = token else {
-        return Ok(None);
-    };
-    let portal = credentials::secret("HERMES_PORTAL_BASE_URL")
-        .or_else(|| credentials::secret("NOUS_PORTAL_BASE_URL"))
-        .map(|url| url.trim().trim_end_matches('/').to_owned())
-        .filter(|url| !url.is_empty())
-        .or(stored_portal)
-        .unwrap_or_else(|| "https://portal.nousresearch.com".to_owned());
-    let headers = [
-        ("Authorization".to_owned(), format!("Bearer {token}")),
-        ("Accept".to_owned(), "application/json".to_owned()),
-    ];
-    let payload = get_json(
-        &client(8)?,
-        &format!("{portal}/api/oauth/account"),
-        &headers,
-    )
-    .await?;
-    if let Some(error) = payload
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-    {
-        return Err(Failure::Fetch(error.trim().to_owned()));
+    let profile = root.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let options = hermes_providers::nous_account::PortalAccountOptions {
+            force_fresh: true,
+            ..hermes_providers::nous_account::PortalAccountOptions::default()
+        };
+        let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+        hermes_providers::usage_windows::nous::fetch_nous_credits_snapshot_from_profile(
+            &profile,
+            &hermes_providers::nous_account::DefaultPortalAccountSeams,
+            &options,
+            true,
+            now,
+        )
+    })
+    .await
+    .map_err(|error| Failure::Fetch(error.to_string()))?;
+    match result {
+        Ok(Some(snapshot)) => Ok(Some(from_provider_snapshot(snapshot))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(Failure::Fetch(error)),
     }
-    let now = Utc::now().timestamp_millis() as f64 / 1000.0;
-    let snapshot =
-        hermes_providers::usage_windows::nous::build_nous_credits_snapshot(&payload, true, now)
-            .map(from_provider_snapshot);
-    Ok(snapshot)
 }
 
 async fn fetch_opencode_go(root: &Path, config: &ModelConfig) -> Result<Option<Snapshot>, Failure> {

@@ -571,6 +571,11 @@ pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
             kv("Nous Portal:", &report.nous_identity.rendered());
             kv("Managed tools:", &report.nous_managed_tools);
             kv("Tool Gateway:", &report.nous_gateway.rendered());
+            if let Some(message) = &report.nous_entitlement {
+                for line in message.lines() {
+                    println!("  {line}");
+                }
+            }
         }
 
         println!();

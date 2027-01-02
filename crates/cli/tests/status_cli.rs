@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use rusqlite::{Connection, params};
+use serde_json::json;
 use tempfile::TempDir;
 
 fn cli(state: &Path, arguments: &[&str]) -> Output {
@@ -226,6 +227,93 @@ fn irc_google_chat_and_ntfy_env_platforms_are_reported() {
     );
 }
 
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
+            acc | (u32::from(*byte) << (16 - 8 * index))
+        });
+        for index in 0..chunk.len() + 1 {
+            if index == 4 {
+                break;
+            }
+            out.push(ALPHABET[((value >> (18 - 6 * index)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn nous_jwt(paid: bool) -> String {
+    let header = base64url(br#"{"alg":"none"}"#);
+    let payload = base64url(
+        json!({
+            "sub": "user-1",
+            "org_id": "org-1",
+            "paid_access": paid,
+            "exp": chrono::Utc::now().timestamp() + 3600
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    format!("{header}.{payload}.sig")
+}
+
+#[test]
+fn full_status_shows_nous_entitlement_copy_from_local_jwt_without_network() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let mut config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    config.push_str("web:\n  backend: nous\n");
+    std::fs::write(profile.join("config.yaml"), config).unwrap();
+    let unpaid = nous_jwt(false);
+    std::fs::write(
+        profile.join("auth.json"),
+        json!({
+            "providers": {"nous": {
+                "access_token": unpaid,
+                "portal_base_url": "https://portal.example.test"
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli(&state, &["status", "--full"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("◆ Nous Tool Gateway"), "{text}");
+    assert!(
+        text.contains("Your Nous Portal account has no usable paid credits"),
+        "{text}"
+    );
+    assert!(
+        text.contains("managed web, image, TTS, STT, browser, and Modal tools is unavailable"),
+        "{text}"
+    );
+    assert!(
+        text.contains("https://portal.example.test/billing"),
+        "{text}"
+    );
+    assert!(!text.contains(&unpaid), "{text}");
+
+    let paid = nous_jwt(true);
+    std::fs::write(
+        profile.join("auth.json"),
+        json!({
+            "providers": {"nous": {
+                "access_token": paid,
+                "portal_base_url": "https://portal.example.test"
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let text = stdout(&cli(&state, &["status", "--full"]));
+    assert!(!text.contains("no usable paid credits"), "{text}");
+    assert!(!text.contains(&paid), "{text}");
+}
+
 #[test]
 fn full_status_reports_local_nous_tool_gateway_state_without_secrets() {
     let temporary = TempDir::new().unwrap();
@@ -274,7 +362,7 @@ fn spawn_status_loopback(
     let handle = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body) in replies {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,

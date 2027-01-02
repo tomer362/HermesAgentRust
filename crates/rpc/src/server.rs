@@ -417,7 +417,9 @@ impl RpcServer {
             connector_registry: Mutex::new(Arc::new(
                 crate::connectors_portal::PortalConnectorRegistry::new(),
             )),
-            billing_backend: Mutex::new(Arc::new(crate::billing::UnavailableBillingBackend)),
+            billing_backend: Mutex::new(Arc::new(
+                crate::billing_portal::ProfileBillingBackend::new(),
+            )),
             browser_state: Mutex::new(crate::browser::BrowserRuntimeState::default()),
             browser_controller: Mutex::new(None),
             profile_write_lock: Mutex::new(()),
@@ -1319,7 +1321,20 @@ impl RpcServer {
                     overridden
                 } else {
                     let backend = lock(&self.inner.billing_backend).clone();
-                    crate::billing::handle(&root, method, params, backend.as_ref())?
+                    let method_owned = method.to_owned();
+                    let params_owned = params.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::billing::handle(
+                            &root,
+                            &method_owned,
+                            &params_owned,
+                            backend.as_ref(),
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        RpcError::new(crate::protocol::INTERNAL_ERROR, error.to_string())
+                    })??
                 }
             }
             "rollback.list" => self.rollback_list(params).await?,

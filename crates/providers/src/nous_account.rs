@@ -545,11 +545,17 @@ pub fn info_from_account_payload(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let access = coerced_paid_service_access(payload.get("paid_service_access"));
-    let paid_access = access.as_ref().and_then(|access| match access.allowed {
-        Some(allowed) => Some(allowed),
-        None => access.paid_access,
-    });
+    let access = coerced_paid_service_access(payload.get("paid_service_access"))
+        .or_else(|| coerced_paid_service_access(payload.get("paid_service_access_info")));
+    let paid_access = payload
+        .get("paid_service_access")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            access.as_ref().and_then(|access| match access.allowed {
+                Some(allowed) => Some(allowed),
+                None => access.paid_access,
+            })
+        });
     let user_value = Value::Object(user);
     let org_value = Value::Object(organisation);
     NousPortalAccountInfo {
@@ -561,8 +567,8 @@ pub fn info_from_account_payload(
                 .as_ref()
                 .and_then(|access| access.organisation_id.clone())
         }),
-        org_slug: coerce_str(org_value.get("slug")),
-        org_name: coerce_str(org_value.get("name")),
+        org_slug: coerce_str(org_value.get("slug")).or_else(|| coerce_str(payload.get("org_slug"))),
+        org_name: coerce_str(org_value.get("name")).or_else(|| coerce_str(payload.get("org_name"))),
         client_id: coerce_str(state.get("client_id")),
         portal_base_url: portal_base_url.map(str::to_owned),
         inference_base_url: coerce_str(state.get("inference_base_url")),
