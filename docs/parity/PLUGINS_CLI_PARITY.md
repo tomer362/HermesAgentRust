@@ -184,6 +184,16 @@ capabilities/validate/idle-tasks/pack-show/pack-export behavior and the plugin h
   `in-process-python` feature is only the backend seam; default discovery-only `in_process`
   behavior is unchanged). `plugins.load_timeout_seconds: 0` and
   `plugins.hook_callback_timeout: 0` disable those deadlines; negative values keep defaults.
+- **Gateway platform events and prompt observers**: `Platform::attach_platform_event_handler`
+  (Telegram and Discord) and `GatewayRouter::handle_platform_event` (authorized dispatch into the
+  profile hook chain) are the seams for `gateway_platform_event`; `PromptHookObserver` on
+  `ApprovalRegistry`/`ClarifyRegistry` records `PromptOpened`/`PromptSettled` events and
+  `RuntimePromptHookObserver` queues both hook pairs off the prompt path in order.
+  `HookedApprovalPrompt`/`HookedClarifyPrompt` wrap CLI interactive and RPC/ACP prompt surfaces
+  when a `TurnHooks` chain is attached. Provider credential-pool bindings accept
+  `ErrorClassificationHook` (`Binding::with_error_classification_hook`,
+  `classify_failure_with_hook`) and `PluginHost` implements the trait over
+  `transform_api_error_classification`.
 - **Object providers / state / events / facades**: bidirectional worker protocol ops
   `provider_call`, `state_get`, `state_set`, `state_delete`, `state_keys`, `emit_event`,
   `set_config` and `llm_complete`; tests drive real Python plugins in a tempdir and assert
@@ -275,7 +285,15 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   `pre_tool_call` modify hook rewriting `fixture_echo` args via the shared runtime.
 - `crates/tools/tests/plugins_hooks_lifecycle.rs`: real external plugin host pre/post tool and
   `pre_llm_call` hooks across native `run_turn` (modify/block/context/order) plus shell hook
-  modify/block/context and allowlist gating.
+  modify/block/context and allowlist gating; `transform_api_error_classification` through
+  `PluginHost` into `hermes_providers::pool::classify_failure_with_hook`; `crates/providers/src/pool/tests.rs`
+  covers binding hook override/invalid-fallthrough; `crates/tools/src/prompt_hooks.rs` covers
+  human-input wrapper payloads/order/redaction; `crates/gateway/src/approval.rs` and `clarify.rs`
+  unit tests cover registry observer open/settle/timeout/cancel and coalesced prompt semantics;
+  `crates/gateway/src/prompt_hooks.rs` covers ordered redacted observer dispatch;
+  `crates/gateway/src/router/plugin_hooks_tests.rs` covers authorized `gateway_platform_event`
+  dispatch; `crates/gateway/src/discord/tests.rs` and `telegram/tests.rs` cover platform-event
+  normalization and adapter hook envelopes.
 - `crates/tools/tests/plugins_host.rs`: manifest `platforms` runtime gating, `default_platforms`
   toolset scoping and `attach_profile_plugins` skills/tools filtering.
 - `crates/gateway/src/router/plugin_hooks_tests.rs`,
@@ -388,8 +406,19 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Users/rachelbernadsky/tmp/HermesAgentRust/
   dynamic `register_locale`/`register_locale_dir` plus manifest-only locale packs merged into RPC
   i18n, PM plugin-package uninstall tracking on remove/update, Node sidecar refresh on
   `plugins update --yes-node`, validated PyPI/npm mirror forwarding and pip release-age policy.
-  Remaining hooks listed in `crates/tools/src/plugins/GAPS.md` (kanban, cron, gateway platform
-  events, human-input/session-prompt, room-member activity, native error-classification provider
-  dispatch), dashboard APIs, top-level plugin CLI clap projection, manifest runtime Python
-  dependency admission/kind routing/sandbox descriptor, uv workspace/generation PM depth and
-  gateway API per-turn host reload remain bounded gaps.
+  Depth slice 7 adds the remaining native hook fire-sites: `gateway_platform_event` through
+  `Platform::attach_platform_event_handler` / `GatewayRouter::attach_platform_event_hooks` with
+  Telegram edits/reactions and Discord edits/deletes/thread create+rename normalization (router
+  authorization, fail-closed, bounded author cache); `on_human_input_request`/`resolved` and
+  `on_session_prompt`/`settled` from gateway `ApprovalRegistry`/`ClarifyRegistry` observers
+  (injectable `PromptHookObserver`, ordered off-path `RuntimePromptHookObserver`,
+  `LazyProfileHookRuntime` in the API server state, shared `HookedApprovalPrompt` /
+  `HookedClarifyPrompt` wrappers for CLI interactive and RPC/ACP prompt surfaces) with
+  force-redacted prompt/params payloads; and `transform_api_error_classification` invoked before
+  the credential-pool classifier via `providers::pool::ErrorClassificationHook` /
+  `classify_failure_with_hook`, with `PluginHost` implementing the trait and CLI/gateway/RPC model
+  builders attaching the hook to pool-leased bindings.
+  Remaining gaps listed in `crates/tools/src/plugins/GAPS.md` (kanban task/worker/dispatch-tick
+  and room-member activity hooks, dashboard `/api/plugins/*` backend routes, top-level plugin CLI
+  clap projection, manifest runtime Python dependency admission/kind routing/sandbox descriptor,
+  uv workspace/generation PM depth and gateway API per-turn host reload) remain bounded gaps.

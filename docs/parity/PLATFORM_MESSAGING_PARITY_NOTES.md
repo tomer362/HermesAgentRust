@@ -815,8 +815,9 @@ tests.
 - ntfy: dedup TTL with fake clock, backoff/proxy config parsing and credential redaction.
 
 ## Remaining gaps
-- Telegram: inbound `edited_message`/`message_reaction` platform-event triggers are still not
-  dispatched to agent turns; DM topic creation/lane persistence and stale-topic binding pruning are
+- Telegram: inbound `edited_message`/`message_reaction` platform-event triggers are normalized
+  and dispatched through the authorized gateway `gateway_platform_event` hook boundary (observer
+  only, not agent turns); DM topic creation/lane persistence and stale-topic binding pruning are
   not ported; document inlining covers configured extensions only; live slash-confirm callbacks and
   pairing-store callback authorization remain as noted above; rich formatted messages
   (`sendRichMessage` / MarkdownV2 entity splitting) are not ported.

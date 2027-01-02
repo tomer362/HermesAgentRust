@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::platform::{Platform, SendErrorKind, SessionSource};
+use crate::prompt_hooks::{PromptHookObserver, PromptOpened, PromptSettled};
 
 /// Decorative suffix on the first choice, stripped before matching/answering.
 pub const RECOMMENDED_LABEL: &str = "(Recommended)";
@@ -221,6 +222,29 @@ impl Entry {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn resolve_with(&self, response: Option<String>) -> bool {
+        let mut state = self.lock();
+        if state.resolved {
+            return false;
+        }
+        state.response = response;
+        state.resolved = true;
+        true
+    }
+
+    fn params(&self) -> Value {
+        json!({
+            "event": "clarify.request",
+            "type": "clarify.request",
+            "request_id": self.clarify_id,
+            "prompt_id": self.clarify_id,
+            "session_key": self.session_key,
+            "question": self.question,
+            "choices": self.choices,
+            "multi_select": self.multi_select,
+        })
+    }
+
     fn snapshot(&self) -> PendingClarify {
         let state = self.lock();
         PendingClarify {
@@ -272,11 +296,50 @@ impl RegistryState {
 #[derive(Default)]
 pub struct ClarifyRegistry {
     state: Mutex<RegistryState>,
+    observer: Option<Arc<dyn PromptHookObserver>>,
 }
 
 impl ClarifyRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the prompt observer that fires `on_human_input_*` and `on_session_prompt*`.
+    #[must_use]
+    pub fn with_prompt_observer(mut self, observer: Arc<dyn PromptHookObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn notify_opened(&self, entry: &Entry) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        observer.opened(PromptOpened {
+            kind: "clarify",
+            prompt_id: entry.clarify_id.clone(),
+            session_id: String::new(),
+            session_key: entry.session_key.clone(),
+            platform: "gateway".to_owned(),
+            prompt: entry.question.clone(),
+            params: entry.params(),
+        });
+    }
+
+    fn notify_settled(&self, entry: &Entry, outcome: &'static str) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        observer.settled(PromptSettled {
+            kind: "clarify",
+            prompt_id: entry.clarify_id.clone(),
+            session_id: String::new(),
+            session_key: entry.session_key.clone(),
+            platform: "gateway".to_owned(),
+            prompt: entry.question.clone(),
+            outcome,
+            reason: "settled",
+        });
     }
 
     fn lock(&self) -> MutexGuard<'_, RegistryState> {
@@ -338,12 +401,16 @@ impl ClarifyRegistry {
             notify: Notify::new(),
         });
         let snapshot = entry.snapshot();
-        state.entries.insert(clarify_id.to_owned(), entry);
+        state
+            .entries
+            .insert(clarify_id.to_owned(), Arc::clone(&entry));
         state
             .session_index
             .entry(session_key.to_owned())
             .or_default()
             .push(clarify_id.to_owned());
+        drop(state);
+        self.notify_opened(&entry);
         snapshot
     }
 
@@ -423,14 +490,16 @@ impl ClarifyRegistry {
         let Some(entry) = self.lock().entries.get(clarify_id).cloned() else {
             return false;
         };
-        let mut state = entry.lock();
-        if state.resolved {
+        if !entry.resolve_with(Some(response.to_owned())) {
             return false;
         }
-        state.response = Some(response.to_owned());
-        state.resolved = true;
-        drop(state);
         wake(&entry);
+        let outcome = if response == CANCELLED {
+            "cancelled"
+        } else {
+            "submitted"
+        };
+        self.notify_settled(&entry, outcome);
         true
     }
 
@@ -490,18 +559,19 @@ impl ClarifyRegistry {
         let mut state = self.lock();
         let ids = state.session_index.remove(session_key).unwrap_or_default();
         let mut cancelled = 0;
+        let mut settled_entries = Vec::new();
         for id in ids {
-            if let Some(entry) = state.entries.remove(&id) {
-                let mut entry_state = entry.lock();
-                if entry_state.resolved {
-                    continue;
-                }
-                entry_state.response = Some(CANCELLED.to_owned());
-                entry_state.resolved = true;
-                drop(entry_state);
+            if let Some(entry) = state.entries.remove(&id)
+                && entry.resolve_with(Some(CANCELLED.to_owned()))
+            {
                 wake(&entry);
                 cancelled += 1;
+                settled_entries.push(entry);
             }
+        }
+        drop(state);
+        for entry in &settled_entries {
+            self.notify_settled(entry, "cancelled");
         }
         cancelled
     }
@@ -552,11 +622,8 @@ impl ClarifyRegistry {
                             return self.withdraw_for_cancel(&entry);
                         }
                         // Mark resolved with no response so adapters see a timeout, then retire.
-                        {
-                            let mut state = entry.lock();
-                            if !state.resolved {
-                                state.resolved = true;
-                            }
+                        if entry.resolve_with(None) {
+                            self.notify_settled(&entry, "timed_out");
                         }
                         return None;
                     }
@@ -584,14 +651,12 @@ impl ClarifyRegistry {
     }
 
     fn withdraw_for_cancel(&self, entry: &Arc<Entry>) -> Option<String> {
-        let mut state = entry.lock();
-        if state.resolved {
+        if !entry.resolve_with(Some(CANCELLED.to_owned())) {
+            let state = entry.lock();
             return Some(state.response.clone().unwrap_or_default());
         }
-        state.response = Some(CANCELLED.to_owned());
-        state.resolved = true;
-        drop(state);
         wake(entry);
+        self.notify_settled(entry, "cancelled");
         Some(CANCELLED.to_owned())
     }
 }
@@ -619,18 +684,9 @@ impl Drop for WaitCleanup<'_> {
         let Some(entry) = self.registry.lock().remove_locked(self.clarify_id) else {
             return;
         };
-        let cancelled = {
-            let mut state = entry.lock();
-            if state.resolved {
-                false
-            } else {
-                state.response = Some(CANCELLED.to_owned());
-                state.resolved = true;
-                true
-            }
-        };
-        if cancelled {
+        if entry.resolve_with(Some(CANCELLED.to_owned())) {
             wake(&entry);
+            self.registry.notify_settled(&entry, "cancelled");
         }
     }
 }
@@ -1585,5 +1641,70 @@ mod tests {
         assert_eq!(reply.outcome, "undelivered");
         assert_eq!(reply.notice.as_deref(), Some(UNDELIVERED_DECLINED));
         assert!(!registry.has_pending("refused"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_observer_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        opened: StdMutex<Vec<PromptOpened>>,
+        settled: StdMutex<Vec<PromptSettled>>,
+    }
+
+    impl PromptHookObserver for RecordingObserver {
+        fn opened(&self, event: PromptOpened) {
+            self.opened.lock().unwrap().push(event);
+        }
+        fn settled(&self, event: PromptSettled) {
+            self.settled.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn clarify_registry_reports_open_resolve_timeout_and_cancel() {
+        let observer = Arc::new(RecordingObserver::default());
+        let registry = ClarifyRegistry::new().with_prompt_observer(Arc::clone(&observer) as _);
+        registry.register(
+            "cl_1",
+            "agent:main:telegram:dm:1",
+            "Pick one",
+            Some(vec!["A".to_owned(), "B".to_owned()]),
+            false,
+            Some(ClarifyAuthority::default()),
+        );
+        {
+            let opened = observer.opened.lock().unwrap();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].kind, "clarify");
+            assert_eq!(opened[0].prompt_id, "cl_1");
+            assert_eq!(opened[0].prompt, "Pick one");
+            assert_eq!(opened[0].params["event"], "clarify.request");
+            assert_eq!(opened[0].params["question"], "Pick one");
+        }
+        assert!(registry.resolve_gateway_clarify("cl_1", "A"));
+        assert!(!registry.resolve_gateway_clarify("cl_1", "late"));
+        {
+            let settled = observer.settled.lock().unwrap();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].outcome, "submitted");
+            assert_eq!(settled[0].reason, "settled");
+        }
+        registry.register(
+            "cl_2",
+            "sk",
+            "Second?",
+            None,
+            false,
+            Some(ClarifyAuthority::default()),
+        );
+        assert_eq!(registry.clear_session("sk"), 1);
+        let settled = observer.settled.lock().unwrap();
+        assert_eq!(settled.len(), 2);
+        assert_eq!(settled[1].prompt_id, "cl_2");
+        assert_eq!(settled[1].outcome, "cancelled");
     }
 }

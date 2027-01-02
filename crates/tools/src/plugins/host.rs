@@ -61,6 +61,13 @@ use super::worker::{
     worker_request_optional,
 };
 
+#[async_trait]
+impl hermes_providers::pool::ErrorClassificationHook for PluginHost {
+    async fn classify(&self, payload: Value) -> Option<Value> {
+        self.transform_api_error_classification(payload).await
+    }
+}
+
 /// Maximum model-facing plugin tool result size (chars), matching MCP's hard cap.
 pub const MAX_PLUGIN_TOOL_RESULT_CHARS: usize = 2_000_000;
 const MAX_DESCRIPTION_CHARS: usize = 8_000;

@@ -51,6 +51,7 @@ use crate::inbound_context;
 use crate::messaging::outbound;
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
+use crate::prompt_hooks::{PromptHookObserver, RuntimePromptHookObserver};
 use crate::routes::{ModelOverride, RouteIndex};
 use crate::session_key::build_session_key;
 use crate::settings::{BusyMode, DmBehavior, GatewaySettings};
@@ -142,6 +143,17 @@ pub trait TurnRunner: Send + Sync {
 }
 
 pub type SharedEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Adapts a router [`TurnRunner`]'s hook entry point into the shared [`hermes_runtime::TurnHooks`]
+/// chain used by the gateway prompt observers.
+struct RunnerTurnHooks(Arc<dyn TurnRunner>);
+
+#[async_trait]
+impl hermes_runtime::TurnHooks for RunnerTurnHooks {
+    async fn invoke_hook(&self, name: &str, payload: serde_json::Value) -> Vec<serde_json::Value> {
+        self.0.invoke_hook(name, payload).await
+    }
+}
 
 struct Route {
     platform: Arc<dyn Platform>,
@@ -313,9 +325,15 @@ impl GatewayRouter {
         let profile_root = routes.profile_root();
         let lifecycle = Arc::new(LifecycleTracker::new(&profile_root));
         let bot_loop = BotLoopGuard::new(settings.bot_loop_guard.clone());
-        let approvals = Arc::new(ApprovalRegistry::with_queue(Arc::new(
-            hermes_sqlite::SqliteApprovalQueue::open(&profile_root),
-        )));
+        let prompt_observer: Arc<dyn PromptHookObserver> = Arc::new(
+            RuntimePromptHookObserver::new(Arc::new(RunnerTurnHooks(Arc::clone(&runner)))),
+        );
+        let approvals = Arc::new(
+            ApprovalRegistry::with_queue(Arc::new(hermes_sqlite::SqliteApprovalQueue::open(
+                &profile_root,
+            )))
+            .with_prompt_observer(Arc::clone(&prompt_observer)),
+        );
         Self {
             platforms: HashMap::new(),
             settings,
@@ -326,7 +344,7 @@ impl GatewayRouter {
             runner,
             env,
             sessions: Mutex::default(),
-            clarify: Arc::new(ClarifyRegistry::new()),
+            clarify: Arc::new(ClarifyRegistry::new().with_prompt_observer(prompt_observer)),
             approvals,
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -351,6 +369,51 @@ impl GatewayRouter {
         platform.attach_approval_registry(Arc::clone(&self.approvals));
         self.platforms
             .insert(platform.id(), Route { platform, authz });
+    }
+
+    /// Attach the gateway platform-boundary observer (`gateway_platform_event`) to every served
+    /// adapter. Normalized envelopes are re-authorized through the router's profile auth chain
+    /// before the hook chain runs.
+    pub fn attach_platform_event_hooks(self: &Arc<Self>) {
+        for route in self.platforms.values() {
+            let router = Arc::clone(self);
+            route
+                .platform
+                .attach_platform_event_handler(Arc::new(move |event, source| {
+                    let router = Arc::clone(&router);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            router.handle_platform_event(event, source).await;
+                        });
+                    }
+                }));
+        }
+    }
+
+    /// Authorize and dispatch one normalized platform-boundary event
+    /// (`{platform, event_type, payload}`) to the profile's hook chain. Returns whether the
+    /// source was authorized (the hook results are observer-only).
+    pub async fn handle_platform_event(
+        &self,
+        event: serde_json::Value,
+        source: SessionSource,
+    ) -> bool {
+        let Some(route) = self.platforms.get(&source.platform) else {
+            return false;
+        };
+        if !is_authorized_with_config(
+            &source,
+            &route.authz,
+            self.pairing.as_ref(),
+            &|name| (self.env)(name),
+            self.settings.platform(source.platform.as_str()),
+        ) {
+            return false;
+        }
+        self.runner
+            .invoke_hook("gateway_platform_event", event)
+            .await;
+        true
     }
 
     /// Shared gateway clarify queue (for tests and host surfaces).

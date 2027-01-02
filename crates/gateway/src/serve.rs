@@ -379,6 +379,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         router.add_platform(platform, authz);
     }
     let router = Arc::new(router);
+    router.attach_platform_event_hooks();
     {
         let root = profile_root.clone();
         let platforms = directory_platforms;

@@ -47,6 +47,7 @@ pub mod platform;
 pub mod platform_lock;
 pub mod platform_support;
 pub mod profile_routing;
+pub mod prompt_hooks;
 pub mod proxy;
 pub mod raft;
 pub mod registry;

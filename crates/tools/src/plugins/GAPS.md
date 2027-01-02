@@ -347,8 +347,8 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   override `model`/`language`/`prompt` field-by-field in registration order (last writer wins;
   `file_path` read-only, unknown/non-string fields ignored, empty language/prompt clear the
   override). The `transform_api_error_classification` payload builder and run-all-then-pick-first
-  result sanitizer/`PluginHost::transform_api_error_classification` helper are implemented; the
-  provider credential-pool classifier call site still needs to invoke the hook.
+  result sanitizer/`PluginHost::transform_api_error_classification` helper are implemented; slice 7
+  wires the provider credential-pool classifier (and its model clients) to invoke the hook.
 - **Child-spawn session env injection** (`TurnHooks::resolve_session_env`/`session_env_names`,
   `terminal.rs`, `execute_code.rs`, `exec` crate): the shared hook chain resolves
   `ctx.register_session_env` values at spawn time for terminal foreground/background commands
@@ -382,6 +382,42 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `HERMES_PM_RELEASE_AGE_DAYS` (1..=3650; 0 disables) adds pip
   `--uploaded-prior-to=<now - days>` to resolution commands (deterministic clock seam on
   `PmOptions`).
+
+### Host/hook depth slice 7
+
+- **Gateway platform-boundary events** (`crates/gateway/src/platform.rs`, `router.rs`, `telegram.rs`,
+  `discord.rs`, `serve.rs`): `Platform::attach_platform_event_handler` and
+  `GatewayRouter::attach_platform_event_hooks` attach every served adapter's normalized
+  `{platform, event_type, payload}` observer to `gateway_platform_event`; the router re-authorizes
+  the extractor-supplied `SessionSource` through the profile auth chain before invoking the hook
+  chain (fail-closed, observer-only). Telegram `edited_message`/`message_reaction` envelopes reach
+  the generic hook boundary alongside the existing typed handler; Discord now normalizes
+  `message_edited`, `message_deleted` (bounded author cache; uncached deletions and bot/automated
+  events drop), `thread_created` and `thread_renamed` (rename-only, owner-authorized) from gateway
+  dispatch events. `handle_platform_event` exposes a direct async seam for hosts/tests.
+- **Prompt/human-input observers** (`gateway/src/prompt_hooks.rs`, `tools/src/prompt_hooks.rs`,
+  `approval.rs`, `clarify.rs`, `router.rs`, `api_server/`): `ApprovalRegistry` and
+  `ClarifyRegistry` accept an injectable `PromptHookObserver` and fire
+  `on_human_input_request`/`on_human_input_resolved` and
+  `on_session_prompt`/`on_session_prompt_settled` exactly once per opened prompt (coalesced
+  followers share the leader prompt; resolve/deny/timeout/withdraw/clear/dropped-waiter paths all
+  settle once, with `prompt_id`/`request_id` matching). Payload builders force-redact every string
+  in `prompt` and `params` with the approval redactor and never include answers.
+  `RuntimePromptHookObserver` queues both hook pairs in order on one background worker;
+  `LazyProfileHookRuntime` lazily loads the shared profile plugin/shell-hook chain for the API
+  server state. Router/API-server registries carry the observer automatically; CLI interactive and
+  RPC/ACP prompt adapters (`StdinPrompt`, `StdinClarifyPrompt`, `ClientApprovalPrompt`,
+  `ClientClarifyPrompt`, MCP prompt surfaces) are wrapped by `HookedApprovalPrompt` /
+  `HookedClarifyPrompt` using `Tools::turn_hook_handle` when a hook chain is attached.
+- **Provider error-classification hook** (`providers/src/pool/{classifier,binding}.rs`,
+  `providers/src/model.rs`, `tools/src/plugins/host.rs`): `ErrorClassificationHook` and
+  `classify_failure_with_hook` run `transform_api_error_classification` before the built-in
+  credential-pool classifier (payload from
+  `hermes_runtime::native_hooks::build_error_classification_payload`, result sanitized through
+  `error_classification_override`); a valid first override sets the pool `Failure` reason/hints and
+  an invalid result falls through to the built-in verdict. `Binding` carries the optional hook in
+  `recover`/`recover_error`; `PluginHost` implements the trait; CLI one-shot/interactive, gateway
+  API turn and RPC model builders attach the loaded host's hook to their pool-leased `ChatModel`.
 
 ## Port-specific policy extensions
 
@@ -452,6 +488,7 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   (bounded by `agent.max_verify_nudges` and changed paths). CLI/gateway/RPC/ACP turns load
   `ProfileHookRuntime` (plugin host + shell hooks) into their model routes. Gateway messaging
   lifecycle hooks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_command`,
+  `gateway_platform_event`, `on_human_input_request`/`resolved`, `on_session_prompt`/`settled`,
   `on_session_reset`/`on_session_finalize`, `agent_loop_stopped`), RPC lifecycle hooks
   (`on_session_open`, `pre_command`, `on_session_finalize`, `on_session_delete`,
   `agent_loop_stopped`) and ACP lifecycle hooks (`on_session_open` on
@@ -460,19 +497,19 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   native turn loop/dispatcher, and `pre_auxiliary_call`/`post_auxiliary_call` reach the hook chain
   through the auxiliary observer bridge in CLI interactive and RPC clients. Streaming hooks
   (`on_stream_start`/`on_stream_delta`/`on_stream_end`/`on_interim_message`), `subagent_start`/
-  `subagent_stop` and `pre_transcription` are wired to native call sites (slice 6), and
-  `transform_api_error_classification` has payload/selection helpers and a `PluginHost` method
-  but is not yet invoked from the provider credential-pool classifier. Remaining hooks such as
-  gateway platform-event (`gateway_platform_event`), approval transport/human-input/session-prompt
-  variants, kanban task/worker/dispatch-tick events, cron events, `on_room_member_activity` and
-  API error-classification native provider dispatch are not wired to native call sites (host
-  dispatch can be called directly), and API-request hooks cover native turn attempts rather than auxiliary calls
-  (which use `pre/post_auxiliary_call`). Gateway API server turns load the runtime per turn while
-  the messaging runner shares one lazily; shell hooks re-sync config/allowlist on a 30-second
-  cadence and `--accept-hooks` consent is persisted to the allowlist (the gateway itself has no
-  periodic housekeeping loop calling `invoke`, so sync happens lazily on the next hook
-  invocation). Desktop is covered through the RPC `ProfileBackend` seam; there is no standalone
-  desktop shell host.
+  `subagent_stop` and `pre_transcription` are wired to native call sites (slice 6),
+  `transform_api_error_classification` is invoked by the provider credential-pool classifier with
+  the loaded host hook attached to CLI/gateway/RPC model clients, and gateway prompt registries
+  fire the human-input/session-prompt observer pairs with shared CLI/RPC prompt wrappers (slice
+  7). Remaining hooks such as kanban task/worker/dispatch-tick events, cron-adjacent observers
+  and `on_room_member_activity` are not wired to native call sites (host dispatch can be called
+  directly), and API-request hooks cover native turn attempts rather than auxiliary calls (which
+  use `pre/post_auxiliary_call`). Gateway API server turns still load the runtime per turn while
+  the messaging runner shares one lazily (prompt observers use a lazy profile runtime in the API
+  server state); shell hooks re-sync config/allowlist on a 30-second cadence and
+  `--accept-hooks` consent is persisted to the allowlist (the gateway itself has no periodic
+  housekeeping loop calling `invoke`, so sync happens lazily on the next hook invocation). Desktop
+  is covered through the RPC `ProfileBackend` seam; there is no standalone desktop shell host.
 - **Python dependency installation/admission and package manager** (`pm/*`): the bounded native
   subset (declaration admission, plan/install/update/remove/list/admit/verify over
   `<profile>/pm/venv`, profile-local state + `lock.json` requirement hashes, offline/confirmation/

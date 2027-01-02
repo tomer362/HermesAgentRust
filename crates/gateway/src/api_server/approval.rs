@@ -51,8 +51,13 @@ fn event_choices(allow_session: bool, allow_permanent: bool) -> Vec<&'static str
 
 #[async_trait]
 impl ApprovalPrompt for SsePrompt {
-    async fn ask(&self, _session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
-        let Some(request_id) = self.registry.begin_run_request(&self.run_id, request, None) else {
+    async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
+        let Some(request_id) = self.registry.begin_run_request_with_session(
+            &self.run_id,
+            session.as_str(),
+            request,
+            None,
+        ) else {
             return PromptChoice::Unavailable;
         };
         let (allow_session, allow_permanent, rule) = match request.scope {

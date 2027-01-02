@@ -3,12 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
-use super::classifier::{classify_failure, should_rotate_reason};
+use std::sync::Arc;
+
+use super::classifier::{
+    ErrorClassificationHook, classify_failure_with_hook, should_rotate_reason,
+};
 use super::{Credential, FAILURE_REASON_AUTH, Failure, Pool, STATUS_DEAD, Strategy, now};
 use crate::oauth;
 
 /// The pool a model client draws its key from.
-#[derive(Debug)]
 pub struct Binding {
     root: PathBuf,
     provider: String,
@@ -16,6 +19,23 @@ pub struct Binding {
     current: Credential,
     /// Whether `current` came from a pool row (as opposed to a stored OAuth singleton fallback).
     from_pool: bool,
+    /// Optional plugin hook invoked before the built-in error classifier.
+    error_classification_hook: Option<Arc<dyn ErrorClassificationHook>>,
+}
+
+impl std::fmt::Debug for Binding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Binding")
+            .field("provider", &self.provider)
+            .field("strategy", &self.strategy)
+            .field("from_pool", &self.from_pool)
+            .field(
+                "has_error_classification_hook",
+                &self.error_classification_hook.is_some(),
+            )
+            .finish()
+    }
 }
 
 enum StoreSync {
@@ -43,6 +63,7 @@ impl Binding {
             strategy,
             current,
             from_pool: true,
+            error_classification_hook: None,
         }))
     }
 
@@ -64,7 +85,27 @@ impl Binding {
             strategy: Strategy::for_profile(profile_root, provider),
             current,
             from_pool: false,
+            error_classification_hook: None,
         }))
+    }
+
+    /// Attach the optional `transform_api_error_classification` plugin hook consulted before the
+    /// built-in credential-pool classifier.
+    #[must_use]
+    pub fn with_error_classification_hook(
+        mut self,
+        hook: Option<Arc<dyn ErrorClassificationHook>>,
+    ) -> Self {
+        self.error_classification_hook = hook;
+        self
+    }
+
+    /// Attach or clear the error-classification hook on a live binding.
+    pub fn set_error_classification_hook(
+        &mut self,
+        hook: Option<Arc<dyn ErrorClassificationHook>>,
+    ) {
+        self.error_classification_hook = hook;
     }
 
     pub fn provider(&self) -> &str {
@@ -263,7 +304,8 @@ impl Binding {
             .map(String::as_str)
             .filter(|secret| !secret.trim().is_empty())
             .collect();
-        let failure = classify_failure(
+        let failure = classify_failure_with_hook(
+            self.error_classification_hook.as_deref(),
             Some(status),
             message,
             &[],
@@ -271,7 +313,8 @@ impl Binding {
             None,
             now(),
             &secrets,
-        );
+        )
+        .await;
         self.recover_failure(&failure, refreshed).await
     }
 
@@ -296,7 +339,8 @@ impl Binding {
             .map(String::as_str)
             .filter(|secret| !secret.trim().is_empty())
             .collect();
-        let failure = classify_failure(
+        let failure = classify_failure_with_hook(
+            self.error_classification_hook.as_deref(),
             Some(status),
             body.unwrap_or(message),
             headers,
@@ -304,7 +348,8 @@ impl Binding {
             model,
             now(),
             &secret_refs,
-        );
+        )
+        .await;
         let failure = if failure.message.is_none() && !message.trim().is_empty() {
             Failure {
                 message: Some(super::redact_error_text(message, &secret_refs)),

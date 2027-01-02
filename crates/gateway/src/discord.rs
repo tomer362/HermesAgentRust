@@ -583,6 +583,8 @@ pub struct DiscordPlatform {
     pending_confirm: Mutex<HashMap<String, (String, String)>>,
     pending_clarify: Mutex<HashMap<String, String>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
+    platform_event_hook: Mutex<Option<crate::platform::PlatformEventHook>>,
+    message_authors: MessageAuthorCache,
     approval_sessions: Mutex<HashMap<String, String>>,
     model_picker_state: Mutex<HashMap<String, model_picker::ModelPickerState>>,
     model_warning: Mutex<Option<ModelWarningCallback>>,
@@ -595,6 +597,15 @@ pub struct DiscordPlatform {
     lock_dir: Option<PathBuf>,
     transcode_tools: Option<media::TranscodeTools>,
 }
+
+#[derive(Clone, Debug)]
+struct CachedMessageAuthor {
+    id: String,
+    name: Option<String>,
+}
+
+type MessageAuthorKey = (String, String);
+type MessageAuthorCache = Mutex<HashMap<MessageAuthorKey, CachedMessageAuthor>>;
 
 #[derive(Clone, Debug)]
 struct DiscordApprovalCard {
@@ -689,6 +700,22 @@ fn id_text(value: Option<&Value>) -> Option<String> {
         Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
         _ => None,
     }
+}
+
+fn event_text(value: Option<&Value>, limit: usize) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(|text| text.chars().take(limit).collect())
+}
+
+fn discord_author_name(author: &Value) -> Option<String> {
+    author
+        .get("global_name")
+        .or_else(|| author.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(256).collect())
 }
 
 fn is_automated(message: &Value) -> bool {
@@ -1134,6 +1161,8 @@ impl DiscordPlatform {
             pending_confirm: Mutex::default(),
             pending_clarify: Mutex::default(),
             clarify_registry: Mutex::default(),
+            platform_event_hook: Mutex::default(),
+            message_authors: Mutex::default(),
             approval_sessions: Mutex::default(),
             model_picker_state: Mutex::default(),
             model_warning: Mutex::default(),
@@ -3930,6 +3959,7 @@ impl DiscordPlatform {
                                         }
                                         "MESSAGE_CREATE" => {
                                             health.last_dispatch = Some(std::time::Instant::now());
+                                            self.remember_message_author(data);
                                             if let Some(mut event) = self.event_from_payload(data) {
                                                 self.maybe_live_history_backfill(data, &mut event).await;
                                                 self.maybe_auto_thread(data, &mut event).await;
@@ -3938,6 +3968,12 @@ impl DiscordPlatform {
                                                     return ConnectionOutcome::Shutdown;
                                                 }
                                             }
+                                        }
+                                        "MESSAGE_UPDATE" => {
+                                            self.emit_message_edited_event(data);
+                                        }
+                                        "MESSAGE_DELETE" => {
+                                            self.emit_message_deleted_event(data);
                                         }
                                         "INTERACTION_CREATE" => {
                                             if !self.handle_interaction(data, inbound).await {
@@ -3948,8 +3984,14 @@ impl DiscordPlatform {
                                         "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
                                             self.cache_channel(data, None, None);
                                         }
-                                        "THREAD_CREATE" | "THREAD_UPDATE" => {
+                                        "THREAD_CREATE" => {
                                             self.cache_channel(data, None, None);
+                                            self.emit_thread_created_event(data);
+                                        }
+                                        "THREAD_UPDATE" => {
+                                            let previous_name = self.cached_channel_name(data);
+                                            self.cache_channel(data, None, None);
+                                            self.emit_thread_renamed_event(data, previous_name);
                                         }
                                         _ => {}
                                     }
@@ -4006,10 +4048,269 @@ where
         .map_err(|error| format!("gateway send failed: {}", redact(&error.to_string(), token)))
 }
 
+impl DiscordPlatform {
+    /// Register the gateway platform-boundary hook (`gateway_platform_event`) directly.
+    #[must_use]
+    pub fn with_platform_event_handler(
+        self,
+        handler: impl Fn(Value, SessionSource) + Send + Sync + 'static,
+    ) -> Self {
+        *self
+            .platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::new(handler));
+        self
+    }
+
+    fn has_platform_event_hook(&self) -> bool {
+        self.platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn cached_channel_name(&self, channel: &Value) -> Option<String> {
+        let id = id_text(channel.get("id"))?;
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .and_then(|info| info.name.clone())
+    }
+
+    fn event_channel_is_thread(&self, channel_id: &str) -> bool {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .is_some_and(|info| info.is_thread)
+    }
+
+    fn remember_message_author(&self, message: &Value) {
+        if !self.has_platform_event_hook() || is_automated(message) {
+            return;
+        }
+        let (Some(channel_id), Some(message_id), Some(author)) = (
+            id_text(message.get("channel_id")),
+            id_text(message.get("id")),
+            message.get("author"),
+        ) else {
+            return;
+        };
+        let Some(author_id) = id_text(author.get("id")) else {
+            return;
+        };
+        let mut cache = self
+            .message_authors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(
+            (channel_id, message_id),
+            CachedMessageAuthor {
+                id: author_id,
+                name: discord_author_name(author),
+            },
+        );
+    }
+
+    fn discord_source(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        user_id: &str,
+        user_name: Option<String>,
+        message_id: Option<&str>,
+    ) -> SessionSource {
+        let mut source = SessionSource::new(PlatformId::new("discord"), chat_id);
+        source.chat_type = if thread_id.is_some() {
+            ChatType::Thread
+        } else {
+            ChatType::Group
+        };
+        source.thread_id = thread_id.map(str::to_owned);
+        source.user_id = Some(user_id.to_owned());
+        source.user_name = user_name;
+        source.message_id = message_id.map(str::to_owned);
+        source
+    }
+
+    fn emit_discord_event(&self, event_type: &str, payload: Value, source: SessionSource) {
+        let hook = self
+            .platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let envelope = json!({
+            "platform": "discord",
+            "event_type": event_type,
+            "payload": payload,
+        });
+        hook(envelope, source);
+    }
+
+    fn message_event_parts(&self, message: &Value, extra: Value) -> Option<(Value, SessionSource)> {
+        if !self.has_platform_event_hook() || is_automated(message) {
+            return None;
+        }
+        let channel_id = id_text(message.get("channel_id"))?;
+        let message_id = id_text(message.get("id"))?;
+        let author = message.get("author")?;
+        let author_id = id_text(author.get("id"))?;
+        if self
+            .bot()
+            .is_some_and(|bot| !bot.id.is_empty() && bot.id == author_id)
+        {
+            return None;
+        }
+        let thread_id = self
+            .event_channel_is_thread(&channel_id)
+            .then(|| channel_id.clone());
+        let mut payload = json!({
+            "chat_id": channel_id,
+            "message_id": message_id,
+            "thread_id": thread_id,
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                payload[key] = value.clone();
+            }
+        }
+        let source = self.discord_source(
+            &channel_id,
+            thread_id.as_deref(),
+            &author_id,
+            discord_author_name(author),
+            Some(&message_id),
+        );
+        Some((payload, source))
+    }
+
+    fn emit_message_edited_event(&self, message: &Value) {
+        let extra = json!({
+            "text": event_text(message.get("content"), 8192),
+            "edited_at": event_text(message.get("edited_timestamp"), 64),
+        });
+        if let Some((payload, source)) = self.message_event_parts(message, extra) {
+            self.emit_discord_event("message_edited", payload, source);
+        }
+    }
+
+    fn emit_message_deleted_event(&self, message: &Value) {
+        if !self.has_platform_event_hook() {
+            return;
+        }
+        let (Some(channel_id), Some(message_id)) = (
+            id_text(message.get("channel_id")),
+            id_text(message.get("id")),
+        ) else {
+            return;
+        };
+        let key = (channel_id.clone(), message_id.clone());
+        let cached = self
+            .message_authors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        let (author_id, author_name) = match message.get("author") {
+            Some(author) => {
+                let Some(author_id) = id_text(author.get("id")) else {
+                    return;
+                };
+                (author_id, discord_author_name(author))
+            }
+            None => match cached {
+                Some(author) => (author.id, author.name),
+                None => return,
+            },
+        };
+        let thread_id = self
+            .event_channel_is_thread(&channel_id)
+            .then(|| channel_id.clone());
+        let payload = json!({
+            "chat_id": channel_id,
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "author_id": author_id,
+        });
+        let source = self.discord_source(
+            &channel_id,
+            thread_id.as_deref(),
+            &author_id,
+            author_name,
+            Some(&message_id),
+        );
+        self.emit_discord_event("message_deleted", payload, source);
+    }
+
+    fn emit_thread_created_event(&self, thread: &Value) {
+        if !self.has_platform_event_hook() {
+            return;
+        }
+        let Some(thread_id) = id_text(thread.get("id")) else {
+            return;
+        };
+        let Some(owner_id) = id_text(thread.get("owner_id")) else {
+            return;
+        };
+        let parent_chat_id = id_text(thread.get("parent_id"));
+        let name = event_text(thread.get("name"), 256);
+        let payload = json!({
+            "thread_id": thread_id,
+            "parent_chat_id": parent_chat_id,
+            "name": name,
+            "owner_id": owner_id,
+        });
+        let source = self.discord_source(&thread_id, Some(&thread_id), &owner_id, None, None);
+        self.emit_discord_event("thread_created", payload, source);
+    }
+
+    fn emit_thread_renamed_event(&self, thread: &Value, previous_name: Option<String>) {
+        if !self.has_platform_event_hook() {
+            return;
+        }
+        let Some(thread_id) = id_text(thread.get("id")) else {
+            return;
+        };
+        let Some(owner_id) = id_text(thread.get("owner_id")) else {
+            return;
+        };
+        let Some(new_name) = event_text(thread.get("name"), 256) else {
+            return;
+        };
+        if previous_name.as_deref() == Some(new_name.as_str()) {
+            return;
+        }
+        let parent_chat_id = id_text(thread.get("parent_id"));
+        let old_name = previous_name.map(|name| name.chars().take(256).collect::<String>());
+        let payload = json!({
+            "thread_id": thread_id,
+            "parent_chat_id": parent_chat_id,
+            "old_name": old_name,
+            "new_name": new_name,
+        });
+        let source = self.discord_source(&thread_id, Some(&thread_id), &owner_id, None, None);
+        self.emit_discord_event("thread_renamed", payload, source);
+    }
+}
+
 #[async_trait]
 impl Platform for DiscordPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("discord")
+    }
+
+    fn attach_platform_event_handler(&self, handler: crate::platform::PlatformEventHook) {
+        *self
+            .platform_event_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handler);
     }
 
     fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
