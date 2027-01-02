@@ -137,14 +137,6 @@ fn resolve_requested_provider(requested: Option<&str>, config: &ModelConfig) -> 
         .unwrap_or_else(|| "auto".to_owned())
 }
 
-/// `has_account_usage`: whether the provider has a built-in fetcher.
-fn has_account_usage(provider: &str) -> bool {
-    matches!(
-        provider,
-        "openai-codex" | "anthropic" | "openrouter" | "nous" | "opencode-go"
-    )
-}
-
 /// Fetch and print the account view. Returns the process exit code (0 success, 1 unavailable).
 pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Result<i32> {
     run_with_hook_runner(root, requested, json_output, None).await
@@ -177,7 +169,7 @@ pub(crate) async fn run_with_hook_runner(
                     "every configured credential is cooling down or disabled".to_owned()
                 }
                 Err(Failure::Fetch(text)) => format!("the fetch failed: {text}"),
-                _ if !has_account_usage(&provider) => {
+                _ if !hermes_providers::usage_windows::warm::has_account_usage(&provider) => {
                     "the provider has no usage endpoint".to_owned()
                 }
                 _ => "no credential is configured for it".to_owned(),
@@ -871,37 +863,6 @@ async fn fetch_opencode_go(root: &Path, config: &ModelConfig) -> Result<Option<S
     Ok(Some(from_provider_snapshot(snapshot)))
 }
 
-fn plugin_route_credentials(root: &Path, provider: &str) -> (Option<String>, Option<String>) {
-    let (base_url, key, _) = hermes_providers::live_catalog::catalog_credentials(root, provider);
-    let mut base =
-        (!base_url.trim().is_empty()).then(|| base_url.trim().trim_end_matches('/').to_owned());
-    let mut key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
-    if let Some(profile) = hermes_providers::registry::plugin_profile(provider) {
-        if base.is_none() {
-            base = Some(profile.base_url.clone());
-        }
-        if key.is_none()
-            && let Some(env) = profile.key_env.as_deref()
-        {
-            let env_loader = hermes_config::credentials::ProfileEnv::load(root);
-            key = env_loader
-                .resolve(env, |variable| std::env::var(variable).ok())
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
-        }
-    }
-    (base, key)
-}
-
-fn plugin_error_name(text: &str) -> String {
-    let head = text.trim().split(':').next().unwrap_or("").trim();
-    if head.is_empty() {
-        "PluginUsageHookError".to_owned()
-    } else {
-        head.chars().take(80).collect()
-    }
-}
-
 struct PluginHostUsageHooks {
     host: std::sync::Arc<hermes_tools::plugins::PluginHost>,
 }
@@ -926,12 +887,17 @@ async fn fetch_plugin_usage(
     provider: &str,
     hook_runner: Option<&dyn hermes_providers::usage_windows::hooks::AccountUsageHookRunner>,
 ) -> Result<Option<Snapshot>, Failure> {
-    let (base_url, api_key) = plugin_route_credentials(root, provider);
+    let (base_url, api_key) =
+        hermes_providers::usage_windows::hooks::plugin_route_credentials(root, provider);
     let results = if let Some(runner) = hook_runner {
         runner
             .fetch_account_usage(provider, base_url.as_deref(), api_key.as_deref())
             .await
-            .map_err(|error| Failure::Fetch(plugin_error_name(&error)))?
+            .map_err(|error| {
+                Failure::Fetch(hermes_providers::usage_windows::hooks::hook_error_name(
+                    &error,
+                ))
+            })?
     } else {
         let Ok(host) = hermes_tools::plugins::PluginHost::load_profile(root).await else {
             return Ok(None);

@@ -6,10 +6,15 @@
 //! returned by a hook (never trusting unknown shapes or unbounded lists), aggregate the bounded
 //! results in plugin order, and expose an injectable runner seam for CLI/dashboard fetchers.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::usage_windows::{UsageSnapshot, UsageWindow, epoch_to_iso, parse_timestamp};
+
+use super::warm::{UsageFetcher, UsageWarmRequest};
 
 /// Maximum hook results inspected per fetch.
 pub const MAX_HOOK_RESULTS: usize = 8;
@@ -30,6 +35,124 @@ pub trait AccountUsageHookRunner: Send + Sync {
         base_url: Option<&str>,
         api_key: Option<&str>,
     ) -> Result<Vec<Value>, String>;
+}
+
+/// Non-secret cause name for a failed plugin usage hook (`describe_fetch_error` bound): only
+/// the leading exception/type token is kept, capped for display.
+pub fn hook_error_name(text: &str) -> String {
+    let head = text.trim().split(':').next().unwrap_or("").trim();
+    if head.is_empty() {
+        "PluginUsageHookError".to_owned()
+    } else {
+        head.chars().take(80).collect()
+    }
+}
+
+/// Resolve credentials for one plugin provider: inferred/stored profile credentials first, then
+/// the registered plugin profile's base URL and `key_env` fallback (`plugin_route_credentials`).
+pub fn plugin_route_credentials(
+    profile_root: &Path,
+    provider: &str,
+) -> (Option<String>, Option<String>) {
+    let (base_url, key, _) = crate::live_catalog::catalog_credentials(profile_root, provider);
+    let mut base =
+        (!base_url.trim().is_empty()).then(|| base_url.trim().trim_end_matches('/').to_owned());
+    let mut key = (!key.trim().is_empty()).then(|| key.trim().to_owned());
+    if let Some(profile) = crate::registry::plugin_profile(provider) {
+        if base.is_none() {
+            base = Some(profile.base_url.clone());
+        }
+        if key.is_none()
+            && let Some(env) = profile.key_env.as_deref()
+        {
+            let env_loader = hermes_config::credentials::ProfileEnv::load(profile_root);
+            key = env_loader
+                .resolve(env, |variable| std::env::var(variable).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+        }
+    }
+    (base, key)
+}
+
+fn block_on_hook_future<F>(future: F) -> Result<Vec<Value>, String>
+where
+    F: std::future::Future<Output = Result<Vec<Value>, String>> + Send + 'static,
+{
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "PluginUsageHookError".to_owned())?;
+        runtime.block_on(future)
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::Builder::new()
+            .name("hermes-plugin-usage-hook".to_owned())
+            .spawn(run)
+            .map_err(|_| "PluginUsageHookError".to_owned())?
+            .join()
+            .map_err(|_| "PluginUsageHookError".to_owned())?
+    } else {
+        run()
+    }
+}
+
+/// Blocking [`UsageFetcher`] adapter over an async [`AccountUsageHookRunner`], used as the
+/// [`super::warm::UsageWarmer`] fallback for providers without a built-in usage fetcher. The
+/// profile's plugin credentials resolve when a provider-wide request carries none.
+pub struct HookUsageFetcher {
+    profile_root: PathBuf,
+    runner: Arc<dyn AccountUsageHookRunner>,
+}
+
+impl HookUsageFetcher {
+    pub fn new(profile_root: impl Into<PathBuf>, runner: Arc<dyn AccountUsageHookRunner>) -> Self {
+        Self {
+            profile_root: profile_root.into(),
+            runner,
+        }
+    }
+
+    pub fn fetch_snapshot(
+        &self,
+        request: &UsageWarmRequest,
+        now: f64,
+    ) -> Result<Option<UsageSnapshot>, String> {
+        let provider = request.provider.trim();
+        if provider.is_empty() {
+            return Ok(None);
+        }
+        let (resolved_base, resolved_key) = plugin_route_credentials(&self.profile_root, provider);
+        let base_url = request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or(resolved_base);
+        let api_key = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or(resolved_key);
+        let provider_owned = provider.to_owned();
+        let runner = Arc::clone(&self.runner);
+        let results = block_on_hook_future(async move {
+            runner
+                .fetch_account_usage(&provider_owned, base_url.as_deref(), api_key.as_deref())
+                .await
+        })?;
+        Ok(aggregate_hook_results(&results, provider, now))
+    }
+}
+
+impl UsageFetcher for HookUsageFetcher {
+    fn fetch(&self, request: &UsageWarmRequest, now: f64) -> Result<Option<UsageSnapshot>, String> {
+        self.fetch_snapshot(request, now)
+    }
 }
 
 fn bounded_string(value: Option<&Value>, limit: usize) -> Option<String> {
