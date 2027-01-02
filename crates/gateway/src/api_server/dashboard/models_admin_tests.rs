@@ -2186,7 +2186,17 @@ async fn dashboard_nous_row_attaches_plan_usage_chrome_and_subscription_ids() {
     };
     rows.insert("anthropic/claude-opus-5.5".to_owned(), sub);
     let cache = hermes_providers::live_pricing::global_pricing_cache();
-    cache.store(&scope, "nous-live-test-key", rows, now, Some(300.0));
+    cache.store_with_usage_basis(
+        &scope,
+        "nous-live-test-key",
+        rows,
+        Some(hermes_providers::pricing::UsageBasis {
+            model_id: "z-ai/glm-5.3".to_owned(),
+            name: "GLM 5.3".to_owned(),
+        }),
+        now,
+        Some(300.0),
+    );
 
     let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
     let (base, _server) = spawn_gateway(state).await;
@@ -2220,9 +2230,158 @@ async fn dashboard_nous_row_attaches_plan_usage_chrome_and_subscription_ids() {
     );
     assert_eq!(nous["usage_multipliers"]["openai/gpt-6.2-sol"], 3.0);
     assert!(nous["usage_multipliers"].get("z-ai/glm-5.3").is_none());
+    assert_eq!(nous["usage_basis"], "z-ai/glm-5.3");
+    assert_eq!(nous["usage_basis_name"], "GLM 5.3");
     assert_eq!(nous["plan_usage"]["gauges"][0]["style"], "red");
     assert_eq!(nous["plan_usage"]["gauges"][1]["left_fraction"], 0.6);
     assert_eq!(nous["pricing"]["openai/gpt-6.2-sol"]["input"], "$3.00");
+}
+
+type HookCall = (String, Option<String>, Option<String>);
+
+struct DashboardPluginUsageHooks {
+    calls: Arc<Mutex<Vec<HookCall>>>,
+}
+
+#[async_trait]
+impl hermes_providers::usage_windows::hooks::AccountUsageHookRunner for DashboardPluginUsageHooks {
+    async fn fetch_account_usage(
+        &self,
+        provider: &str,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.calls.lock().unwrap().push((
+            provider.to_owned(),
+            base_url.map(str::to_owned),
+            api_key.map(str::to_owned),
+        ));
+        Ok(vec![json!({
+            "provider": provider,
+            "source": "plugin_usage_api",
+            "title": "Plugin limits",
+            "plan": "Pro",
+            "windows": [{"label": "Weekly", "used_percent": 42.0, "scope": "account"}],
+            "details": ["Plugin detail"]
+        })])
+    }
+}
+
+struct RegisteredPluginUsageProfile(&'static str);
+
+impl Drop for RegisteredPluginUsageProfile {
+    fn drop(&mut self) {
+        hermes_providers::registry::unregister_plugin_profiles(self.0);
+    }
+}
+
+#[tokio::test]
+async fn model_options_non_refresh_warms_registered_plugin_provider_through_hook_fetcher() {
+    const OWNER: &str = "dashboard-plugin-usage-owner";
+    let _cleanup = RegisteredPluginUsageProfile(OWNER);
+    hermes_providers::registry::unregister_plugin_profiles(OWNER);
+    hermes_providers::registry::register_plugin_profiles(
+        OWNER,
+        vec![hermes_providers::registry::PluginProviderProfile {
+            owner: OWNER.to_owned(),
+            name: "plugusage".to_owned(),
+            base_url: "https://plugin.test/v1".to_owned(),
+            key_env: Some("PLUG_USAGE_KEY".to_owned()),
+            aliases: Vec::new(),
+            api_mode: None,
+            display_name: None,
+            model: Some("plugin-model".to_owned()),
+        }],
+    )
+    .unwrap();
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: plugin-model\n  provider: openrouter\nproviders:\n  plugusage:\n    name: Plugin Usage\n    base_url: https://plugin.test/v1\n    model: plugin-model\n    key_env: PLUG_USAGE_KEY\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env"), "PLUG_USAGE_KEY=plugin-hook-key\n").unwrap();
+    let base_now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let fake_clock: Arc<dyn hermes_runtime::clock::Clock> =
+        Arc::new(hermes_runtime::clock::FakeClock::new(base_now));
+    let usage_worker = hermes_providers::background::ManualWorker::new();
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let primary: Arc<dyn hermes_providers::usage_windows::warm::UsageFetcher> =
+        Arc::new(DashboardUsageFetcher {
+            calls: Arc::clone(&primary_calls),
+        });
+    let hooks = Arc::new(DashboardPluginUsageHooks {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let hook_fetcher: Arc<dyn hermes_providers::usage_windows::warm::UsageFetcher> = Arc::new(
+        hermes_providers::usage_windows::hooks::HookUsageFetcher::new(root.clone(), hooks.clone()),
+    );
+    let warmer = Arc::new(
+        hermes_providers::usage_windows::warm::UsageWarmer::new(
+            root.clone(),
+            primary,
+            fake_clock,
+            Arc::new(usage_worker.clone()),
+        )
+        .with_hook_fetcher(hook_fetcher),
+    );
+    let dashboard_state = dashboard(None);
+    dashboard_state.set_usage_warmer(warmer);
+    let state = test_state(&root, dashboard_state, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    let options: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "plugusage")
+        .unwrap();
+    assert_eq!(row["authenticated"], true);
+    assert_eq!(
+        usage_worker.pending_names(),
+        ["hermes-account-usage-refresh"]
+    );
+    assert_eq!(usage_worker.run_pending(), 1);
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        hooks.calls.lock().unwrap().as_slice(),
+        [(
+            "plugusage".to_owned(),
+            Some("https://plugin.test/v1".to_owned()),
+            Some("plugin-hook-key".to_owned())
+        )]
+    );
+    let cached = hermes_providers::usage_windows::load_usage_cache(&root);
+    assert_eq!(
+        cached.provider("plugusage").unwrap().windows[0].used_percent,
+        Some(42.0)
+    );
+
+    let second: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = second["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "plugusage")
+        .unwrap();
+    assert_eq!(row["usage"]["windows"][0]["used_percent"], 42.0);
+    assert_eq!(usage_worker.pending(), 0, "usage refresh throttled");
 }
 
 struct FakePortalAccountSeams {

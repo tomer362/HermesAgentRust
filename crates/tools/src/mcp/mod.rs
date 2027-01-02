@@ -74,9 +74,12 @@ pub use catalog_install::{
     find_executable, git_install_entry, install_dir, install_root, is_sha_ref,
 };
 pub use cimd::{
-    CIMD_CLIENT_NAME, CIMD_CLIENT_URI, CIMD_HOSTING_PATH, CIMD_LOGO_URI, CIMD_REDIRECT_HOSTS,
-    CimdDocument, CimdDocumentPublisher, CimdHostResponse, CimdPublishReceipt, FileCimdPublisher,
-    MemoryCimdPublisher, cimd_redirect_uris, serve_cimd_document,
+    CIMD_CHECKOUT_DOCUMENT_PATH, CIMD_CLIENT_NAME, CIMD_CLIENT_URI, CIMD_HOSTING_PATH,
+    CIMD_LOGO_URI, CIMD_PROFILE_DIR, CIMD_REDIRECT_HOSTS, CimdDocument, CimdDocumentPublisher,
+    CimdHostResponse, CimdPublishReceipt, FileCimdPublisher, MemoryCimdPublisher,
+    cimd_redirect_uris, load_checkout_default_document, load_profile_document, profile_cimd_path,
+    publish_profile_document, publish_profile_document_for_config, resolve_default_document,
+    serve_cimd_document,
 };
 pub use client::{
     ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
@@ -135,10 +138,11 @@ pub use interactive_session::{
 pub use lazy::{LazyMcpServer, LazyTools, lazy_tools_from_cache};
 pub use manage::{
     MCP_CONFIG_ERROR, MCP_REQUEST_ERROR, MCP_SERVER_CONFLICT, MCP_SERVER_NOT_FOUND, ManageError,
-    ProbeFailure, ProbeReport, add_server, configured_servers, entry_enabled, parse_entry_config,
-    probe_configured_server, probe_configured_server_detailed, probe_server_async,
-    probe_server_detailed, remove_server, replace_servers, set_api_key, set_enabled,
-    status_for_profile, summarize_server,
+    ProbeFailure, ProbeOptions, ProbeReport, add_server, configured_servers, entry_enabled,
+    parse_entry_config, probe_configured_server, probe_configured_server_detailed,
+    probe_configured_server_with_options, probe_server_async, probe_server_detailed,
+    probe_server_detailed_with_options, probe_server_with_options, remove_server, replace_servers,
+    set_api_key, set_enabled, status_for_profile, summarize_server,
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
@@ -182,6 +186,8 @@ pub use response_cache::{
     DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_RESPONSE_CACHE_MAX_VALUE_CHARS,
     DEFAULT_RESPONSE_CACHE_TTL_SECS, FileResponseCache, McpResponseCache, MemoryResponseCache,
     RESPONSE_CACHE_FILENAME, RESPONSE_CACHE_LOCK_FILENAME, ResponseCacheClock, ResponseCacheConfig,
+    parse_response_cache_setting, response_cache_config_for_profile,
+    response_cache_config_for_server, response_cache_config_from_yaml,
 };
 pub use sampling::{
     AuxiliarySamplingBackend, ModelSamplingHandler, SamplingBackend, SamplingBackendReply,
@@ -200,10 +206,11 @@ pub use session::{
 };
 pub use snapshot_delivery::{
     DEFAULT_DELIVERY_BASE_BACKOFF, DEFAULT_DELIVERY_MAX_ATTEMPTS, DEFAULT_DELIVERY_MAX_BACKOFF,
-    MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_HISTORY, SnapshotDeliveryConfig, SnapshotDeliveryOutcome,
-    SnapshotDeliveryRecord, SnapshotDeliveryRequest, SnapshotDeliveryResponse,
-    SnapshotDeliverySink, SnapshotHttpTransport, SnapshotRetrySleeper, SystemSnapshotRetrySleeper,
-    WebhookSnapshotSink, snapshot_delivery_payload, subscribe_snapshot_delivery,
+    MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_HISTORY, ReqwestSnapshotTransport, SnapshotDeliveryConfig,
+    SnapshotDeliveryOutcome, SnapshotDeliveryRecord, SnapshotDeliveryRequest,
+    SnapshotDeliveryResponse, SnapshotDeliverySink, SnapshotHttpTransport, SnapshotRetrySleeper,
+    SnapshotStreamMode, SystemSnapshotRetrySleeper, WebhookSnapshotSink, encode_snapshot_frame,
+    snapshot_delivery_payload, subscribe_snapshot_delivery, subscribe_snapshot_frames,
 };
 pub use snapshot_hub::{
     SnapshotCallback, SnapshotChange, SnapshotEvent, SnapshotHub, SnapshotSubscription,

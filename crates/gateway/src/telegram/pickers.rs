@@ -32,6 +32,8 @@ const PROVIDER_NOT_FOUND_TOAST: &str = "Provider not found.";
 const GROUP_NOT_FOUND_TOAST: &str = "Group not found.";
 const SWITCHED_TOAST: &str = "Model switched!";
 const SWITCH_FAILED_TOAST: &str = "Switch failed.";
+const CONFIRM_SELECTION_TOAST: &str = "Confirm model selection";
+const SWITCH_ANYWAY_LABEL: &str = "Switch anyway";
 const CANCELLED_TEXT: &str = "Model selection cancelled.";
 const REQUESTER_REFUSAL: &str = "Only the person who opened this picker can use it.";
 
@@ -40,6 +42,20 @@ pub type ModelSelectedFuture = Pin<Box<dyn Future<Output = Result<String, String
 /// Callback invoked when the user picks a model (`chat_id`, `model_id`, `provider_slug`).
 pub type ModelSelectedCallback =
     Arc<dyn Fn(String, String, String) -> ModelSelectedFuture + Send + Sync>;
+
+/// Selection warning returned by a host-provided guard (expensive model, policy, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelWarning {
+    pub title: String,
+    pub message: String,
+}
+
+/// Warning guard callback: `(provider_slug, model_id)` -> optional confirmation warning.
+pub type ModelWarningCallback = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Option<ModelWarning>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Future returned by a choice selection callback.
 pub type ChoiceSelectedFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
@@ -873,6 +889,33 @@ impl TelegramPlatform {
                 return;
             };
             let provider_slug_value = state.selected_provider.clone();
+            if data.starts_with("mm:") {
+                let warning_callback = self
+                    .model_warning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(warning_callback) = warning_callback
+                    && let Some(warning) =
+                        warning_callback(provider_slug_value.clone(), model_id.clone()).await
+                {
+                    let keyboard = inline_keyboard(&[
+                        vec![InlineButton::new(
+                            SWITCH_ANYWAY_LABEL,
+                            format!("mc:{index}"),
+                        )],
+                        picker_back_cancel_row(),
+                    ]);
+                    let text = format!("⚠ **{}**\n\n{}", warning.title, warning.message);
+                    self.model_picker_states()
+                        .insert(query.chat_id.clone(), state);
+                    self.answer_picker_tap(query, Some(CONFIRM_SELECTION_TOAST))
+                        .await;
+                    self.edit_picker_message(query, &text, Some(&keyboard))
+                        .await;
+                    return;
+                }
+            }
             // Claim the picker before awaiting the switch so a double tap cannot switch twice.
             self.model_picker_states().remove(&query.chat_id);
             let outcome = callback(

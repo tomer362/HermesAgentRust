@@ -15,6 +15,208 @@ use sha2::{Digest, Sha256};
 
 use crate::models_dev::{self, ModelInfo};
 
+/// Max display length for portal-sent catalog names and usage-basis text
+/// (`_USAGE_BASIS_TEXT_MAX`).
+pub const DISPLAY_TEXT_MAX: usize = 64;
+
+/// One `usage_basis` top-level catalog field (`{"model_id", "name"}`): the base model the
+/// gateway priced its `usage_multiplier` rows against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageBasis {
+    pub model_id: String,
+    pub name: String,
+}
+
+impl UsageBasis {
+    pub fn to_json(&self) -> Value {
+        json!({"model_id": self.model_id, "name": self.name})
+    }
+}
+
+/// Strip ECMA-48 ANSI escape sequences (CSI, OSC, DCS/SOS/PM/APC, nF, single-byte and C1).
+fn strip_ansi_sequences(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\u{1b}' {
+            index += 1;
+            let Some(&next) = chars.get(index) else {
+                break;
+            };
+            match next {
+                '[' => {
+                    index += 1;
+                    while index < chars.len() && ('\u{30}'..='\u{3f}').contains(&chars[index]) {
+                        index += 1;
+                    }
+                    while index < chars.len() && ('\u{20}'..='\u{2f}').contains(&chars[index]) {
+                        index += 1;
+                    }
+                    if index < chars.len() && ('\u{40}'..='\u{7e}').contains(&chars[index]) {
+                        index += 1;
+                    }
+                }
+                ']' => {
+                    index += 1;
+                    while index < chars.len() {
+                        if chars[index] == '\u{07}' {
+                            index += 1;
+                            break;
+                        }
+                        if chars[index] == '\u{1b}' && chars.get(index + 1) == Some(&'\\') {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                'P' | 'X' | '^' | '_' => {
+                    index += 1;
+                    while index < chars.len() {
+                        if chars[index] == '\u{1b}' && chars.get(index + 1) == Some(&'\\') {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                '\u{20}'..='\u{2f}' => {
+                    index += 1;
+                    while index < chars.len() && ('\u{20}'..='\u{2f}').contains(&chars[index]) {
+                        index += 1;
+                    }
+                    if index < chars.len() && ('\u{30}'..='\u{7e}').contains(&chars[index]) {
+                        index += 1;
+                    }
+                }
+                '\u{30}'..='\u{7e}' => index += 1,
+                // Unknown escape: drop only the ESC; the next character is normal text.
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\u{9b}' {
+            index += 1;
+            while index < chars.len() && ('\u{30}'..='\u{3f}').contains(&chars[index]) {
+                index += 1;
+            }
+            while index < chars.len() && ('\u{20}'..='\u{2f}').contains(&chars[index]) {
+                index += 1;
+            }
+            if index < chars.len() && ('\u{40}'..='\u{7e}').contains(&chars[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '\u{9d}' {
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\u{07}' || chars[index] == '\u{9c}' {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if ('\u{80}'..='\u{9f}').contains(&ch) {
+            index += 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// Remove invisible Unicode TAG characters (U+E0000–U+E007F), keeping valid TR51 emoji tag
+/// sequences (black flag base + tag spec + cancel tag).
+fn strip_unicode_tags(text: &str) -> String {
+    if !text
+        .chars()
+        .any(|ch| matches!(ch, '\u{e0000}'..='\u{e007f}'))
+    {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\u{1F3F4}' {
+            let mut cursor = index + 1;
+            while cursor < chars.len() && matches!(chars[cursor], '\u{e0020}'..='\u{e007e}') {
+                cursor += 1;
+            }
+            if cursor > index + 1 && chars.get(cursor) == Some(&'\u{e007f}') {
+                for item in &chars[index..=cursor] {
+                    out.push(*item);
+                }
+                index = cursor + 1;
+                continue;
+            }
+        }
+        if matches!(ch, '\u{e0000}'..='\u{e007f}') {
+            index += 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// `_display_text`: portal-sent free text made safe to print in a terminal — ANSI/C1 sequences
+/// and invisible Unicode tags stripped, control characters removed (CR becomes newline),
+/// whitespace collapsed to single spaces, and capped at `limit` characters with `…`.
+pub fn sanitize_display_text(value: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let ansi_stripped = strip_ansi_sequences(value);
+    let mut cleaned = String::with_capacity(ansi_stripped.len());
+    for ch in ansi_stripped.chars() {
+        match ch {
+            '\r' => cleaned.push('\n'),
+            '\n' | '\t' => cleaned.push(ch),
+            '\u{00}'..='\u{08}' | '\u{0b}' | '\u{0c}' | '\u{0e}'..='\u{1f}' | '\u{7f}' => {}
+            _ => cleaned.push(ch),
+        }
+    }
+    let tagged = strip_unicode_tags(&cleaned);
+    let text = tagged.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let mut cut: String = text.chars().take(limit - 1).collect();
+    let trimmed = cut.trim_end().to_owned();
+    cut = trimmed;
+    cut.push('…');
+    cut
+}
+
+/// `_remember_usage_basis` value parsing: `{"model_id", "name"}` sanitized for display; absent
+/// or malformed ids drop the basis (never a stale one), and a blank name falls back to the id.
+pub fn sanitize_usage_basis(value: &Value) -> Option<UsageBasis> {
+    let object = value.as_object()?;
+    let model_id = sanitize_display_text(
+        object.get("model_id").and_then(Value::as_str).unwrap_or(""),
+        DISPLAY_TEXT_MAX,
+    );
+    if model_id.is_empty() {
+        return None;
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|name| sanitize_display_text(name, DISPLAY_TEXT_MAX))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| model_id.clone());
+    Some(UsageBasis { model_id, name })
+}
+
 /// TTL for a failed (empty) catalog fetch (`_FAILED_CATALOG_TTL_SECONDS`).
 pub const FAILED_CATALOG_TTL_SECONDS: f64 = 120.0;
 /// Max accepted `usage_multiplier` (`MAX_USAGE_MULTIPLIER`).
@@ -240,11 +442,12 @@ pub fn parse_pricing_payload(
             entry.usage_multiplier = Some(multiplier);
         }
         if include_sale_original {
-            if let Some(name) = object.get("name").and_then(Value::as_str).map(str::trim)
-                && !name.is_empty()
-                && name != mid
-            {
-                entry.name = Some(name.to_owned());
+            let name = sanitize_display_text(
+                object.get("name").and_then(Value::as_str).unwrap_or(""),
+                DISPLAY_TEXT_MAX,
+            );
+            if !name.is_empty() && name != mid {
+                entry.name = Some(name);
             }
             if let Some(supported) = object.get("supported_parameters").and_then(Value::as_array)
                 && !supported
@@ -559,6 +762,7 @@ pub struct PricingCache {
 struct PricingCacheEntry {
     rows: BTreeMap<String, PricingEntry>,
     retry_after: Option<f64>,
+    usage_basis: Option<UsageBasis>,
 }
 
 impl PricingCache {
@@ -593,11 +797,40 @@ impl PricingCache {
         Some(entry.rows.clone())
     }
 
+    /// Top-level catalog `usage_basis` kept with the entry; same freshness semantics as [`Self::get`].
+    pub fn get_usage_basis(&self, base_url: &str, api_key: &str, now: f64) -> Option<UsageBasis> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::key(base_url, api_key);
+        let entry = entries.get(&key)?;
+        if entry.retry_after.is_some_and(|deadline| now >= deadline) {
+            entries.remove(&key);
+            return None;
+        }
+        entry.usage_basis.clone()
+    }
+
     pub fn store(
         &self,
         base_url: &str,
         api_key: &str,
         rows: BTreeMap<String, PricingEntry>,
+        now: f64,
+        ttl_seconds: Option<f64>,
+    ) -> BTreeMap<String, PricingEntry> {
+        self.store_with_usage_basis(base_url, api_key, rows, None, now, ttl_seconds)
+    }
+
+    /// Store rows together with the catalog's top-level `usage_basis` (Nous only). Replacing a
+    /// catalog always replaces its basis too, so a malformed/absent field clears any stale one.
+    pub fn store_with_usage_basis(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        rows: BTreeMap<String, PricingEntry>,
+        usage_basis: Option<UsageBasis>,
         now: f64,
         ttl_seconds: Option<f64>,
     ) -> BTreeMap<String, PricingEntry> {
@@ -618,6 +851,7 @@ impl PricingCache {
             PricingCacheEntry {
                 rows: rows.clone(),
                 retry_after: retry,
+                usage_basis,
             },
         );
         rows
@@ -946,6 +1180,117 @@ mod tests {
         let peek = cache.peek("https://example.test", 150.0);
         assert!(peek.contains_key("a/b"));
         assert!(!format!("{:?}", pricing_auth_fingerprint("tok-a")).contains("tok-a"));
+    }
+
+    #[test]
+    fn usage_basis_sanitizes_display_text_and_tracks_cache_entry_freshness() {
+        assert_eq!(
+            sanitize_display_text("base/m\x1b]0;pwned\x07", DISPLAY_TEXT_MAX),
+            "base/m"
+        );
+        assert_eq!(
+            sanitize_display_text("\x1b[31mBase\r\nModel\u{e0041}", DISPLAY_TEXT_MAX),
+            "Base Model"
+        );
+        assert_eq!(
+            sanitize_display_text("Model\x1b[2J A\x07", DISPLAY_TEXT_MAX),
+            "Model A"
+        );
+        assert_eq!(sanitize_display_text("\x1b[0m\x07", DISPLAY_TEXT_MAX), "");
+        let capped = sanitize_display_text(&"N".repeat(500), DISPLAY_TEXT_MAX);
+        assert_eq!(capped.chars().count(), 64);
+        assert!(capped.ends_with('…'));
+
+        // Flag sequence tags stay; other invisible tags are stripped.
+        assert_eq!(
+            sanitize_display_text(
+                "flag \u{1F3F4}\u{e0067}\u{e0062}\u{e007f}",
+                DISPLAY_TEXT_MAX
+            ),
+            "flag \u{1F3F4}\u{e0067}\u{e0062}\u{e007f}"
+        );
+        assert!(sanitize_display_text("x\u{e0041}y", DISPLAY_TEXT_MAX) == "xy");
+
+        assert_eq!(
+            sanitize_usage_basis(&json!({"model_id": " base/m ", "name": "Base Model"})),
+            Some(UsageBasis {
+                model_id: "base/m".to_owned(),
+                name: "Base Model".to_owned(),
+            })
+        );
+        assert_eq!(
+            sanitize_usage_basis(&json!({"model_id": "base/m"})),
+            Some(UsageBasis {
+                model_id: "base/m".to_owned(),
+                name: "base/m".to_owned(),
+            })
+        );
+        assert_eq!(
+            sanitize_usage_basis(&json!({
+                "model_id": "base/m\x1b]0;pwned\x07",
+                "name": "\x1b[31mBase\r\nModel\u{e0041}"
+            })),
+            Some(UsageBasis {
+                model_id: "base/m".to_owned(),
+                name: "Base Model".to_owned(),
+            })
+        );
+        for bad in [
+            json!(null),
+            json!("base/m"),
+            json!({"model_id": ""}),
+            json!({"model_id": "\x1b[0m \x07"}),
+            json!({"model_id": 7}),
+        ] {
+            assert!(sanitize_usage_basis(&bad).is_none(), "{bad}");
+        }
+
+        let cache = PricingCache::new();
+        let rows = parse_pricing_payload(
+            &json!({"data": [{"id": "a/m", "pricing": {"prompt": "0.000001"}}]}),
+            "prompt",
+            "completion",
+            true,
+        );
+        let basis = UsageBasis {
+            model_id: "base/m".to_owned(),
+            name: "Base Model".to_owned(),
+        };
+        cache.store_with_usage_basis(
+            "https://nous.test/v1",
+            "tok",
+            rows,
+            Some(basis.clone()),
+            100.0,
+            Some(300.0),
+        );
+        assert_eq!(
+            cache.get_usage_basis("https://nous.test", "tok", 101.0),
+            Some(basis)
+        );
+        assert!(
+            cache
+                .get_usage_basis("https://nous.test", "other", 101.0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_usage_basis("https://nous.test", "tok", 401.0)
+                .is_none()
+        );
+        // Replacing the catalog without a basis clears the old one.
+        cache.store(
+            "https://nous.test/v1",
+            "tok",
+            BTreeMap::new(),
+            500.0,
+            Some(300.0),
+        );
+        assert!(
+            cache
+                .get_usage_basis("https://nous.test", "tok", 501.0)
+                .is_none()
+        );
     }
 
     #[test]

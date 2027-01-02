@@ -252,6 +252,18 @@ impl ApprovalAuthority {
         }
     }
 
+    /// Whether `actor_id` may resolve a pending slash confirmation under this authority; the
+    /// confirmed command is checked as the slash-access floor (upstream `slash_confirm_refusal`).
+    pub fn check_slash_command(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+        command: &str,
+    ) -> Result<(), ApprovalRefusal> {
+        self.check_commands(actor_id, admin_ids, admitted, &[command])
+    }
+
     /// Whether this approval was raised under `approvals.approvers_only` (adapters use it to
     /// refuse silently in peer-bot rooms).
     pub fn is_list_only(&self) -> bool {
