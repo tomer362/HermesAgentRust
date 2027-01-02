@@ -2919,7 +2919,9 @@ fn live_config_refreshes_telegram_callback_authorization() {
     assert!(telegram.callback_authorized(&query("q1", 42)));
     assert!(!telegram.callback_authorized(&query("q2", 99)));
 
-    write("platforms:\n  telegram:\n    enabled: true\n    allowed_users: ['99']\n");
+    // Change the body length as well as the values so the file-identity watcher also sees the
+    // edit on filesystems/clock resolutions where same-size rewrites share a modification time.
+    write("platforms:\n  telegram:\n    enabled: true\n    allowed_users: ['99', '100']\n");
     assert!(!telegram.callback_authorized(&query("q3", 42)));
     assert!(telegram.callback_authorized(&query("q4", 99)));
 }
