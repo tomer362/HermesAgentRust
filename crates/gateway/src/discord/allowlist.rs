@@ -107,6 +107,8 @@ impl DiscordPlatform {
     pub async fn resolve_allowed_usernames(&self) -> Vec<String> {
         let configured_entries: HashSet<String> = self
             .configured_allowed_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|entry| clean_discord_id(entry))
             .filter(|entry| !entry.is_empty())

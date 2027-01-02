@@ -125,9 +125,11 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   buffer-too-small empty success), xAI live STT (`transcript.created` backlog flush,
   `transcript.partial` speech_final/is_final stitching, `audio.done`) and ElevenLabs realtime
   (`input_audio_chunk` commit on end, partial/committed/ending events) wires behind injectable
-  `StreamingConnector` / `StreamingConnection` seams, gated by `stt.streaming` (default off) and
+  `StreamingConnector` / `StreamingConnection` seams and the bundled `tokio-tungstenite`
+  `TungsteniteStreamingConnector`, gated by `stt.streaming` (default off) and
   `stt.openai.streaming_model` (default `gpt-live-transcribe`); explicit managed `nous` STT
-  never opens a Realtime socket.
+  never opens a Realtime socket, and `finalize` waits up to the upstream 20s deadline through
+  an injectable timeout (`finalize_with_timeout` for deterministic timeout tests).
 - **Video output retry/cache seam + DeepInfra video provider** (`video_output.rs`,
   `video_generate.rs`, `deepinfra_catalog.rs`, `crates/config/src/media.rs`):
   `VideoOutputDownloader` / `RetryingVideoOutputDownloader` downloads provider output URLs
@@ -282,7 +284,9 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   ElevenLabs `pcm_24000` (`streaming_model_id` fallback) and xAI WebSocket
   (`text.delta`/`text.done`, `audio.delta`/`audio.done`, error envelopes, cap, clean close)
   wires behind injectable `StreamingTtsHttp` / `StreamingTtsWebSocketConnector` seams with a
-  bounded `reqwest` HTTP transport and an explicit no-connector default. Config parsing adds
+  bounded `reqwest` HTTP transport and the bundled `tokio-tungstenite`
+  `TungsteniteStreamingTtsWebSocketConnector` default (60ms poll slice over the shared bounded
+  blocking WebSocket transport in `streaming_ws.rs`). Config parsing adds
   `tts.streaming.{min_len,provider}`, `tts.openai.{consent_attestation,language,pcm_sample_rate}`,
   `tts.elevenlabs.streaming_model_id` and `tts.xai.{optimize_streaming_latency,sample_rate,
   bit_rate,text_normalization,streaming_url}`; OpenAI/xAI sync bodies forward the new extras.
@@ -311,6 +315,29 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   `speech_tags.rs`, `video_xai.rs`,
   `video_probe.rs`, `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs`
   and `post_setup.rs`.
+- **Bundled WebSocket transport + managed streaming route + dashboard audio runtime**
+  (`streaming_ws.rs`, `speech_tts_streaming.rs`, `speech_streaming.rs`, `audio_admin.rs`):
+  `BlockingWebSocket` runs each `tokio-tungstenite` connection on an owned worker thread with
+  bounded inbound/outbound queues, handshake/close timeouts, 16 MiB message ceilings, ping
+  replies and explicit terminal errors; `TungsteniteStreamingTtsWebSocketConnector` and
+  `TungsteniteStreamingConnector` adapt it to the injectable xAI streaming TTS and live STT
+  seams (loopback tests cover both wires). Streaming TTS resolves explicit managed `nous`
+  selections through `resolve_openai_audio_gateway` with an injectable `ManagedGateway`
+  (`resolve_streaming_provider_with_gateway`, `openai_streaming_request_with_gateway`,
+  `stream_openai_sentence_with_gateway`, `stream_sentence_with_gateway`,
+  `streaming_available_with_gateway`), routing to `{gateway_origin}/v1/audio/speech` with the
+  gateway user token, ignoring direct keys and coercing unsupported models to
+  `gpt-4o-mini-tts` unless `tts.openai.base_url` is pinned. The dashboard
+  `DefaultAudioRuntime` now tries streaming TTS (OpenAI/Gemini/ElevenLabs/xAI + managed `nous`)
+  before falling back to sync TTS, decodes WAV through the Rust fast path and non-WAV/stereo
+  audio through an injectable `SpeakAudioDecoder` / `SpeakAudioDecodeRunner`
+  (`DefaultSpeakAudioDecoder` with the production `FfmpegSpeakDecodeRunner` `ffmpeg` pipe
+  command, 60s timeout, 64 MiB cap), and opens live STT sessions through
+  `speech_streaming::open_streaming_session` with input-rate resampling, partial forwarding
+  and off-runtime finalize. `voice-config` now reports the real `streaming_available` probe,
+  resolves managed `nous` TTS/STT through the gateway, includes the sorted Whisper
+  hallucination phrase list and forwards `tts.openai` `language`/`consent_attestation` in
+  `extra_body`.
 
 ## Remaining gaps
 
@@ -355,16 +382,23 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   conversion defaults to an `ffmpeg` command (no bundled encoder), and command/plugin voice
   opt-in conversions skip conversion on non-Opus platforms to preserve the legacy single-file
   delivery contract. Streaming TTS provider wires and sentence chunking/interruption seams are
-  ported, but no concrete WebSocket client is bundled for xAI streaming (hosts inject a
-  `StreamingTtsWebSocketConnector`), the managed Nous gateway has no streaming route, and the
-  default dashboard `speak-stream` runtime still uses the sync per-sentence TTS path with WAV
-  decoding only (no ffmpeg decode fallback wired into `DefaultAudioRuntime`).
+  ported with a bundled `tokio-tungstenite` WebSocket client for xAI and an explicit managed
+  `nous` streaming route through the `openai-audio` gateway (model coercion + injectable
+  gateway seam); the default dashboard `speak-stream` runtime now prefers streaming TTS and
+  falls back to sync TTS with WAV decoding or the injectable `ffmpeg` decode runner (the
+  binary itself is not bundled, so hosts without `ffmpeg` still answer `fallback` for non-WAV
+  providers). Plugin-declared PCM streaming providers are not adapted into the Rust streamer
+  registry.
 - **Transcription**: faster-whisper local engine (Python runtime not bundled; `stt.local.command`
   provides the local runtime seam), gateway voice-note integration, `pilk`-bundled `.silk`
   decoding (only the env-command seam is wired) and CAF-to-WAV conversion remain unported.
   Streaming transcription provider wire state machines/resampler and injectable
-  `StreamingConnector`/`StreamingConnection` seams are ported, but no concrete WebSocket client
-  is bundled (hosts must inject a connector; plugin streaming sessions are not adapted).
+  `StreamingConnector`/`StreamingConnection` seams are ported with the bundled
+  `TungsteniteStreamingConnector`, and the dashboard default runtime opens live STT sessions
+  for built-in wires when `stt.streaming` is enabled (partial forwarding, input-rate
+  resampling and off-runtime finalize); plugin streaming sessions are not adapted and
+  `voice-config` resolves DeepInfra STT/TTS models from the pinned config rather than
+  pre-listing live picker rows.
   Cloud silence trimming and silence-aware segment cuts are ported; DeepInfra STT/TTS model
   catalogs query the live `stt`/`tts` tags (list surfaces still resolve synchronously at call
   time rather than pre-listing picker rows).
@@ -378,3 +412,6 @@ SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
   reuse pooled credential rotation.
 - **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
   unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.
+  The dashboard `voice-config` route now resolves managed `nous` TTS/STT routes, reports live
+  streaming availability and forwards the hallucination filter / `extra_body` fields, but
+  interactive provider/voice pickers and local runtime installation flows are still absent.

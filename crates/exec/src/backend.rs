@@ -40,6 +40,9 @@ pub struct CommandSpec {
     pub command: String,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Environment variable names removed from the child process env (upstream `None` resolver
+    /// values: unset inherited names).
+    pub env_remove: Vec<String>,
     pub timeout: u64,
     /// Ask the local backend for a pseudo-terminal (background PTY sessions).
     pub pty: bool,

@@ -217,6 +217,53 @@ impl ApprovalAuthority {
         self.check(actor_id, admin_ids, admitted).is_ok()
     }
 
+    /// Whether `actor_id` may use a picker card opened under this authority (upstream
+    /// `picker_refusal`: the opener, a listed approver, or a chat-scope admin; wildcard allows any
+    /// admitted sender, and `approvers_only` does not apply because pickers run no command).
+    pub fn check_picker(&self, actor_id: &str) -> Result<(), ApprovalRefusal> {
+        if self.approvers.iter().any(|approver| approver == "*") {
+            return Ok(());
+        }
+        let actor = actor_id.trim();
+        let requester = self.requester_id.trim();
+        let listed = |id: &str| {
+            !id.is_empty()
+                && self
+                    .approvers
+                    .iter()
+                    .any(|approver| approver != "*" && approver == id)
+        };
+        let admin = !actor.is_empty()
+            && self
+                .admin_ids
+                .iter()
+                .any(|id| !id.is_empty() && id == actor);
+        if !actor.is_empty() && (actor == requester || listed(actor) || admin) {
+            return Ok(());
+        }
+        if !self.requester_name.trim().is_empty() {
+            Err(ApprovalRefusal::requester_refusal(
+                self.requester_name.trim().to_owned(),
+            ))
+        } else if !requester.is_empty() {
+            Err(ApprovalRefusal::requester_refusal(requester.to_owned()))
+        } else {
+            Err(ApprovalRefusal::admins_only_refusal())
+        }
+    }
+
+    /// Whether `actor_id` may resolve a pending slash confirmation under this authority; the
+    /// confirmed command is checked as the slash-access floor (upstream `slash_confirm_refusal`).
+    pub fn check_slash_command(
+        &self,
+        actor_id: &str,
+        admin_ids: &[String],
+        admitted: bool,
+        command: &str,
+    ) -> Result<(), ApprovalRefusal> {
+        self.check_commands(actor_id, admin_ids, admitted, &[command])
+    }
+
     /// Whether this approval was raised under `approvals.approvers_only` (adapters use it to
     /// refuse silently in peer-bot rooms).
     pub fn is_list_only(&self) -> bool {

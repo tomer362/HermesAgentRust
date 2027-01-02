@@ -138,6 +138,9 @@ pub struct MessageEvent {
     /// Whether the replied-to message was sent by this bot (upstream `reply_to_is_own_message`).
     #[serde(default)]
     pub reply_to_is_own_message: bool,
+    /// Per-channel/topic ephemeral prompt resolved from `platforms.<name>.extra.channel_prompts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_prompt: Option<String>,
     /// Seconds since the Unix epoch, when the platform reports one.
     pub timestamp: Option<f64>,
     /// Durable gateway admission sequence (set by the router; not part of platform payloads).
@@ -162,6 +165,7 @@ impl MessageEvent {
             reply_to_message_id: None,
             reply_to_text: None,
             reply_to_is_own_message: false,
+            channel_prompt: None,
             timestamp: None,
             admission_seq: None,
         }
@@ -470,6 +474,13 @@ pub trait Platform: Send + Sync {
     fn attach_approval_registry(
         &self,
         _registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+    }
+
+    /// Attach the gateway slash-confirm registry so confirmation callbacks run pending handlers.
+    fn attach_slash_confirm_registry(
+        &self,
+        _registry: std::sync::Arc<crate::slash_confirm::SlashConfirmRegistry>,
     ) {
     }
 

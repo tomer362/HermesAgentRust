@@ -152,8 +152,10 @@ pub struct ServerConfig {
     pub events_enabled: bool,
     /// Generated resource subscription utilities (`resource_subscriptions: true`, opt-in).
     pub resource_subscriptions: bool,
-    /// Prompt/resource response cache (`response_cache: true`, opt-in; bounded TTL).
+    /// Prompt/resource response cache (`response_cache: true` or a mapping; opt-in; bounded TTL).
     pub response_cache: bool,
+    /// Per-server cache bounds parsed from a `response_cache` mapping (None = profile/default).
+    pub response_cache_config: Option<super::response_cache::ResponseCacheConfig>,
     /// `lazy: true` registers the cached schema manifest without connecting; the first call
     /// connects on demand (upstream `tools/mcp/discovery.py::_resolve_server_lazy`).
     pub lazy: bool,
@@ -202,6 +204,7 @@ impl ServerConfig {
             events_enabled: false,
             resource_subscriptions: false,
             response_cache: false,
+            response_cache_config: None,
             lazy: false,
             trust: TrustTier::Full,
             transport: None,
@@ -440,7 +443,9 @@ fn parse_server(
     let (resources_enabled, prompts_enabled) = parse_utility_flags(map.get("tools"));
     let events_enabled = boolish(map.get("events"), false);
     let resource_subscriptions = boolish(map.get("resource_subscriptions"), false);
-    let response_cache = boolish(map.get("response_cache"), false);
+    let response_cache_value = map.get("response_cache").map(SchemaValue::to_json);
+    let (response_cache, response_cache_config) =
+        super::response_cache::parse_response_cache_setting(response_cache_value.as_ref());
     let lazy = boolish(map.get("lazy"), false);
     let trust = TrustTier::parse(map.get("trust"));
     let transport = text("transport")
@@ -485,6 +490,7 @@ fn parse_server(
         events_enabled,
         resource_subscriptions,
         response_cache,
+        response_cache_config,
         lazy,
         trust,
         transport,

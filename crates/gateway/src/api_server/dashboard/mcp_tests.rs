@@ -393,3 +393,45 @@ async fn public_cimd_document_is_hosted_without_dashboard_auth() {
         .unwrap();
     assert_ne!(missing.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn public_cimd_document_serves_saved_profile_document_with_default_fallback() {
+    let (_dir, root) = test_root();
+    let custom = hermes_tools::mcp::CimdDocument::for_client_id(
+        "https://selfhosted.example.test/oauth/client-metadata.json",
+        &hermes_tools::mcp::CIMD_REDIRECT_HOSTS,
+        &hermes_tools::mcp::CIMD_PORTS,
+    )
+    .unwrap();
+    hermes_tools::mcp::publish_profile_document(&root, &custom).unwrap();
+    let gateway = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(gateway).await;
+    let anonymous = no_redirect_client();
+    let response = anonymous
+        .get(format!("{base}/oauth/client-metadata.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let document = hermes_tools::mcp::CimdDocument::from_json(&body).unwrap();
+    assert_eq!(document, custom);
+    assert_eq!(
+        body["client_id"],
+        json!("https://selfhosted.example.test/oauth/client-metadata.json")
+    );
+
+    // A corrupt saved document is ignored and the built-in default is served again.
+    std::fs::write(hermes_tools::mcp::profile_cimd_path(&root), b"{corrupt").unwrap();
+    let response = anonymous
+        .get(format!("{base}/oauth/client-metadata.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        hermes_tools::mcp::CimdDocument::from_json(&body).unwrap(),
+        hermes_tools::mcp::CimdDocument::hermes_default()
+    );
+}

@@ -60,6 +60,8 @@ pub struct DelegationHostOptions {
     /// Shared parent process registry view so child background processes can be handed off
     /// to the parent and teardown can account orphans.
     pub process_registry: Option<BackgroundRegistry>,
+    /// Lifecycle hooks for `subagent_start` / `subagent_stop` (the profile's shared hook chain).
+    pub hooks: Option<Arc<dyn hermes_runtime::TurnHooks>>,
 }
 
 pub struct DelegationHost {
@@ -84,6 +86,9 @@ pub struct DelegationHost {
     background_enabled: AtomicBool,
     worktree_isolator: Option<Arc<dyn WorktreeIsolator>>,
     worktrees: WorktreeStore,
+    hooks: Option<Arc<dyn hermes_runtime::TurnHooks>>,
+    parent_turn_id: String,
+    parent_subagent_id: String,
 }
 
 impl DelegationHost {
@@ -110,6 +115,9 @@ impl DelegationHost {
             background_enabled: AtomicBool::new(false),
             worktree_isolator: None,
             worktrees: WorktreeStore::default(),
+            hooks: options.hooks,
+            parent_turn_id: String::new(),
+            parent_subagent_id: String::new(),
         }
     }
 
@@ -117,6 +125,42 @@ impl DelegationHost {
     pub fn with_worktree_isolator(mut self, isolator: Arc<dyn WorktreeIsolator>) -> Self {
         self.worktree_isolator = Some(isolator);
         self
+    }
+}
+
+/// Force-redact plugin-facing `subagent_stop` content (`child_summary` and tool-input targets)
+/// because plugin callbacks leave the Hermes process.
+fn redact_subagent_hook_payload(name: &str, payload: Value) -> Value {
+    if name != "subagent_stop" {
+        return payload;
+    }
+    fn redact(value: &Value) -> Value {
+        match value {
+            Value::String(text) => json!(crate::redact::redact_sensitive_text(text, true)),
+            Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+            Value::Object(object) => Value::Object(
+                object
+                    .iter()
+                    .map(|(key, item)| {
+                        let key = crate::redact::redact_sensitive_text(key, true);
+                        (key, redact(item))
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    match payload {
+        Value::Object(mut object) => {
+            if let Some(summary) = object.get("child_summary") {
+                object.insert("child_summary".to_owned(), redact(summary));
+            }
+            if let Some(history) = object.get("tool_call_history") {
+                object.insert("tool_call_history".to_owned(), redact(history));
+            }
+            Value::Object(object)
+        }
+        other => other,
     }
 }
 
@@ -262,6 +306,22 @@ impl SubagentHost for DelegationHost {
         if let Some(registry) = &self.process_registry {
             registry.kill_owned_by(subagent_id, "agent_close");
         }
+    }
+
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        let Some(hooks) = &self.hooks else {
+            return Vec::new();
+        };
+        let payload = redact_subagent_hook_payload(name, payload);
+        hooks.invoke_hook(name, payload).await
+    }
+
+    fn parent_turn_id(&self) -> String {
+        self.parent_turn_id.clone()
+    }
+
+    fn parent_subagent_id(&self) -> String {
+        self.parent_subagent_id.clone()
     }
 
     fn spill_summary(&self, task_index: usize, summary: &str) -> Option<String> {
@@ -441,7 +501,7 @@ impl SubagentHost for DelegationHost {
             session
         };
 
-        let child_host = std::sync::Arc::new(DelegationHost::new(DelegationHostOptions {
+        let mut child_host = DelegationHost::new(DelegationHostOptions {
             profile: self.profile.clone(),
             workspace_root: effective_workspace_root,
             workspace_state: self.workspace_state.clone(),
@@ -464,7 +524,11 @@ impl SubagentHost for DelegationHost {
             compaction: self.compaction.clone(),
             approval_context: self.approval_context,
             process_registry: child_process_view,
-        }));
+            hooks: self.hooks.clone(),
+        });
+        child_host.parent_subagent_id = request.subagent_id.clone();
+        child_host.parent_turn_id = self.parent_turn_id.clone();
+        let child_host = std::sync::Arc::new(child_host);
         child_host.set_process_parent(&request.subagent_id, &parent_session_key);
         let child_tools = child_tools.with_delegation_host(child_host);
         let mut model = model;
@@ -542,6 +606,7 @@ mod tests {
             compaction: None,
             approval_context: ApprovalContext::SingleQuery,
             process_registry: Some(parent.clone()),
+            hooks: None,
         });
         host.set_process_parent("parent-1", "chat-1");
         let backend: Arc<dyn ExecBackend> = Arc::new(LocalBackend);

@@ -11,8 +11,12 @@
 //! Extended with HTML/LaTeX rendering, room names, authorized invite auto-join, reaction-driven
 //! approval prompts and model/choice pickers.
 //!
-//! Remaining gaps: end-to-end encryption (Olm/Megolm), cross-signing/key verification, encrypted
-//! media decryption, catch-up replay windows and proxies beyond `proxy_url`/env.
+//! Depth slice 7 adds bounded E2EE protocol seams (`matrix/e2ee.rs`): `e2ee_mode` config,
+//! encryption-info state-store cache with homeserver fallback, encrypted attachment upload/decrypt
+//! through an injectable `MatrixCrypto` backend, warn-once encrypted drops, cross-signing
+//! recovery-key verification/bootstrap and the catch-up decrypted-backlog phase. A concrete
+//! built-in Olm/Megolm crypto backend remains a host injection; E2EE off/optional/required and
+//! encrypted payload shapes are enforced around the seam.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,8 +39,15 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod catch_up;
+mod e2ee;
 mod html;
 mod picker;
+pub use e2ee::{
+    CrossSigningOutcome, CryptoStateStore, E2EE_INSTALL_HINT, E2eeMode, EncryptedMediaMetadata,
+    EncryptionInfoSource, MatrixCrypto, RecoveryKeyTarget, encrypted_drop_warnings,
+    parse_encrypted_media_metadata, resolve_e2ee_mode, setup_cross_signing,
+};
 pub use html::{markdown_to_matrix_html, render_matrix_html, sanitize_matrix_html};
 pub use picker::{
     ChoiceSelectedCallback, MATRIX_CHOICE_PICKER_REACTIONS, MATRIX_MODEL_PICKER_REACTIONS,
@@ -98,6 +109,11 @@ pub struct MatrixConfig {
     pub allowed_rooms: HashSet<String>,
     pub free_response_rooms: HashSet<String>,
     pub sync_timeout_ms: u64,
+    /// Opt-in startup catch-up replay window (0 disables; clamped to 86400 seconds).
+    pub catch_up_window_seconds: u64,
+    /// Resolved E2EE mode (`platforms.matrix.extra.e2ee_mode`, legacy `encryption` /
+    /// `MATRIX_ENCRYPTION`).
+    pub e2ee_mode: E2eeMode,
 }
 
 impl Default for MatrixConfig {
@@ -119,6 +135,8 @@ impl Default for MatrixConfig {
             allowed_rooms: HashSet::new(),
             free_response_rooms: HashSet::new(),
             sync_timeout_ms: DEFAULT_SYNC_TIMEOUT_MS,
+            catch_up_window_seconds: 0,
+            e2ee_mode: E2eeMode::Off,
         }
     }
 }
@@ -282,6 +300,8 @@ impl MatrixConfig {
             sync_timeout_ms: extra_text(extra, "sync_timeout_ms", "MATRIX_SYNC_TIMEOUT_MS", env)
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(defaults.sync_timeout_ms),
+            catch_up_window_seconds: catch_up::resolve_catch_up_window(extra),
+            e2ee_mode: resolve_e2ee_mode(extra, env),
         }
     }
 
@@ -409,8 +429,14 @@ pub struct MatrixPlatform {
     approval_prompts: Mutex<HashMap<String, MatrixApprovalPrompt>>,
     picker_prompts: Mutex<HashMap<String, picker::MatrixPickerPrompt>>,
     picker_timeout: Duration,
+    catch_up_clock: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
+    catch_up_retry_delays: Vec<Duration>,
     authz_env: Option<AuthzEnv>,
     stop: Mutex<Option<CancellationToken>>,
+    crypto: Option<std::sync::Arc<dyn e2ee::MatrixCrypto>>,
+    crypto_state: std::sync::Arc<e2ee::CryptoStateStore>,
+    encrypted_media: Mutex<HashMap<String, Option<e2ee::EncryptedMediaMetadata>>>,
+    warned_encrypted_rooms: Mutex<HashSet<String>>,
 }
 
 impl MatrixPlatform {
@@ -447,9 +473,95 @@ impl MatrixPlatform {
             approval_prompts: Mutex::default(),
             picker_prompts: Mutex::default(),
             picker_timeout: Duration::from_secs(300),
+            catch_up_clock: None,
+            catch_up_retry_delays: vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+            ],
             authz_env: None,
             stop: Mutex::default(),
+            crypto: None,
+            crypto_state: std::sync::Arc::new(e2ee::CryptoStateStore::new()),
+            encrypted_media: Mutex::default(),
+            warned_encrypted_rooms: Mutex::default(),
         })
+    }
+
+    /// Attach the Olm/Megolm crypto backend seam (upstream `client.crypto = olm`).
+    #[must_use]
+    pub fn with_crypto(mut self, crypto: std::sync::Arc<dyn e2ee::MatrixCrypto>) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    /// Replace the crypto state store (cached encryption info + joined rooms + fallback query).
+    #[must_use]
+    pub fn with_crypto_state(mut self, state: std::sync::Arc<e2ee::CryptoStateStore>) -> Self {
+        self.crypto_state = state;
+        self
+    }
+
+    /// Attach a homeserver encryption-info query source for the state store.
+    #[must_use]
+    pub fn with_encryption_source(
+        mut self,
+        source: std::sync::Arc<dyn e2ee::EncryptionInfoSource>,
+    ) -> Self {
+        self.crypto_state = std::sync::Arc::new(e2ee::CryptoStateStore::new().with_source(source));
+        self
+    }
+
+    /// True when E2EE is enabled and a decryptor backend is attached.
+    pub fn e2ee_active(&self) -> bool {
+        self.config.e2ee_mode.enabled() && self.crypto.is_some()
+    }
+
+    /// Verify cross-signing via `MATRIX_RECOVERY_KEY` or bootstrap a recovery key through the
+    /// injected crypto backend (non-fatal at connect).
+    pub async fn setup_e2ee_cross_signing(&self) -> Option<e2ee::CrossSigningOutcome> {
+        let crypto = self.crypto.as_ref()?;
+        if !self.config.e2ee_mode.enabled() {
+            return None;
+        }
+        let env = |name: &str| hermes_config::credentials::get(name);
+        let outcome = e2ee::setup_cross_signing(crypto.as_ref(), &env).await;
+        match &outcome {
+            e2ee::CrossSigningOutcome::Verified => {
+                eprintln!("[matrix] cross-signing verified via recovery key");
+            }
+            e2ee::CrossSigningOutcome::VerificationFailed(error) => {
+                eprintln!("[matrix] recovery key verification failed: {error}");
+            }
+            e2ee::CrossSigningOutcome::BootstrapFailed(error) => {
+                eprintln!("[matrix] cross-signing bootstrap failed (non-fatal): {error}");
+            }
+            e2ee::CrossSigningOutcome::BootstrapSkipped(e2ee::RecoveryKeyTarget::Exists) => {
+                eprintln!(
+                    "[matrix] cross-signing keys are missing, but automatic bootstrap is skipped because MATRIX_RECOVERY_KEY_OUTPUT_FILE already exists and will not be overwritten."
+                );
+            }
+            e2ee::CrossSigningOutcome::BootstrapSkipped(e2ee::RecoveryKeyTarget::Unusable(
+                reason,
+            )) => {
+                eprintln!(
+                    "[matrix] cross-signing keys are missing, but automatic bootstrap is skipped because MATRIX_RECOVERY_KEY_OUTPUT_FILE is not usable: {reason}"
+                );
+            }
+            e2ee::CrossSigningOutcome::BootstrapSkipped(e2ee::RecoveryKeyTarget::NotConfigured) => {
+                eprintln!(
+                    "[matrix] cross-signing keys are missing; configure MATRIX_RECOVERY_KEY or set MATRIX_RECOVERY_KEY_OUTPUT_FILE to write a new recovery key once with mode 0600."
+                );
+            }
+            e2ee::CrossSigningOutcome::Bootstrapped(path) => {
+                eprintln!(
+                    "[matrix] bootstrapped cross-signing; a new recovery key was written to {} with mode 0600. Move it to your secret store and set MATRIX_RECOVERY_KEY for future restarts.",
+                    path.display()
+                );
+            }
+            _ => {}
+        }
+        Some(outcome)
     }
 
     /// Override the lazy expiry window for reaction pickers (default 300s, `ZERO` expires at once).
@@ -457,6 +569,45 @@ impl MatrixPlatform {
     pub fn with_picker_timeout(mut self, timeout: Duration) -> Self {
         self.picker_timeout = timeout;
         self
+    }
+
+    /// Inject the wall clock used for Matrix catch-up windows/checkpoints (tests).
+    #[must_use]
+    pub fn with_clock_secs(mut self, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.catch_up_clock = Some(std::sync::Arc::new(clock));
+        self
+    }
+
+    /// Override the catch-up sync retry delays (tests use empty/zero delays).
+    #[must_use]
+    pub fn with_catch_up_retry_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.catch_up_retry_delays = delays;
+        self
+    }
+
+    fn now_secs(&self) -> f64 {
+        self.catch_up_clock.as_ref().map_or_else(
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0)
+            },
+            |clock| clock(),
+        )
+    }
+
+    fn catch_up_window(&self) -> u64 {
+        let configured = self
+            .extra
+            .get("catch_up_window_seconds")
+            .and_then(|value| match value {
+                Value::Number(number) => number.as_i64(),
+                Value::String(text) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+            .map(|seconds| seconds.clamp(0, catch_up::MAX_CATCH_UP_WINDOW_SECONDS as i64) as u64);
+        configured.unwrap_or(self.config.catch_up_window_seconds)
     }
 
     fn approval_require_sender(&self) -> bool {
@@ -1228,7 +1379,36 @@ impl MatrixPlatform {
             (bytes, filename, mime)
         };
         let size = bytes.len();
-        let mxc = match self.upload_media_bytes(bytes, &filename, &mime).await {
+        let mut upload_data = bytes;
+        let mut encrypted_file = None;
+        if self.room_needs_encrypted_upload(room_id).await {
+            let Some(crypto) = self.crypto.clone() else {
+                return SendResult::failed(
+                    "Matrix: attachment encryption failed: no decryptor attached",
+                    SendErrorKind::Unknown,
+                );
+            };
+            match crypto.encrypt_attachment(&upload_data).await {
+                Ok((ciphertext, metadata)) if metadata.is_object() => {
+                    upload_data = ciphertext;
+                    encrypted_file = Some(metadata);
+                }
+                Ok(_) => {
+                    return SendResult::failed(
+                        "Matrix: attachment encryption failed: invalid encrypted file metadata",
+                        SendErrorKind::Unknown,
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[matrix] attachment encryption failed: {error}");
+                    return SendResult::failed(
+                        format!("Matrix: attachment encryption failed: {error}"),
+                        SendErrorKind::Unknown,
+                    );
+                }
+            }
+        }
+        let mxc = match self.upload_media_bytes(upload_data, &filename, &mime).await {
             Ok(uri) => uri,
             Err(error) => {
                 let mut failed = SendResult::failed(error.to_string(), error.kind());
@@ -1245,9 +1425,19 @@ impl MatrixPlatform {
         let mut content = json!({
             "msgtype": msgtype,
             "body": caption.filter(|value| !value.trim().is_empty()).unwrap_or(&filename),
-            "url": mxc,
             "info": {"mimetype": mime, "size": size},
         });
+        if let Some(encrypted) = encrypted_file {
+            let Some(file) = e2ee::encrypted_file_with_url(encrypted, &mxc) else {
+                return SendResult::failed(
+                    "Matrix: attachment encryption failed: invalid encrypted file metadata",
+                    SendErrorKind::Unknown,
+                );
+            };
+            content["file"] = file;
+        } else {
+            content["url"] = json!(mxc);
+        }
         if attachment.kind == MessageType::Voice {
             content["org.matrix.msc3245.voice"] = json!({});
         }
@@ -1301,6 +1491,15 @@ impl MatrixPlatform {
         }
     }
 
+    /// Whether an outbound upload to *room_id* must be encrypted: E2EE enabled, a decryptor
+    /// loaded, and the state store says the room is encrypted.
+    async fn room_needs_encrypted_upload(&self, room_id: &str) -> bool {
+        if !self.e2ee_active() {
+            return false;
+        }
+        self.crypto_state.is_encrypted(room_id).await
+    }
+
     /// Download and cache an event's `mxc://` attachments into `<profile>/cache/...`.
     pub async fn cache_event_media(&self, event: &mut MessageEvent) {
         let Some(profile) = self.profile.clone() else {
@@ -1314,6 +1513,31 @@ impl MatrixPlatform {
             let Some((server, media_id)) = rest.split_once('/') else {
                 notices.push("attachment: malformed mxc URL".to_owned());
                 continue;
+            };
+            let original_mxc = attachment.location.clone();
+            let encrypted_media = self
+                .encrypted_media
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&original_mxc);
+            let encrypted = match encrypted_media {
+                Some(None) => {
+                    eprintln!(
+                        "[matrix] Encrypted media event missing decryption metadata for {media_id}"
+                    );
+                    notices.push(format!(
+                        "{media_id}: encrypted media is missing decryption metadata"
+                    ));
+                    continue;
+                }
+                Some(Some(metadata)) => {
+                    let Some(crypto) = self.crypto.clone() else {
+                        notices.push(format!("{media_id}: no E2EE decryptor is attached"));
+                        continue;
+                    };
+                    Some((crypto, metadata))
+                }
+                None => None,
             };
             let server = Self::encode_segment(server);
             let media_id = Self::encode_segment(media_id);
@@ -1331,6 +1555,20 @@ impl MatrixPlatform {
             .await
             {
                 Ok(fetched) => {
+                    let bytes = if let Some((crypto, metadata)) = encrypted.as_ref() {
+                        match crypto.decrypt_attachment(&fetched.bytes, metadata).await {
+                            Ok(plaintext) => plaintext,
+                            Err(error) => {
+                                eprintln!(
+                                    "[matrix] Failed to decrypt inbound media {media_id}: {error}"
+                                );
+                                notices.push(format!("{media_id}: {error}"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        fetched.bytes
+                    };
                     let mime = fetched
                         .content_type
                         .or_else(|| attachment.mime_type.clone());
@@ -1350,7 +1588,7 @@ impl MatrixPlatform {
                         .unwrap_or_else(|| {
                             media::extension_for_mime(mime.as_deref().unwrap_or(""), ".bin")
                         });
-                    match media::cache_media_bytes(&profile, kind, &ext, &fetched.bytes) {
+                    match media::cache_media_bytes(&profile, kind, &ext, &bytes) {
                         Ok(path) => {
                             attachment.mime_type = mime;
                             attachment.location = path.to_string_lossy().into_owned();
@@ -1380,11 +1618,11 @@ impl MatrixPlatform {
         }
     }
 
-    async fn run_sync_once(
+    async fn fetch_sync(
         &self,
         since: Option<&str>,
-        inbound: &InboundSender,
-    ) -> Result<Option<String>, MatrixError> {
+        full_state: bool,
+    ) -> Result<Value, MatrixError> {
         let mut url = reqwest::Url::parse(&format!("{}/_matrix/client/v3/sync", self.homeserver()))
             .map_err(|error| MatrixError::transport(error.to_string()))?;
         {
@@ -1392,6 +1630,9 @@ impl MatrixPlatform {
             query.append_pair("timeout", &self.config.sync_timeout_ms.to_string());
             if let Some(since) = since {
                 query.append_pair("since", since);
+            }
+            if full_state {
+                query.append_pair("full_state", "true");
             }
             query.append_pair("filter", r#"{"room":{"timeline":{"limit":50}}}"#);
         }
@@ -1420,10 +1661,209 @@ impl MatrixPlatform {
                 retry_after: None,
             });
         }
+        Ok(payload)
+    }
+
+    #[cfg(test)]
+    async fn run_sync_once(
+        &self,
+        since: Option<&str>,
+        inbound: &InboundSender,
+    ) -> Result<Option<String>, MatrixError> {
+        let payload = self.fetch_sync(since, false).await?;
+        self.process_sync_payload(&payload, inbound, None, false)
+            .await
+    }
+
+    async fn run_sync_once_with(
+        &self,
+        since: Option<&str>,
+        inbound: &InboundSender,
+        catch_up: &mut catch_up::CatchUpRuntime,
+        persist: bool,
+    ) -> Result<Option<String>, MatrixError> {
+        let payload = self.fetch_sync(since, false).await?;
+        self.process_sync_payload(&payload, inbound, Some(catch_up), persist)
+            .await
+    }
+
+    /// Decrypt `m.room.encrypted` timeline events through the injected crypto seam, seed room
+    /// encryption state and collect encrypted-media metadata for the download/cache phase.
+    async fn parse_sync_events_with_crypto(
+        &self,
+        payload: &Value,
+        bot_user_id: &str,
+    ) -> Vec<MessageEvent> {
+        let mut effective = payload.clone();
+        let decryptor = if self.e2ee_active() {
+            self.crypto.clone()
+        } else {
+            None
+        };
+        if let Some(join) = effective
+            .pointer_mut("/rooms/join")
+            .and_then(Value::as_object_mut)
+        {
+            let mut media_updates: Vec<(String, Option<e2ee::EncryptedMediaMetadata>)> = Vec::new();
+            for (room_id, room) in join.iter_mut() {
+                let mut encryption_info = None;
+                for key in ["state", "timeline"] {
+                    for event in room
+                        .get(key)
+                        .and_then(|section| section.get("events"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if event.get("type").and_then(Value::as_str) == Some("m.room.encryption")
+                            && let Some(content) = event.get("content")
+                        {
+                            encryption_info = Some(content.clone());
+                        }
+                    }
+                }
+                if let Some(info) = encryption_info {
+                    self.crypto_state.remember_encryption_info(room_id, info);
+                }
+                let Some(events) = room
+                    .pointer_mut("/timeline/events")
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for event in events.iter_mut() {
+                    if event.get("type").and_then(Value::as_str) != Some("m.room.encrypted") {
+                        continue;
+                    }
+                    let Some(crypto) = decryptor.as_ref() else {
+                        continue;
+                    };
+                    let original = event.clone();
+                    let event_id = original
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    match crypto.decrypt_room_event(room_id, &original).await {
+                        Ok(Some(mut decrypted)) => {
+                            if let Some(object) = decrypted.as_object_mut() {
+                                for key in ["event_id", "sender", "origin_server_ts"] {
+                                    if !object.contains_key(key)
+                                        && let Some(value) = original.get(key)
+                                    {
+                                        object.insert(key.to_owned(), value.clone());
+                                    }
+                                }
+                            }
+                            *event = decrypted;
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "[matrix] could not decrypt event {event_id} in {room_id}: no room key"
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[matrix] failed to decrypt event {event_id} in {room_id}: {error}"
+                            );
+                        }
+                    }
+                }
+                for event in events.iter() {
+                    let Some(content) = event.get("content") else {
+                        continue;
+                    };
+                    let msgtype = content.get("msgtype").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(msgtype, "m.image" | "m.file" | "m.audio" | "m.video") {
+                        continue;
+                    }
+                    let Some(file) = content.get("file").filter(|file| file.is_object()) else {
+                        continue;
+                    };
+                    let Some(url) = file.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let event_id = event.get("event_id").and_then(Value::as_str).unwrap_or("");
+                    if !url.starts_with("mxc://") {
+                        eprintln!(
+                            "[matrix] Rejecting inbound encrypted media {event_id} with non-MXC URL"
+                        );
+                        continue;
+                    }
+                    let parsed = e2ee::parse_encrypted_media_metadata(file);
+                    if parsed.is_none() {
+                        eprintln!(
+                            "[matrix] Encrypted media event missing decryption metadata for {event_id}"
+                        );
+                    }
+                    media_updates.push((url.to_owned(), parsed));
+                }
+            }
+            if !media_updates.is_empty() {
+                let mut map = self
+                    .encrypted_media
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.len().saturating_add(media_updates.len()) > 512 {
+                    map.clear();
+                }
+                for (url, metadata) in media_updates {
+                    map.insert(url, metadata);
+                }
+            }
+        }
+        parse_sync(&effective, bot_user_id, &self.config, &self.extra)
+    }
+
+    async fn process_sync_payload(
+        &self,
+        payload: &Value,
+        inbound: &InboundSender,
+        mut catch_up: Option<&mut catch_up::CatchUpRuntime>,
+        persist: bool,
+    ) -> Result<Option<String>, MatrixError> {
         let next_batch = payload
             .get("next_batch")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if persist
+            && let Some(runtime) = catch_up.as_deref()
+            && runtime.window > 0
+            && !runtime.user_id.is_empty()
+            && let Some(profile) = self.profile.as_deref()
+            && let Some(token) = next_batch.as_deref()
+            && let Err(error) =
+                catch_up::save_checkpoint(profile, &runtime.user_id, token, self.now_secs())
+        {
+            eprintln!(
+                "[matrix] could not save catch-up checkpoint {}: {error}",
+                catch_up::checkpoint_path(profile).display()
+            );
+        }
+        let limited = catch_up::limited_timeline_rooms(payload);
+        if !limited.is_empty() {
+            eprintln!(
+                "[matrix] limited catch-up timelines (gaps not recovered): {}",
+                limited.join(", ")
+            );
+        }
+        {
+            let mut warned = self
+                .warned_encrypted_rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for warning in e2ee::encrypted_drop_warnings(
+                payload,
+                self.e2ee_active(),
+                self.config.e2ee_mode,
+                &mut warned,
+            ) {
+                eprintln!("{warning}");
+            }
+        }
+        if let Some(join) = payload.pointer("/rooms/join").and_then(Value::as_object) {
+            self.crypto_state.set_joined_rooms(join.keys().cloned());
+        }
         let bot_user_id = self.user_id().unwrap_or_default();
         let auto_join = match self.extra.get("auto_join_invites") {
             Some(Value::Bool(flag)) => *flag,
@@ -1434,7 +1874,7 @@ impl MatrixPlatform {
             _ => true,
         };
         if auto_join {
-            for invite in pending_invites(&payload, &bot_user_id) {
+            for invite in pending_invites(payload, &bot_user_id) {
                 if !self.inviter_authorized(&invite.inviter, &invite.room_id) {
                     eprintln!(
                         "[matrix] rejecting invite to {} from unauthorized inviter {}",
@@ -1454,8 +1894,10 @@ impl MatrixPlatform {
                 }
             }
         }
-        self.handle_reactions(&payload, &bot_user_id).await;
-        let events = parse_sync(&payload, &bot_user_id, &self.config, &self.extra);
+        self.handle_reactions(payload, &bot_user_id).await;
+        let events = self
+            .parse_sync_events_with_crypto(payload, &bot_user_id)
+            .await;
         for mut event in events {
             let event_id = event.message_id.clone().unwrap_or_default();
             {
@@ -1464,6 +1906,16 @@ impl MatrixPlatform {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !seen.insert(&event_id) {
+                    continue;
+                }
+            }
+            if let Some(runtime) = catch_up.as_deref_mut() {
+                let exempt = runtime.take_exemption(&event_id);
+                if !exempt
+                    && let Some(timestamp) = event.timestamp
+                    && timestamp < runtime.startup_ts - 5.0
+                {
+                    runtime.count_skip(runtime.startup_ts - timestamp);
                     continue;
                 }
             }
@@ -2101,6 +2553,18 @@ impl Platform for MatrixPlatform {
     }
 
     async fn connect(&self) -> Result<bool> {
+        if self.config.e2ee_mode == e2ee::E2eeMode::Required && self.crypto.is_none() {
+            bail!(
+                "Matrix: E2EE is required but no decryptor backend is available. {}. Refusing to connect — encrypted rooms would silently fail.",
+                e2ee::E2EE_INSTALL_HINT
+            );
+        }
+        if self.config.e2ee_mode == e2ee::E2eeMode::Optional && self.crypto.is_none() {
+            eprintln!(
+                "[matrix] E2EE optional but no decryptor backend is available. Continuing without encrypted-room support. {}",
+                e2ee::E2EE_INSTALL_HINT
+            );
+        }
         let token = self.token();
         if !token.is_empty() {
             match self
@@ -2131,6 +2595,7 @@ impl Platform for MatrixPlatform {
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(device_id.to_owned());
                     }
+                    self.setup_e2ee_cross_signing().await;
                     return Ok(true);
                 }
                 Err(error) if error.is_auth_failure() => {
@@ -2184,6 +2649,7 @@ impl Platform for MatrixPlatform {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(device_id.to_owned());
         }
+        self.setup_e2ee_cross_signing().await;
         Ok(true)
     }
 
@@ -2206,7 +2672,111 @@ impl Platform for MatrixPlatform {
             .stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
+        let window = self.catch_up_window();
+        let user_id = self.user_id().unwrap_or_default();
+        let startup_ts = self.now_secs();
+        let mut runtime = catch_up::CatchUpRuntime::new(window, user_id.clone(), startup_ts);
+        let persist = window > 0 && self.profile.is_some() && !user_id.is_empty();
         let mut since: Option<String> = None;
+        let mut initial_reported = false;
+        if let Some(profile) = self.profile.as_deref() {
+            if window == 0 {
+                if let Err(error) = catch_up::remove_checkpoint(profile) {
+                    eprintln!(
+                        "[matrix] could not remove disabled catch-up checkpoint {}: {error}",
+                        catch_up::checkpoint_path(profile).display()
+                    );
+                }
+            } else if persist
+                && let Some((token, saved_at)) = catch_up::load_since(profile, &user_id)
+            {
+                let mut retries = 0usize;
+                loop {
+                    let fetched = tokio::select! {
+                        () = shutdown.cancelled() => return Ok(()),
+                        () = stop.cancelled() => return Ok(()),
+                        result = self.fetch_sync(Some(&token), true) => result,
+                    };
+                    match fetched {
+                        Ok(payload) if payload.is_object() => {
+                            let exemptions = catch_up::select_catch_up_ids(
+                                &payload, startup_ts, window, saved_at, &user_id,
+                            );
+                            runtime.set_exemptions(exemptions);
+                            let limited = catch_up::limited_timeline_rooms(&payload);
+                            if !limited.is_empty() {
+                                eprintln!(
+                                    "[matrix] limited catch-up timelines (gaps not recovered): {}",
+                                    limited.join(", ")
+                                );
+                            }
+                            let next = self
+                                .process_sync_payload(&payload, &inbound, Some(&mut runtime), true)
+                                .await?;
+                            if let Some(summary) =
+                                runtime.report_initial_sync_with_e2ee(self.e2ee_active())
+                            {
+                                eprintln!("{summary}");
+                            }
+                            initial_reported = true;
+                            if next.is_some() {
+                                since = next;
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "[matrix] saved catch-up cursor rejected; falling back to initial sync"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            if catch_up::cursor_rejected(Some(error.status)) {
+                                eprintln!(
+                                    "[matrix] saved catch-up cursor rejected; falling back to initial sync"
+                                );
+                                break;
+                            }
+                            let rate_limited = catch_up::is_rate_limited(
+                                Some(error.status),
+                                error.errcode.as_deref(),
+                            );
+                            if catch_up::should_fail_connect_rate_limited(
+                                rate_limited,
+                                retries,
+                                self.catch_up_retry_delays.len(),
+                            ) {
+                                bail!(
+                                    "Matrix catch-up sync still rate-limited; the saved cursor is kept and the reconnect retries it: {}",
+                                    self.redact(&error.to_string())
+                                );
+                            }
+                            if retries >= self.catch_up_retry_delays.len() {
+                                eprintln!(
+                                    "[matrix] catch-up sync failed {} times; falling back to initial sync, so messages sent while the gateway was offline are not replayed: {}",
+                                    retries + 1,
+                                    self.redact(&error.to_string())
+                                );
+                                break;
+                            }
+                            let delay = self
+                                .catch_up_retry_delays
+                                .get(retries)
+                                .copied()
+                                .unwrap_or_default();
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    () = shutdown.cancelled() => return Ok(()),
+                                    () = stop.cancelled() => return Ok(()),
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            retries += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut backoff = Duration::from_secs(1);
         loop {
             if shutdown.is_cancelled() || stop.is_cancelled() {
@@ -2215,10 +2785,21 @@ impl Platform for MatrixPlatform {
             let result = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 () = stop.cancelled() => return Ok(()),
-                result = self.run_sync_once(since.as_deref(), &inbound) => result,
+                result = self.run_sync_once_with(since.as_deref(), &inbound, &mut runtime, persist) => result,
             };
             match result {
                 Ok(next) => {
+                    if !initial_reported {
+                        if let Some(summary) =
+                            runtime.report_initial_sync_with_e2ee(self.e2ee_active())
+                        {
+                            eprintln!("{summary}");
+                        }
+                        initial_reported = true;
+                    }
+                    if let Some(summary) = runtime.flush_backlog() {
+                        eprintln!("{summary}");
+                    }
                     if next.is_some() {
                         since = next;
                     }

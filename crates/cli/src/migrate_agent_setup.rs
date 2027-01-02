@@ -175,7 +175,7 @@ impl PluginInstaller for BuiltInPluginInstaller {
     }
 
     fn update(&mut self, root: &Path, name: &str) -> Result<()> {
-        crate::plugins_cmd::update(root, Some(name), false, false, false)?;
+        crate::plugins_cmd::update(root, Some(name), false, false, false, false)?;
         Ok(())
     }
 }

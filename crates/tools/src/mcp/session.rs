@@ -393,7 +393,7 @@ fn connection_options(
     if server.response_cache {
         options.response_cache = Some(Arc::new(super::response_cache::FileResponseCache::new(
             profile.to_path_buf(),
-            super::response_cache::ResponseCacheConfig::default(),
+            super::response_cache::response_cache_config_for_server(profile, server),
         )));
     }
     if server.sampling.enabled {

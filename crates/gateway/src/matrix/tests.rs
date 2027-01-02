@@ -156,6 +156,13 @@ async fn handler(
         return axum::Json(json!({"content_uri": "mxc://example.org/up1"})).into_response();
     }
     if method == Method::GET && path.contains("/media/download/") {
+        if path.contains("encpic") {
+            return (
+                [("content-type", "image/png")],
+                b"enc:\x89PNG\r\n\x1a\nplain".to_vec(),
+            )
+                .into_response();
+        }
         return (
             [("content-type", "image/png")],
             b"\x89PNG\r\n\x1a\nmxc".to_vec(),
@@ -1687,4 +1694,726 @@ async fn send_multiple_images_uploads_each_image_with_position_captions() {
             .await;
     assert!(!empty.success);
     assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+}
+
+#[tokio::test]
+async fn catch_up_window_resumes_saved_cursor_and_replays_offline_events_once() {
+    let (fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000.0_f64;
+    let user = "@bot:example.org";
+    super::catch_up::save_checkpoint(profile.path(), user, "s0", now - 120.0).unwrap();
+    let mut cfg = config(&base);
+    cfg.catch_up_window_seconds = 3600;
+    let platform = Arc::new(
+        MatrixPlatform::new(cfg.clone())
+            .unwrap()
+            .with_profile(profile.path())
+            .with_clock_secs(move || now)
+            .with_catch_up_retry_delays(Vec::new()),
+    );
+    assert!(platform.connect().await.unwrap());
+    let event = |index: usize, age: f64| {
+        json!({
+            "event_id": format!("$e{index}"),
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "origin_server_ts": ((now - age) * 1000.0) as i64,
+            "content": {"msgtype": "m.text", "body": format!("hello {index}")},
+        })
+    };
+    let sync = sync_for_room(
+        "!dm:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![event(0, 60.0), event(1, 3601.0), event(2, 60.0)],
+    );
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let platform_listen = platform.clone();
+    let shutdown_listen = shutdown.clone();
+    let listener =
+        tokio::spawn(async move { platform_listen.listen(sender, shutdown_listen).await });
+    let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text, "hello 0");
+    let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.text, "hello 2");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), receiver.recv())
+            .await
+            .is_err(),
+        "event outside the catch-up window must stay dropped"
+    );
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let calls = fake.calls_matching("GET", "/sync");
+    let first_query = calls[0].query.as_deref().unwrap();
+    assert!(first_query.contains("since=s0"), "{first_query}");
+    assert!(first_query.contains("full_state=true"), "{first_query}");
+    let (resumed_token, saved_at) =
+        super::catch_up::load_since(profile.path(), user).expect("checkpoint updated");
+    assert_ne!(resumed_token, "s0");
+    assert_eq!(saved_at, now);
+
+    // Second start resumes from the persisted cursor and replays none of the already-seen events.
+    let before = fake.calls_matching("GET", "/sync").len();
+    let mut sync2 = sync_for_room(
+        "!dm:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![event(0, 60.0), event(2, 60.0)],
+    );
+    sync2["next_batch"] = json!("s2");
+    fake.syncs.lock().unwrap().push_back(sync2);
+    let platform2 = Arc::new(
+        MatrixPlatform::new(cfg)
+            .unwrap()
+            .with_profile(profile.path())
+            .with_clock_secs(move || now)
+            .with_catch_up_retry_delays(Vec::new()),
+    );
+    assert!(platform2.connect().await.unwrap());
+    let (sender2, mut receiver2) = mpsc::channel(8);
+    let shutdown2 = CancellationToken::new();
+    let platform_listen2 = platform2.clone();
+    let shutdown_listen2 = shutdown2.clone();
+    let listener2 =
+        tokio::spawn(async move { platform_listen2.listen(sender2, shutdown_listen2).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(180), receiver2.recv())
+            .await
+            .is_err()
+    );
+    shutdown2.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let calls2 = fake.calls_matching("GET", "/sync");
+    let resumed_query = calls2[before].query.as_deref().unwrap();
+    assert!(
+        resumed_query.contains(&format!("since={resumed_token}")),
+        "{resumed_query}"
+    );
+    assert!(resumed_query.contains("full_state=true"), "{resumed_query}");
+    let (after_second, _) = super::catch_up::load_since(profile.path(), user).unwrap();
+    assert_ne!(after_second, resumed_token);
+}
+
+#[tokio::test]
+async fn catch_up_rate_limit_keeps_cursor_and_mixed_retry_recovers() {
+    let (fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000.0_f64;
+    let user = "@bot:example.org";
+    super::catch_up::save_checkpoint(profile.path(), user, "s0", now - 120.0).unwrap();
+    let checkpoint_before =
+        std::fs::read(super::catch_up::checkpoint_path(profile.path())).unwrap();
+    for _ in 0..4 {
+        fake.fail(
+            "/sync",
+            429,
+            json!({"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 100}),
+        );
+    }
+    let mut cfg = config(&base);
+    cfg.catch_up_window_seconds = 3600;
+    let throttled = Arc::new(
+        MatrixPlatform::new(cfg.clone())
+            .unwrap()
+            .with_profile(profile.path())
+            .with_clock_secs(move || now)
+            .with_catch_up_retry_delays(vec![Duration::ZERO, Duration::ZERO, Duration::ZERO]),
+    );
+    assert!(throttled.connect().await.unwrap());
+    let (sender, _receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let error = tokio::time::timeout(Duration::from_secs(2), throttled.listen(sender, shutdown))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rate-limited"), "{error}");
+    assert_eq!(
+        std::fs::read(super::catch_up::checkpoint_path(profile.path())).unwrap(),
+        checkpoint_before,
+        "a throttled catch-up must keep the saved cursor byte-for-byte"
+    );
+    let throttled_calls = fake.calls_matching("GET", "/sync");
+    assert_eq!(throttled_calls.len(), 4);
+    assert!(
+        throttled_calls
+            .iter()
+            .all(|call| call.query.as_deref().unwrap().contains("since=s0"))
+    );
+
+    // Mixed 429/502 failures retry on the same cursor and then deliver the offline message.
+    for (status, body) in [
+        (
+            429,
+            json!({"errcode": "M_LIMIT_EXCEEDED", "error": "slow down"}),
+        ),
+        (502, json!({"error": "bad gateway"})),
+        (502, json!({"error": "bad gateway again"})),
+    ] {
+        fake.fail("/sync", status, body);
+    }
+    let mut sync = sync_for_room(
+        "!dm:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![json!({
+            "event_id": "$offline",
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "origin_server_ts": ((now - 30.0) * 1000.0) as i64,
+            "content": {"msgtype": "m.text", "body": "offline hello"},
+        })],
+    );
+    sync["next_batch"] = json!("s1");
+    fake.syncs.lock().unwrap().push_back(sync);
+    let before = fake.calls_matching("GET", "/sync").len();
+    let retried = Arc::new(
+        MatrixPlatform::new(cfg)
+            .unwrap()
+            .with_profile(profile.path())
+            .with_clock_secs(move || now)
+            .with_catch_up_retry_delays(vec![Duration::ZERO, Duration::ZERO, Duration::ZERO]),
+    );
+    assert!(retried.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let platform_listen = retried.clone();
+    let shutdown_listen = shutdown.clone();
+    let listener =
+        tokio::spawn(async move { platform_listen.listen(sender, shutdown_listen).await });
+    let delivered = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.text, "offline hello");
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let calls = fake.calls_matching("GET", "/sync");
+    assert!(calls.len() >= before + 4);
+    for call in &calls[before..before + 4] {
+        assert!(
+            call.query.as_deref().unwrap().contains("since=s0"),
+            "retries must ride out on the same saved cursor"
+        );
+    }
+    assert_eq!(
+        super::catch_up::load_since(profile.path(), user),
+        Some(("s1".to_owned(), now))
+    );
+}
+
+#[tokio::test]
+async fn catch_up_rejected_cursor_falls_back_to_tokenless_sync() {
+    let (fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000.0_f64;
+    let user = "@bot:example.org";
+    super::catch_up::save_checkpoint(profile.path(), user, "s0", now - 120.0).unwrap();
+    fake.fail(
+        "/sync",
+        400,
+        json!({"errcode": "M_UNKNOWN_POS", "error": "unknown since token"}),
+    );
+    let mut cfg = config(&base);
+    cfg.catch_up_window_seconds = 3600;
+    let platform = Arc::new(
+        MatrixPlatform::new(cfg)
+            .unwrap()
+            .with_profile(profile.path())
+            .with_clock_secs(move || now)
+            .with_catch_up_retry_delays(vec![Duration::ZERO]),
+    );
+    assert!(platform.connect().await.unwrap());
+    let mut sync = sync_for_room(
+        "!dm:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![json!({
+            "event_id": "$fresh",
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "origin_server_ts": (now * 1000.0) as i64,
+            "content": {"msgtype": "m.text", "body": "fresh hello"},
+        })],
+    );
+    sync["next_batch"] = json!("s9");
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let platform_listen = platform.clone();
+    let shutdown_listen = shutdown.clone();
+    let listener =
+        tokio::spawn(async move { platform_listen.listen(sender, shutdown_listen).await });
+    let delivered = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.text, "fresh hello");
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let calls = fake.calls_matching("GET", "/sync");
+    assert!(calls[0].query.as_deref().unwrap().contains("since=s0"));
+    assert!(!calls[1].query.as_deref().unwrap().contains("since="));
+    assert_eq!(
+        super::catch_up::load_since(profile.path(), user),
+        Some(("s9".to_owned(), now))
+    );
+}
+
+#[tokio::test]
+async fn send_only_matrix_connect_leaves_the_offline_checkpoint_untouched() {
+    let (_fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000.0_f64;
+    let user = "@bot:example.org";
+    super::catch_up::save_checkpoint(profile.path(), user, "s0", now - 120.0).unwrap();
+    let checkpoint = std::fs::read(super::catch_up::checkpoint_path(profile.path())).unwrap();
+    let mut cfg = config(&base);
+    cfg.catch_up_window_seconds = 3600;
+    let sender_adapter = MatrixPlatform::new(cfg)
+        .unwrap()
+        .with_profile(profile.path())
+        .with_clock_secs(move || now);
+    assert!(sender_adapter.connect().await.unwrap());
+    assert_eq!(
+        std::fs::read(super::catch_up::checkpoint_path(profile.path())).unwrap(),
+        checkpoint
+    );
+}
+
+#[tokio::test]
+async fn picker_prompt_authority_binds_opener_approvers_and_admins() {
+    let (fake, base) = matrix_server().await;
+    let extra = BTreeMap::from([(
+        "group_allow_admin_from".to_owned(),
+        json!(["@admin:example.org"]),
+    )]);
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_extra(extra)
+            .with_env(Arc::new(|name: &str| {
+                (name == "MATRIX_ALLOWED_USERS")
+                    .then(|| "@alice:example.org,@bob:example.org,@admin:example.org".to_owned())
+            })),
+    );
+    assert!(platform.connect().await.unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let callback_calls = calls.clone();
+    let callback: ModelSelectedCallback = Arc::new(move |room, model, provider| {
+        let calls = callback_calls.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push((room, model, provider));
+            Ok("✅ Model switched".to_owned())
+        })
+    });
+    let providers = vec![json!({
+        "slug": "p1", "name": "Provider One", "models": ["p1/a", "p1/b"],
+    })];
+    let result = platform
+        .send_model_picker(
+            "!room:example.org",
+            &providers,
+            "p1/a",
+            "p1",
+            "sess-auth",
+            Some(callback.clone()),
+            Some(&json!({
+                "prompt_authority": {
+                    "requester_id": "@alice:example.org",
+                    "requester_name": "Alice",
+                    "chat_type": "group",
+                    "approvers": [],
+                }
+            })),
+        )
+        .await;
+    assert!(result.success, "{:?}", result.error);
+    let prompt_event = result.message_id.clone().unwrap();
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![
+            reaction_event(
+                "$ra1",
+                "@bob:example.org",
+                &prompt_event,
+                MATRIX_MODEL_PICKER_REACTIONS[0],
+            ),
+            reaction_event(
+                "$ra2",
+                "@admin:example.org",
+                &prompt_event,
+                MATRIX_MODEL_PICKER_REACTIONS[1],
+            ),
+        ],
+        "s-authority",
+    )
+    .await;
+    let bodies: Vec<String> = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .into_iter()
+        .filter_map(|call| call.body["body"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|text| text == "Only Alice can answer this approval."),
+        "{bodies:?}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(
+            "!room:example.org".to_owned(),
+            "p1/b".to_owned(),
+            "p1".to_owned()
+        )]
+    );
+
+    // A listed approver named in prompt_authority may also answer.
+    let result = platform
+        .send_model_picker(
+            "!room:example.org",
+            &providers,
+            "p1/a",
+            "p1",
+            "sess-auth-2",
+            Some(callback),
+            Some(&json!({
+                "prompt_authority": {
+                    "requester_id": "@alice:example.org",
+                    "chat_type": "group",
+                    "approvers": ["@bob:example.org"],
+                }
+            })),
+        )
+        .await;
+    assert!(result.success, "{:?}", result.error);
+    let prompt_event = result.message_id.clone().unwrap();
+    run_reaction_sync(
+        &platform,
+        &fake,
+        vec![reaction_event(
+            "$ra3",
+            "@bob:example.org",
+            &prompt_event,
+            MATRIX_MODEL_PICKER_REACTIONS[0],
+        )],
+        "s-approver",
+    )
+    .await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+// ----- E2EE protocol seams: mode, state store, encrypted upload/media, drops, backlog -----
+
+struct E2eeFakeCrypto;
+
+#[async_trait::async_trait]
+impl MatrixCrypto for E2eeFakeCrypto {
+    async fn decrypt_room_event(
+        &self,
+        _room_id: &str,
+        event: &Value,
+    ) -> Result<Option<Value>, String> {
+        let content = event
+            .pointer("/content/x_test_decrypted")
+            .cloned()
+            .unwrap_or_else(|| json!({"msgtype": "m.text", "body": "decrypted"}));
+        Ok(Some(json!({
+            "event_id": event.get("event_id").cloned().unwrap_or(Value::Null),
+            "sender": event.get("sender").cloned().unwrap_or(Value::Null),
+            "type": "m.room.message",
+            "content": content,
+        })))
+    }
+
+    async fn encrypt_attachment(&self, plaintext: &[u8]) -> Result<(Vec<u8>, Value), String> {
+        if plaintext == b"fail" {
+            return Err("fake encryption failure".to_owned());
+        }
+        let mut ciphertext = b"enc:".to_vec();
+        ciphertext.extend_from_slice(plaintext);
+        Ok((
+            ciphertext,
+            json!({
+                "v": "v2",
+                "key": {"k": "key"},
+                "iv": "iv",
+                "hashes": {"sha256": "hash"},
+            }),
+        ))
+    }
+
+    async fn decrypt_attachment(
+        &self,
+        ciphertext: &[u8],
+        metadata: &EncryptedMediaMetadata,
+    ) -> Result<Vec<u8>, String> {
+        if metadata.key != "key" || metadata.iv != "iv" || metadata.sha256 != "hash" {
+            return Err("invalid encrypted media metadata".to_owned());
+        }
+        ciphertext
+            .strip_prefix(b"enc:")
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "ciphertext had no fake prefix".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn e2ee_mode_required_refuses_connect_without_decryptor() {
+    let mut required = config("http://127.0.0.1:1");
+    required.e2ee_mode = E2eeMode::Required;
+    let platform = MatrixPlatform::new(required).unwrap();
+    let error = platform.connect().await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("E2EE is required"), "{text}");
+    assert!(text.contains("matrix-e2ee"), "{text}");
+
+    // Parsed from platform extra/env with legacy encryption compatibility.
+    let extra = BTreeMap::from([("e2ee_mode".into(), json!("required"))]);
+    let parsed = MatrixConfig::from_extra(&extra, &|_| None);
+    assert_eq!(parsed.e2ee_mode, E2eeMode::Required);
+    let legacy = BTreeMap::from([("encryption".into(), json!(true))]);
+    assert_eq!(
+        MatrixConfig::from_extra(&legacy, &|_| None).e2ee_mode,
+        E2eeMode::Required
+    );
+    assert_eq!(
+        MatrixConfig::from_extra(&BTreeMap::new(), &|name| {
+            (name == "MATRIX_E2EE_MODE").then(|| "optional".to_owned())
+        })
+        .e2ee_mode,
+        E2eeMode::Optional
+    );
+}
+
+#[tokio::test]
+async fn encrypted_upload_wraps_attachment_and_errors_cleanly() {
+    let (fake, base) = matrix_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("secret.png");
+    std::fs::write(&file, b"plain-bytes").unwrap();
+    let state = Arc::new(CryptoStateStore::new());
+    state.remember_encryption_info(
+        "!room:example.org",
+        json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+    );
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    let platform = MatrixPlatform::new(cfg)
+        .unwrap()
+        .with_crypto(Arc::new(E2eeFakeCrypto))
+        .with_crypto_state(state);
+    assert!(platform.connect().await.unwrap());
+    let media = |name: &str, path: &std::path::Path| MediaAttachment {
+        kind: MessageType::Photo,
+        location: path.to_string_lossy().into_owned(),
+        mime_type: Some("image/png".into()),
+        file_name: Some(name.to_owned()),
+    };
+
+    let sent = platform
+        .send_media_with(
+            "!room:example.org",
+            &media("secret.png", &file),
+            Some("caption"),
+            None,
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let upload = fake.calls_matching("POST", "/upload").pop().unwrap();
+    assert_eq!(upload.raw, b"enc:plain-bytes");
+    assert_eq!(upload.content_type, "image/png");
+    let event = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(event.body["msgtype"], json!("m.image"));
+    assert_eq!(event.body["body"], json!("caption"));
+    assert_eq!(event.body["info"]["size"], json!(11));
+    assert!(event.body.get("url").is_none(), "{}", event.body);
+    assert_eq!(event.body["file"]["url"], json!("mxc://example.org/up1"));
+    assert_eq!(event.body["file"]["key"]["k"], json!("key"));
+    assert_eq!(event.body["file"]["iv"], json!("iv"));
+    assert_eq!(event.body["file"]["hashes"]["sha256"], json!("hash"));
+
+    // Unencrypted room keeps the plaintext upload + top-level url payload.
+    let plain = platform
+        .send_media_with(
+            "!plain:example.org",
+            &media("secret.png", &file),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(plain.success, "{:?}", plain.error);
+    let upload = fake.calls_matching("POST", "/upload").pop().unwrap();
+    assert_eq!(upload.raw, b"plain-bytes");
+    let event = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(event.body["url"], json!("mxc://example.org/up1"));
+    assert!(event.body.get("file").is_none(), "{}", event.body);
+
+    // Encryption failure aborts before any upload.
+    let failing = directory.path().join("failing.png");
+    std::fs::write(&failing, b"fail").unwrap();
+    let uploads_before = fake.calls_matching("POST", "/upload").len();
+    let failed = platform
+        .send_media_with(
+            "!room:example.org",
+            &media("failing.png", &failing),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(!failed.success);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("attachment encryption failed"),
+        "{:?}",
+        failed.error
+    );
+    assert_eq!(fake.calls_matching("POST", "/upload").len(), uploads_before);
+}
+
+#[tokio::test]
+async fn sync_decrypts_events_and_encrypted_media_through_the_crypto_seam() {
+    let (fake, base) = matrix_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    cfg.require_mention = false;
+    let platform = MatrixPlatform::new(cfg)
+        .unwrap()
+        .with_crypto(Arc::new(E2eeFakeCrypto))
+        .with_profile(directory.path())
+        .with_allow_private_urls(true);
+    assert!(platform.connect().await.unwrap());
+
+    let encrypted_event = json!({
+        "event_id": "$enc1",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "ciphertext": "opaque",
+            "x_test_decrypted": {
+                "msgtype": "m.image",
+                "body": "enc.png",
+                "file": {
+                    "url": "mxc://example.org/encpic",
+                    "key": {"k": "key"},
+                    "iv": "iv",
+                    "hashes": {"sha256": "hash"},
+                },
+                "info": {"mimetype": "image/png"},
+            },
+        },
+    });
+    let missing_metadata_event = json!({
+        "event_id": "$enc2",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "ciphertext": "opaque",
+            "x_test_decrypted": {
+                "msgtype": "m.image",
+                "body": "broken.png",
+                "file": {"url": "mxc://example.org/encpic2"},
+                "info": {"mimetype": "image/png"},
+            },
+        },
+    });
+    let sync = sync_for_room(
+        "!room:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![encrypted_event, missing_metadata_event],
+    );
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, mut receiver) = mpsc::channel(4);
+    let next = platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(next.is_some());
+    let first = receiver.recv().await.unwrap();
+    assert_eq!(first.text, "");
+    assert_eq!(first.media.len(), 1);
+    let cached = PathBuf::from(&first.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert_eq!(std::fs::read(&cached).unwrap(), b"\x89PNG\r\n\x1a\nplain");
+    let download = fake
+        .calls_matching("GET", "/media/download/example.org/encpic")
+        .pop()
+        .unwrap();
+    assert!(download.authorized);
+
+    let second = receiver.recv().await.unwrap();
+    assert!(
+        second.text.contains("missing decryption metadata"),
+        "{}",
+        second.text
+    );
+    assert_eq!(second.media[0].location, "mxc://example.org/encpic2");
+}
+
+#[tokio::test]
+async fn sync_warns_once_for_encrypted_drops_without_decryptor() {
+    let (fake, base) = matrix_server().await;
+    let mut cfg = config(&base);
+    cfg.e2ee_mode = E2eeMode::Optional;
+    let platform = MatrixPlatform::new(cfg).unwrap();
+    let encrypted = json!({
+        "event_id": "$drop1",
+        "type": "m.room.encrypted",
+        "sender": "@alice:example.org",
+        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "opaque"},
+    });
+    let sync = sync_for_room(
+        "!enc:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![encrypted],
+    );
+    fake.syncs.lock().unwrap().extend([sync.clone(), sync]);
+    let (sender, mut receiver) = mpsc::channel(4);
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(
+        platform
+            .warned_encrypted_rooms
+            .lock()
+            .unwrap()
+            .contains("!enc:example.org")
+    );
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert_eq!(platform.warned_encrypted_rooms.lock().unwrap().len(), 1);
+    assert!(receiver.try_recv().is_err());
 }

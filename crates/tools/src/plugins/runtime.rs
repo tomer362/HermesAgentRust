@@ -134,4 +134,27 @@ impl TurnHooks for ProfileHookRuntime {
         }
         payload
     }
+
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.plugin_host
+            .as_ref()
+            .is_some_and(|host| TurnHooks::stream_reasoning_deltas(host.as_ref()))
+    }
+
+    async fn resolve_session_env(
+        &self,
+        session_id: &str,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
+        match &self.plugin_host {
+            Some(host) => host.resolve_session_env(session_id).await,
+            None => std::collections::BTreeMap::new(),
+        }
+    }
+
+    async fn session_env_names(&self) -> std::collections::BTreeSet<String> {
+        match &self.plugin_host {
+            Some(host) => host.session_env_names().await,
+            None => std::collections::BTreeSet::new(),
+        }
+    }
 }

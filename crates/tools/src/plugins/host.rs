@@ -22,6 +22,7 @@
 //! * `plugins.entries.<key>.trust: untrusted` forces approval for non-read-only plugin tools.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +108,8 @@ pub struct PluginRuntimeOptions {
     pub host_tool_dispatcher: Option<Arc<dyn HostToolDispatch>>,
     /// Optional host-side backend for the trust-gated `ctx.llm` facade.
     pub llm_backend: Option<Arc<dyn PluginLlmBackend>>,
+    /// Forward reasoning deltas to `on_stream_delta` (`plugins.stream_reasoning_deltas`).
+    pub stream_reasoning_deltas: bool,
 }
 
 impl PluginRuntimeOptions {
@@ -157,6 +160,11 @@ impl PluginRuntimeOptions {
             discovery: PluginDiscoveryOptions::from_env(),
             host_tool_dispatcher: None,
             llm_backend: None,
+            stream_reasoning_deltas: doc::get_path(config, "plugins.stream_reasoning_deltas")
+                .ok()
+                .flatten()
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 }
@@ -250,6 +258,20 @@ pub struct PluginCliCommandRegistration {
 pub struct PluginSessionEnvRegistration {
     pub plugin_key: String,
     pub names: Vec<String>,
+}
+
+/// One plugin language-pack layer (`ctx.register_locale` / `ctx.register_locale_dir` or a
+/// manifest-only `provides_locales` pack). `messages` is the flattened `dotted.key -> text`
+/// catalog; layers merge in load order with the last writer winning key by key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLocaleRegistration {
+    pub plugin_key: String,
+    pub lang: String,
+    pub surface: String,
+    pub messages: BTreeMap<String, String>,
+    pub source: String,
+    pub endonym: Option<String>,
+    pub rtl: bool,
 }
 
 /// One native MCP server config contributed by a portable `plugin.json` package (`mcp.json`).
@@ -488,6 +510,7 @@ struct AppliedRegistrations {
     cli_commands: Vec<PluginCliCommandRegistration>,
     automation_blueprints: Vec<PluginAutomationBlueprint>,
     session_env: Vec<PluginSessionEnvRegistration>,
+    locales: Vec<PluginLocaleRegistration>,
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
@@ -504,6 +527,7 @@ struct LoadedPlugin {
     cli_commands: Vec<PluginCliCommandRegistration>,
     automation_blueprints: Vec<PluginAutomationBlueprint>,
     session_env: Vec<PluginSessionEnvRegistration>,
+    locales: Vec<PluginLocaleRegistration>,
     skills: Vec<PluginSkillRegistration>,
     middleware: BTreeSet<String>,
     providers: Vec<PluginProviderRegistration>,
@@ -1043,11 +1067,15 @@ impl PluginHost {
             return;
         }
         if !manifest.is_entrypoint() && !manifest.dir.join("__init__.py").is_file() {
+            if manifest_has_locale_pack(&manifest) {
+                self.load_locale_pack_one(manifest).await;
+                return;
+            }
             self.push_diagnostic(
                 Some(&plugin_key),
                 DiagnosticLevel::Error,
                 format!(
-                    "Plugin '{}' has no __init__.py; only Python directory and entry-point plugins load in the external plugin worker",
+                    "Plugin '{}' has no __init__.py; only Python directory, entry-point and manifest-only locale plugins load in the external plugin worker",
                     manifest.name
                 ),
             );
@@ -1068,6 +1096,7 @@ impl PluginHost {
                     cli_commands: Vec::new(),
                     automation_blueprints: Vec::new(),
                     session_env: Vec::new(),
+                    locales: Vec::new(),
                     skills: Vec::new(),
                     middleware: BTreeSet::new(),
                     providers: Vec::new(),
@@ -1109,6 +1138,7 @@ impl PluginHost {
                     plugin.cli_commands = applied.cli_commands;
                     plugin.automation_blueprints = applied.automation_blueprints;
                     plugin.session_env = applied.session_env;
+                    plugin.locales = applied.locales;
                     plugin.skills = applied.skills;
                     plugin.middleware = applied.middleware;
                     plugin.providers = applied.providers;
@@ -1161,6 +1191,7 @@ impl PluginHost {
                     cli_commands: Vec::new(),
                     automation_blueprints: Vec::new(),
                     session_env: Vec::new(),
+                    locales: Vec::new(),
                     skills: Vec::new(),
                     middleware: BTreeSet::new(),
                     providers: Vec::new(),
@@ -1278,8 +1309,11 @@ impl PluginHost {
                 let snapshot = {
                     let state = self.state.lock().await;
                     state.plugins.get(&key).and_then(|plugin| {
-                        (plugin.loaded && !plugin.load_failed && !plugin.manifest.portable)
-                            .then(|| plugin.manifest.clone())
+                        (plugin.loaded
+                            && !plugin.load_failed
+                            && !plugin.manifest.portable
+                            && !manifest_locale_only_plugin(&plugin.manifest))
+                        .then(|| plugin.manifest.clone())
                     })
                 };
                 let Some(manifest) = snapshot else {
@@ -1305,6 +1339,7 @@ impl PluginHost {
                             plugin.cli_commands = applied.cli_commands;
                             plugin.automation_blueprints = applied.automation_blueprints;
                             plugin.session_env = applied.session_env;
+                            plugin.locales = applied.locales;
                             plugin.skills = applied.skills;
                             plugin.middleware = applied.middleware;
                             plugin.providers = applied.providers;
@@ -1378,6 +1413,7 @@ impl PluginHost {
         let cli_commands = self.apply_cli_commands(manifest, response).await;
         let automation_blueprints = self.apply_automation_blueprints(manifest, response).await;
         let session_env = self.apply_session_env(manifest, response).await;
+        let locales = self.apply_locales(manifest, response);
         let skills = self.apply_skills(manifest, response).await;
         let providers = self.apply_providers(manifest, response).await;
         let object_providers = self.apply_object_providers(manifest, response).await;
@@ -1390,6 +1426,7 @@ impl PluginHost {
             cli_commands,
             automation_blueprints,
             session_env,
+            locales,
             skills,
             middleware,
             providers,
@@ -1762,6 +1799,127 @@ impl PluginHost {
             });
         }
         registrations
+    }
+
+    fn apply_locales(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginLocaleRegistration> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("locales").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut registrations = Vec::new();
+        for item in items {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let lang_raw = object.get("lang").and_then(Value::as_str).unwrap_or("");
+            let lang = normalize_locale_language(lang_raw);
+            if !valid_locale_language(&lang) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin locale with invalid language id {lang_raw:?}"),
+                );
+                continue;
+            }
+            let surface = object
+                .get("surface")
+                .and_then(Value::as_str)
+                .map(|surface| surface.trim().to_ascii_lowercase())
+                .filter(|surface| matches!(surface.as_str(), "core" | "tui" | "desktop"))
+                .unwrap_or_else(|| "core".to_owned());
+            let messages = if let Some(mapping) = object.get("messages").and_then(Value::as_object)
+            {
+                let mut out = BTreeMap::new();
+                for (key, value) in mapping {
+                    flatten_locale_value(value, key, &mut out);
+                }
+                if out.len() > MAX_LOCALE_KEYS {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!(
+                            "plugin locale {lang}/{surface} has too many keys; truncated to {MAX_LOCALE_KEYS}"
+                        ),
+                    );
+                    out = out.into_iter().take(MAX_LOCALE_KEYS).collect();
+                }
+                out
+            } else if let Some(path) = object.get("source_path").and_then(Value::as_str) {
+                match read_locale_file(&manifest.dir, path) {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        self.push_diagnostic(
+                            Some(&plugin_key),
+                            DiagnosticLevel::Warning,
+                            format!("plugin locale {lang}/{surface} skipped: {error}"),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            };
+            registrations.push(PluginLocaleRegistration {
+                plugin_key: plugin_key.clone(),
+                lang,
+                surface: surface.clone(),
+                messages,
+                source: format!("plugin:{}", manifest.name),
+                endonym: object
+                    .get("endonym")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|endonym| !endonym.is_empty())
+                    .map(str::to_owned),
+                rtl: object.get("rtl").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+        registrations
+    }
+
+    /// Load a manifest-only `provides_locales` pack without spawning the Python worker.
+    async fn load_locale_pack_one(&self, manifest: PluginManifest) {
+        let plugin_key = manifest.key.clone();
+        let _lifecycle = self.lifecycle.lock().await;
+        {
+            let mut state = self.state.lock().await;
+            state.order.push(plugin_key.clone());
+            state.plugins.insert(
+                plugin_key.clone(),
+                LoadedPlugin {
+                    manifest: manifest.clone(),
+                    tools: Vec::new(),
+                    hooks: BTreeSet::new(),
+                    commands: Vec::new(),
+                    cli_commands: Vec::new(),
+                    automation_blueprints: Vec::new(),
+                    session_env: Vec::new(),
+                    locales: Vec::new(),
+                    skills: Vec::new(),
+                    middleware: BTreeSet::new(),
+                    providers: Vec::new(),
+                    object_providers: Vec::new(),
+                    auxiliary_tasks: Vec::new(),
+                    sections: Vec::new(),
+                    mcp_servers: Vec::new(),
+                    loaded: false,
+                    load_failed: false,
+                },
+            );
+        }
+        let (locales, warnings) = manifest_locale_registrations(&manifest);
+        for warning in warnings {
+            self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, warning);
+        }
+        let mut state = self.state.lock().await;
+        if let Some(plugin) = state.plugins.get_mut(&plugin_key) {
+            plugin.locales = locales;
+            plugin.loaded = true;
+        }
     }
 
     async fn apply_skills(
@@ -3178,6 +3336,35 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Language-pack layers registered by loaded plugins in load order.
+    pub async fn locale_registrations(&self) -> Vec<PluginLocaleRegistration> {
+        let state = self.state.lock().await;
+        let mut registrations = Vec::new();
+        for key in &state.order {
+            let Some(plugin) = state.plugins.get(key) else {
+                continue;
+            };
+            if plugin.loaded && !plugin.load_failed {
+                registrations.extend(plugin.locales.iter().cloned());
+            }
+        }
+        registrations
+    }
+
+    /// Merged `dotted.key -> text` messages for `(lang, surface)` across loaded plugin locale
+    /// layers (last registered wins key by key).
+    pub async fn locale_messages(&self, lang: &str, surface: &str) -> BTreeMap<String, String> {
+        let lang = normalize_locale_language(lang);
+        let surface = surface.trim().to_ascii_lowercase();
+        let mut merged = BTreeMap::new();
+        for registration in self.locale_registrations().await {
+            if registration.lang == lang && registration.surface == surface {
+                merged.extend(registration.messages);
+            }
+        }
+        merged
+    }
+
     /// Auxiliary tasks registered by loaded plugins, sorted by key (`get_plugin_auxiliary_tasks`).
     pub async fn auxiliary_task_registrations(&self) -> Vec<PluginAuxiliaryTask> {
         let state = self.state.lock().await;
@@ -4082,6 +4269,16 @@ impl PluginHost {
         hermes_runtime::native_hooks::pre_verify_continue_message(&results)
     }
 
+    /// Upstream `get_plugin_error_classification`: fire
+    /// `transform_api_error_classification` with the provided failed-call payload and return
+    /// the first valid sanitized classification (`reason` plus hint overrides), if any.
+    pub async fn transform_api_error_classification(&self, payload: Value) -> Option<Value> {
+        let results = self
+            .invoke_hook("transform_api_error_classification", payload)
+            .await;
+        hermes_runtime::native_hooks::error_classification_override(&results)
+    }
+
     /// Shut down the worker process, if any. Safe to call more than once.
     pub async fn shutdown(&self) {
         let keys: Vec<String> = {
@@ -4113,6 +4310,240 @@ impl TurnHooks for PluginHost {
             .await
             .payload
     }
+
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.options.stream_reasoning_deltas
+    }
+
+    async fn resolve_session_env(&self, session_id: &str) -> BTreeMap<String, Option<String>> {
+        PluginHost::resolve_session_env(self, session_id).await
+    }
+
+    async fn session_env_names(&self) -> BTreeSet<String> {
+        PluginHost::session_env_names(self).await
+    }
+}
+
+const MAX_LOCALE_KEYS: usize = 4000;
+const MAX_LOCALE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_LOCALE_KEY_CHARS: usize = 256;
+const MAX_LOCALE_VALUE_CHARS: usize = 8000;
+
+/// Canonical language id spelling: lowercase, `_` -> `-`, surrounding whitespace dropped.
+pub fn normalize_locale_language(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+/// `en`, `zh-hant`, `pt-br`, `sr-latn-rs`: lowercase language subtag plus optional parts.
+pub fn valid_locale_language(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&first.len()) || !first.chars().all(|ch| ch.is_ascii_lowercase()) {
+        return false;
+    }
+    parts.all(|part| {
+        (2..=8).contains(&part.len())
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    })
+}
+
+fn flatten_locale_value(value: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if out.len() >= MAX_LOCALE_KEYS {
+                    return;
+                }
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_locale_value(child, &path, out);
+            }
+        }
+        Value::String(text) if !prefix.is_empty() => {
+            if prefix.chars().count() > MAX_LOCALE_KEY_CHARS || out.len() >= MAX_LOCALE_KEYS {
+                return;
+            }
+            out.insert(
+                prefix.to_owned(),
+                text.chars().take(MAX_LOCALE_VALUE_CHARS).collect(),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn read_locale_file(plugin_dir: &Path, raw_path: &str) -> Result<BTreeMap<String, String>, String> {
+    let path = Path::new(raw_path);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        plugin_dir.join(path)
+    };
+    let root = fs::canonicalize(plugin_dir)
+        .map_err(|error| format!("resolve plugin directory: {error}"))?;
+    let resolved = fs::canonicalize(&candidate)
+        .map_err(|error| format!("read locale file {raw_path:?}: {error}"))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "locale file {raw_path:?} escapes the plugin directory"
+        ));
+    }
+    let metadata = fs::symlink_metadata(&resolved)
+        .map_err(|error| format!("stat locale file {raw_path:?}: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("locale file {raw_path:?} is not a regular file"));
+    }
+    if metadata.len() > MAX_LOCALE_FILE_BYTES {
+        return Err(format!(
+            "locale file {raw_path:?} exceeds the {MAX_LOCALE_FILE_BYTES} byte cap"
+        ));
+    }
+    let text = fs::read_to_string(&resolved)
+        .map_err(|error| format!("read locale file {raw_path:?}: {error}"))?;
+    let document = hermes_config::document::parse_document(&text)
+        .map_err(|error| format!("parse locale file {raw_path:?}: {error}"))?;
+    if !document.is_object() {
+        return Err(format!(
+            "locale file {raw_path:?} must contain a mapping of keys to text"
+        ));
+    }
+    let mut out = BTreeMap::new();
+    flatten_locale_value(&document, "", &mut out);
+    Ok(out)
+}
+
+fn manifest_locale_only_plugin(manifest: &PluginManifest) -> bool {
+    !manifest.is_entrypoint()
+        && !manifest.dir.join("__init__.py").is_file()
+        && manifest_has_locale_pack(manifest)
+}
+
+fn manifest_has_locale_pack(manifest: &PluginManifest) -> bool {
+    let declared = manifest.raw.get("provides_locales");
+    let present = match declared {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::String(id)) => !id.trim().is_empty(),
+        _ => false,
+    };
+    present && manifest.dir.join("locales").is_dir()
+}
+
+fn manifest_locale_registrations(
+    manifest: &PluginManifest,
+) -> (Vec<PluginLocaleRegistration>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut metadata: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
+    let mut declared_ids = BTreeSet::new();
+    match manifest.raw.get("provides_locales") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(id) => {
+                        let id = normalize_locale_language(id);
+                        if valid_locale_language(&id) {
+                            declared_ids.insert(id);
+                        }
+                    }
+                    Value::Object(object) => {
+                        let Some(id) = object.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let id = normalize_locale_language(id);
+                        if !valid_locale_language(&id) {
+                            continue;
+                        }
+                        let endonym = object
+                            .get("endonym")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|endonym| !endonym.is_empty())
+                            .map(str::to_owned);
+                        let rtl = object.get("rtl").and_then(Value::as_bool).unwrap_or(false);
+                        declared_ids.insert(id.clone());
+                        metadata.insert(id, (endonym, rtl));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::String(id)) => {
+            let id = normalize_locale_language(id);
+            if valid_locale_language(&id) {
+                declared_ids.insert(id);
+            }
+        }
+        _ => {}
+    }
+    let locales_dir = manifest.dir.join("locales");
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&locales_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                files.push(name.to_owned());
+            }
+        }
+    }
+    files.sort();
+    let mut registrations = Vec::new();
+    let mut registered_langs = BTreeSet::new();
+    for name in files {
+        let Some(stem) = name
+            .strip_suffix(".yaml")
+            .or_else(|| name.strip_suffix(".yml"))
+        else {
+            continue;
+        };
+        let (lang_raw, surface) = match stem.rsplit_once('.') {
+            Some((lang, surface)) if matches!(surface, "tui" | "desktop") => (lang, surface),
+            _ => (stem, "core"),
+        };
+        let lang = normalize_locale_language(lang_raw);
+        if !valid_locale_language(&lang) {
+            continue;
+        }
+        let messages = match read_locale_file(&manifest.dir, &format!("locales/{name}")) {
+            Ok(messages) => messages,
+            Err(error) => {
+                warnings.push(format!(
+                    "Plugin '{}' locale file {name} skipped: {error}",
+                    manifest.name
+                ));
+                continue;
+            }
+        };
+        let (endonym, rtl) = metadata.get(&lang).cloned().unwrap_or((None, false));
+        registered_langs.insert(lang.clone());
+        registrations.push(PluginLocaleRegistration {
+            plugin_key: manifest.key.clone(),
+            lang,
+            surface: surface.to_owned(),
+            messages,
+            source: format!("plugin:{}", manifest.name),
+            endonym,
+            rtl,
+        });
+    }
+    for declared in declared_ids {
+        if !registered_langs.contains(&declared) {
+            warnings.push(format!(
+                "Plugin '{}' declares provides_locales {declared:?} but {} has no matching locale file",
+                manifest.name,
+                locales_dir.display()
+            ));
+        }
+    }
+    (registrations, warnings)
 }
 
 fn load_params(manifest: &PluginManifest) -> Value {

@@ -821,6 +821,43 @@ impl RpcServer {
         self.inner.runner.invoke_hook(name, payload).await
     }
 
+    /// Fire `on_session_delete` for a delete committed by another gateway surface (dashboard,
+    /// bulk/empty sweeps, gateway session routes), mirroring `session_retention.emit_session_deleted`:
+    /// sorted deduped ids, `session_id` falls back to the first deleted id, and `deleted_ids` rides
+    /// along only for multi-row deletes.
+    pub async fn notify_session_deleted(
+        &self,
+        session_id: &str,
+        deleted_ids: &[String],
+        reason: &str,
+        profile: &str,
+    ) {
+        let mut ids: Vec<String> = deleted_ids
+            .iter()
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        let primary = if ids.iter().any(|id| id == session_id) {
+            session_id.to_owned()
+        } else {
+            ids[0].clone()
+        };
+        let mut payload = json!({
+            "session_id": primary,
+            "reason": reason,
+            "profile": profile,
+        });
+        if ids.len() > 1 {
+            payload["deleted_ids"] = json!(ids);
+        }
+        let _ = self.invoke_plugin_hook("on_session_delete", payload).await;
+    }
+
     pub(crate) async fn emit_session_open(&self, session_id: &str, platform: &str, reason: &str) {
         let _ = self
             .invoke_plugin_hook(
@@ -1256,7 +1293,13 @@ impl RpcServer {
                 crate::projects::handle(&self.inner.profile_root, method, params)?
             }
             method if method.starts_with("i18n.") => {
-                crate::i18n::handle(&self.inner.profile_root, method, params)?
+                crate::i18n::handle(
+                    &self.inner.profile_root,
+                    method,
+                    params,
+                    self.inner.runner.as_ref(),
+                )
+                .await?
             }
             method if method.starts_with("plugins.") => {
                 crate::plugins::handle(&self.inner.profile_root, method, params)?
@@ -1596,6 +1639,32 @@ impl RpcServer {
             crate::onboarding::opening_prompt_for(&self.inner.profile_root, &stored)
         {
             result["opening_prompt"] = json!(opening);
+            // Admit the hidden opening turn through the normal prompt FIFO with a
+            // deterministic submission id so a relaunch/retry cannot duplicate it
+            // (`gateway/session_onboarding.py`: `display_kind: "hidden"`,
+            // `submission_id: onboarding-opening:<run_id>`).
+            let submission_id = format!(
+                "onboarding-opening:{}",
+                if run_id.is_empty() {
+                    stored.as_str()
+                } else {
+                    run_id.as_str()
+                }
+            );
+            let mut opening_params = Map::new();
+            opening_params.insert("session_id".to_owned(), json!(stored));
+            opening_params.insert("text".to_owned(), json!(opening));
+            opening_params.insert("submission_id".to_owned(), json!(submission_id));
+            opening_params.insert("display_kind".to_owned(), json!("hidden"));
+            let request = RpcRequest {
+                id: Value::Null,
+                method: "prompt.submit".to_owned(),
+                params: opening_params,
+                notification: false,
+            };
+            if let Ok((_, Some(action))) = self.prompt_submit(&request, peer).await {
+                tokio::spawn(action);
+            }
         }
         Ok(result)
     }
@@ -6728,12 +6797,19 @@ impl RpcServer {
         }
         let root = self.inner.profile_root.clone();
         let delete_id = resolved.clone();
-        tokio::task::spawn_blocking(move || {
-            hermes_sqlite::delete_session_records(&root, &delete_id)
+        let deleted = tokio::task::spawn_blocking(move || {
+            hermes_tools::setup_beat::delete_chat(&root, &delete_id, || {
+                hermes_sqlite::delete_session_records(&root, &delete_id)
+                    .map(|()| true)
+                    .map_err(|error| error.to_string())
+            })
         })
         .await
         .map_err(|error| RpcError::new(SESSION_DELETE_FAILED, format!("delete failed: {error}")))?
         .map_err(|error| RpcError::new(SESSION_DELETE_FAILED, format!("delete failed: {error}")))?;
+        if !deleted {
+            return Err(RpcError::new(SESSION_NOT_FOUND, "session not found"));
+        }
         self.inner.replay.forget_session(&resolved);
         if resolved != target {
             self.inner.replay.forget_session(&target);
@@ -8153,6 +8229,8 @@ impl RpcServer {
         };
         let session_id = session.id.parse::<SessionId>().ok()?;
         let prompts = self.prompt_client_for(&session.id, peer_id);
+        let onboarding_card_waiting =
+            self.inner.requests.pending_kind(&session.id).as_deref() == Some("setup_beat");
         Some((
             TurnRunRequest {
                 session_id,
@@ -8169,6 +8247,7 @@ impl RpcServer {
                 attachments: Vec::new(),
                 mcp_servers: Vec::new(),
                 edit_approval: None,
+                onboarding_card_waiting,
             },
             cancel,
         ))
@@ -8626,6 +8705,8 @@ impl RpcServer {
             .parse()
             .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
         let prompts = self.prompt_client_for(&session.id, peer.map(|peer| peer.id));
+        let onboarding_card_waiting =
+            self.inner.requests.pending_kind(&session.id).as_deref() == Some("setup_beat");
         let request = TurnRunRequest {
             session_id,
             cwd,
@@ -8641,6 +8722,7 @@ impl RpcServer {
             attachments: Vec::new(),
             mcp_servers: Vec::new(),
             edit_approval: None,
+            onboarding_card_waiting,
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -8875,6 +8957,8 @@ impl RpcServer {
         text: String,
     ) -> Option<(TurnRunRequest, CancellationToken)> {
         let session_id = session.id.parse::<SessionId>().ok()?;
+        let onboarding_card_waiting =
+            self.inner.requests.pending_kind(&session.id).as_deref() == Some("setup_beat");
         let mut state = lock(&session.state);
         if state.running || state.cancel.is_some() || state.finalizing {
             return None;
@@ -8908,6 +8992,7 @@ impl RpcServer {
                 attachments: Vec::new(),
                 mcp_servers: Vec::new(),
                 edit_approval: None,
+                onboarding_card_waiting,
             },
             cancel,
         ))
@@ -9049,6 +9134,8 @@ impl RpcServer {
         &self,
         session: &Arc<LiveSession>,
     ) -> Option<(TurnRunRequest, CancellationToken)> {
+        let onboarding_card_waiting =
+            self.inner.requests.pending_kind(&session.id).as_deref() == Some("setup_beat");
         let mut state = lock(&session.state);
         if state.running || state.cancel.is_some() || state.finalizing {
             return None;
@@ -9088,6 +9175,7 @@ impl RpcServer {
                 attachments: Vec::new(),
                 mcp_servers: Vec::new(),
                 edit_approval: None,
+                onboarding_card_waiting,
             },
             cancel,
         ))

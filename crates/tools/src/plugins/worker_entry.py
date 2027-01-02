@@ -28,6 +28,7 @@ import sys
 import threading
 import types
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, List, Optional
 
 PROTOCOL_VERSION = 1
@@ -73,6 +74,27 @@ UNSUPPORTED_CTX_METHODS = {
 SKIPPED_CTX_METHODS = {}
 BLUEPRINT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SESSION_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+LOCALE_LANG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+LOCALE_FILE_RE = re.compile(r"^(?P<lang>[a-z]{2,3}(?:-[a-z0-9]{2,8})*)(?:\.(?P<surface>[a-z]+))?\.ya?ml$")
+LOCALE_SURFACES = {"core", "tui", "desktop"}
+MAX_LOCALE_KEYS = 4000
+MAX_LOCALE_KEY_CHARS = 256
+MAX_LOCALE_VALUE_CHARS = 8000
+
+
+def _flatten_locale(source, prefix="", out=None):
+    if out is None:
+        out = {}
+    if isinstance(source, Mapping):
+        for key, value in source.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            _flatten_locale(value, path, out)
+    elif isinstance(source, str):
+        if not prefix:
+            raise ValueError("locale catalog must be a mapping of keys to text")
+        if len(out) < MAX_LOCALE_KEYS and len(prefix) <= MAX_LOCALE_KEY_CHARS:
+            out[prefix] = source[:MAX_LOCALE_VALUE_CHARS]
+    return out
 
 CONFIG_KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 RESERVED_CONFIG_ROOTS = frozenset({"model", "plugins", "security", "settings"})
@@ -258,6 +280,7 @@ class PluginState:
         self.automation_blueprints: Dict[str, Dict[str, Any]] = {}
         self.blueprint_order: List[str] = []
         self.session_env: List[Dict[str, Any]] = []
+        self.locales: List[Dict[str, Any]] = []
         self.unload: List[Callable[[], Any]] = []
 
 
@@ -1175,6 +1198,100 @@ class RemotePluginContext:
 
         return Registration("automation_blueprint", key, dispose)
 
+    def register_locale(
+        self,
+        lang: str,
+        source: Any,
+        *,
+        endonym: Optional[str] = None,
+        rtl: bool = False,
+        surface: str = "core",
+    ) -> Registration:
+        """Register a language-pack layer for ``lang`` on ``core``/``tui``/``desktop``.
+
+        ``source`` is either a (nested or flat) mapping of key -> text or a YAML file path;
+        the host validates/parses path sources and merges layers key by key (last wins).
+        """
+        if not isinstance(lang, str):
+            raise self._refuse("locale with a non-string language id")
+        clean = lang.strip().lower().replace("_", "-")
+        if not LOCALE_LANG_RE.match(clean):
+            raise self._refuse(f"locale with invalid language id {lang!r} (expected e.g. 'pl', 'pt-br')")
+        if not isinstance(surface, str) or surface not in LOCALE_SURFACES:
+            raise self._refuse(
+                f"locale {clean!r} for unknown surface {surface!r} (one of {', '.join(sorted(LOCALE_SURFACES))})"
+            )
+        if isinstance(source, Mapping):
+            messages = _flatten_locale(source)
+            source_path = None
+        elif isinstance(source, (str, Path)):
+            source_path = str(source)
+            if not source_path.strip():
+                raise self._refuse("locale source path is empty")
+            messages = None
+        else:
+            raise TypeError(f"locale source must be a mapping or a path, got {type(source).__name__}")
+        entry = {
+            "lang": clean,
+            "surface": surface,
+            "messages": messages,
+            "source_path": source_path,
+            "endonym": endonym if isinstance(endonym, str) and endonym.strip() else None,
+            "rtl": bool(rtl),
+        }
+        self._state.locales.append(entry)
+
+        def dispose() -> None:
+            if entry in self._state.locales:
+                self._state.locales.remove(entry)
+
+        return Registration("locale", f"{clean}.{surface}", dispose)
+
+    def register_locale_dir(
+        self,
+        path: Any,
+        *,
+        metadata: Optional[Mapping] = None,
+    ) -> List[Registration]:
+        """Register every ``<lang>[.tui|.desktop].ya?ml`` file under ``path``; broken files are skipped."""
+        if not isinstance(path, (str, Path)):
+            raise TypeError("locale directory must be a path")
+        directory = Path(path)
+        handles: List[Registration] = []
+        if not directory.is_dir():
+            return handles
+        for file in sorted(directory.iterdir()):
+            if not file.is_file():
+                continue
+            match = LOCALE_FILE_RE.match(file.name)
+            if match is None:
+                continue
+            surface = match.group("surface") or "core"
+            lang = match.group("lang")
+            if surface not in LOCALE_SURFACES:
+                sys.stderr.write(
+                    f"plugin worker: ignoring locale file {file.name}: unknown surface {surface!r}\n"
+                )
+                continue
+            meta = {}
+            if isinstance(metadata, Mapping):
+                candidate = metadata.get(lang)
+                if isinstance(candidate, Mapping):
+                    meta = candidate
+            try:
+                handles.append(
+                    self.register_locale(
+                        lang,
+                        file,
+                        surface=surface,
+                        endonym=meta.get("endonym"),
+                        rtl=bool(meta.get("rtl", False)),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad file never disables the pack
+                sys.stderr.write(f"plugin worker: locale file {file} skipped: {_bound(exc)}\n")
+        return handles
+
     def register_session_env(
         self,
         names: Any,
@@ -1735,6 +1852,7 @@ class HostRuntime:
             "session_env": [
                 entry["meta"] for entry in list(state.session_env)
             ],
+            "locales": list(state.locales),
         }
 
     def op_invoke(self, params: Dict[str, Any], request_id: Any) -> Any:

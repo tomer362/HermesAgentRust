@@ -59,10 +59,10 @@ pub use blueprints::{PluginAutomationBlueprint, PluginBlueprintSlot};
 pub use host::{
     DiagnosticLevel, HostToolDispatch, MAX_PLUGIN_TOOL_RESULT_CHARS, MiddlewareOutcome,
     PluginCliCommandRegistration, PluginCommandRegistration, PluginDiagnostic, PluginHost,
-    PluginMcpServerRegistration, PluginObjectProviderRegistration, PluginProviderRegistration,
-    PluginRuntimeOptions, PluginSessionEnvRegistration, PluginSkillRegistration,
-    PluginSystemPromptSection, PluginTool, PluginToolRegistration, attach_host_to_tools,
-    attach_profile_plugins, is_builtin_tool_name,
+    PluginLocaleRegistration, PluginMcpServerRegistration, PluginObjectProviderRegistration,
+    PluginProviderRegistration, PluginRuntimeOptions, PluginSessionEnvRegistration,
+    PluginSkillRegistration, PluginSystemPromptSection, PluginTool, PluginToolRegistration,
+    attach_host_to_tools, attach_profile_plugins, is_builtin_tool_name,
 };
 pub use in_process::{
     IN_PROCESS_ENV_MARKER, IN_PROCESS_PROTOCOL, InProcessRuntimeStatus, build_in_process_env,

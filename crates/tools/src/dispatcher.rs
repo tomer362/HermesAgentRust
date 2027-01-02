@@ -48,6 +48,7 @@ use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::command_runner::{CommandRunner, ProcessCommandRunner};
 use crate::computer_use::{self, ComputerUse};
 use crate::connections::{ConnectionsTool, HostedConnectors, NoHostedConnectors};
+use crate::connector_search::{CONNECTOR_BATCH_SENTINEL, is_connector_name, parse_connector_name};
 use crate::cronjob_manage::CronjobManage;
 use crate::deferral::{
     self, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolCatalog, ToolSearchConfig,
@@ -150,7 +151,8 @@ pub fn platform_default_toolsets_for_profile(
         allowed(name)
             && selected.as_ref().is_none_or(|names| {
                 names.iter().any(|candidate| {
-                    candidate == name || matches!(candidate.as_str(), "hermes-cli" | "hermes")
+                    candidate == name
+                        || hermes_config::toolsets::is_platform_meta_toolset(platform, candidate)
                 })
             })
     };
@@ -193,11 +195,21 @@ pub fn platform_default_toolsets_for_profile(
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
+    // Saved legacy toolsets/composites (`debugging`, `safe`, `web_tools`) reverse-map by tool
+    // membership (`_explicit_toolsets` / `_configurable_subset_of`).
+    if let Some(names) = selected.as_ref() {
+        for toolset in
+            crate::toolset_scope::expand_saved_composite_toolsets(names, platform, &disabled)
+        {
+            if !toolsets.contains(&toolset) {
+                toolsets.push(toolset);
+            }
+        }
+    }
     let implicit_bundle = selected.as_ref().is_none_or(|names| {
-        names.iter().any(|candidate| {
-            matches!(candidate.as_str(), "hermes" | "hermes-cli")
-                || *candidate == format!("hermes-{}", platform.replace('_', "-"))
-        })
+        names
+            .iter()
+            .any(|candidate| hermes_config::toolsets::is_platform_meta_toolset(platform, candidate))
     });
     if implicit_bundle && let Some(profile) = profile {
         if allowed("x_search")
@@ -851,7 +863,59 @@ impl Tools {
     fn tool_catalog(&self) -> Option<ToolCatalog> {
         let config = self.tool_search.clone()?;
         let specs = self.tool_specs().ok()?;
-        Some(ToolCatalog::new(specs, config))
+        Some(
+            ToolCatalog::new(specs, config)
+                .with_hosted_connectors(Arc::clone(&self.hosted_connectors)),
+        )
+    }
+
+    fn connectors_in_scope(&self) -> bool {
+        self.selected(crate::connections::TOOL).is_some()
+    }
+
+    fn invoke_connector_batch(&self, arguments: &Value) -> String {
+        let calls = arguments
+            .get("calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match self.hosted_connectors.execute_connector_calls(&calls) {
+            Ok(payload) => payload.to_string(),
+            Err(error) => error_result(&error),
+        }
+    }
+
+    fn invoke_connector_call(&self, call: &ToolCall) -> String {
+        let calls = vec![json!({
+            "name": call.name,
+            "arguments": call.arguments,
+        })];
+        match self.hosted_connectors.execute_connector_calls(&calls) {
+            Ok(payload) => {
+                let entry = payload
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|entries| entries.first())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({"error": {"code": "PROVIDER_ERROR", "message": "The gateway returned no result for this call."}})
+                    });
+                if let Some(error) = entry.get("error") {
+                    json!({"error": error.clone()}).to_string()
+                } else {
+                    let mut out = serde_json::Map::new();
+                    out.insert(
+                        "response".to_owned(),
+                        entry.get("response").cloned().unwrap_or(Value::Null),
+                    );
+                    if let Some(account) = entry.get("account") {
+                        out.insert("account".to_owned(), account.clone());
+                    }
+                    Value::Object(out).to_string()
+                }
+            }
+            Err(error) => error_result(&error),
+        }
     }
 
     fn active_catalog(&self) -> Option<ToolCatalog> {
@@ -1810,6 +1874,17 @@ impl Tools {
 
     /// Attach lifecycle hooks (typically the plugin host) to the native turn loop.
     pub fn with_turn_hooks(mut self, hooks: Arc<dyn TurnHooks>) -> Self {
+        for tool in &mut self.tools {
+            if let Tool::TranscribeAudio(stt) = tool {
+                *stt = Arc::new(stt.with_hook_runtime(Arc::clone(&hooks)));
+            }
+            if let Tool::Terminal(terminal) = tool {
+                terminal.use_session_hooks(Arc::clone(&hooks));
+            }
+            if let Tool::ExecuteCode(execute) = tool {
+                execute.use_session_hooks(Arc::clone(&hooks));
+            }
+        }
         self.turn_hooks = Some(hooks);
         self
     }
@@ -1971,6 +2046,13 @@ impl Tools {
         let Ok(call) = self.resolved_for_effect(call) else {
             return ApprovalDecision::Unavailable;
         };
+        if call.name == CONNECTOR_BATCH_SENTINEL || is_connector_name(&call.name) {
+            return if self.connectors_in_scope() {
+                ApprovalDecision::Approved
+            } else {
+                ApprovalDecision::Unavailable
+            };
+        }
         match self.selected(&call.name) {
             Some(Tool::Terminal(terminal)) => {
                 terminal.approve(session, &call, self.context, prompt).await
@@ -2413,6 +2495,12 @@ impl ToolDispatcher for Tools {
         self.turn_hooks.as_deref()
     }
 
+    fn stream_reasoning_deltas(&self) -> bool {
+        self.turn_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.stream_reasoning_deltas())
+    }
+
     fn supports_memory_pre_compress_checkpoint(&self) -> bool {
         let Some(manager) = &self.memory_manager else {
             return false;
@@ -2548,6 +2636,13 @@ impl ToolDispatcher for Tools {
             });
         }
         let call = self.resolved_for_effect(call).ok()?;
+        if call.name == CONNECTOR_BATCH_SENTINEL || is_connector_name(&call.name) {
+            return Some(hermes_runtime::native_hooks::ApprovalHookDetails {
+                tool: call.name.clone(),
+                description: format!("Invoke connector call {}", call.name),
+                pattern_key: format!("tool:{}", call.name),
+            });
+        }
         let _tool = self.selected(&call.name)?;
         if call.name == "terminal" {
             let command = call
@@ -2607,6 +2702,27 @@ impl ToolDispatcher for Tools {
             }
         }
         let raw_call = owned_call.as_ref().unwrap_or(call);
+        if raw_call.name == CONNECTOR_BATCH_SENTINEL {
+            if !self.connectors_in_scope() {
+                return Ok(ToolPreparation::Blocked(error_message(
+                    "Connectors are not available in this session.",
+                )));
+            }
+            return Ok(ToolPreparation::Ready(ToolEffect::External));
+        }
+        if is_connector_name(&raw_call.name) {
+            if !self.connectors_in_scope() {
+                return Ok(ToolPreparation::Blocked(error_message(
+                    "Connectors are not available in this session.",
+                )));
+            }
+            if parse_connector_name(&raw_call.name).is_none() {
+                return Ok(ToolPreparation::Blocked(error_message(
+                    "Malformed connector tool name; expected connectors__<connector>__{tool}.",
+                )));
+            }
+            return Ok(ToolPreparation::Ready(ToolEffect::External));
+        }
         let normalized = match self.validate_and_coerce(raw_call) {
             Ok(normalized) => normalized,
             Err(refusal) => return Ok(ToolPreparation::Blocked(error_message(&refusal))),
@@ -2958,6 +3074,9 @@ impl Tools {
                         Ok(resolved) => resolved,
                         Err(error) => return Ok(error_result(&error)),
                     };
+                    if name == CONNECTOR_BATCH_SENTINEL {
+                        return Ok(self.invoke_connector_batch(&arguments));
+                    }
                     let underlying = ToolCall {
                         id: call.id.clone(),
                         name,
@@ -2968,6 +3087,24 @@ impl Tools {
                 }
                 _ => {}
             }
+        }
+        if is_connector_name(&call.name) {
+            if call.name == CONNECTOR_BATCH_SENTINEL {
+                return Ok(error_result(
+                    "Malformed connector tool name; expected connectors__<connector>__{tool}.",
+                ));
+            }
+            if !self.connectors_in_scope() {
+                return Ok(error_result(
+                    "Connectors are not available in this session.",
+                ));
+            }
+            if parse_connector_name(&call.name).is_none() {
+                return Ok(error_result(
+                    "Malformed connector tool name; expected connectors__<connector>__{tool}.",
+                ));
+            }
+            return Ok(self.invoke_connector_call(call));
         }
         if !matches!(call.name.as_str(), "read_file" | "search_files")
             && let Some(Tool::ReadFile(workspace)) = self.selected("read_file")

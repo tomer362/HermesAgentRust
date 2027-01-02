@@ -100,6 +100,9 @@ pub struct TurnRequest {
     pub session_key: Option<String>,
     /// Session-scoped `/model` override persisted on the route (non-secret keys only).
     pub model_override: Option<ModelOverride>,
+    /// Per-channel/topic ephemeral prompt layered onto the profile system prompt for this turn
+    /// only (never persisted into the session prompt).
+    pub channel_prompt: Option<String>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -185,6 +188,7 @@ pub struct GatewayRouter {
     sessions: Mutex<HashMap<String, Busy>>,
     clarify: Arc<ClarifyRegistry>,
     approvals: Arc<ApprovalRegistry>,
+    slash_confirms: Arc<crate::slash_confirm::SlashConfirmRegistry>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
     lifecycle: Arc<LifecycleTracker>,
@@ -325,6 +329,7 @@ impl GatewayRouter {
             sessions: Mutex::default(),
             clarify: Arc::new(ClarifyRegistry::new()),
             approvals,
+            slash_confirms: Arc::new(crate::slash_confirm::SlashConfirmRegistry::new()),
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             lifecycle,
@@ -346,6 +351,7 @@ impl GatewayRouter {
     pub fn add_platform(&mut self, platform: Arc<dyn Platform>, authz: AuthzNames) {
         platform.attach_clarify_registry(Arc::clone(&self.clarify));
         platform.attach_approval_registry(Arc::clone(&self.approvals));
+        platform.attach_slash_confirm_registry(Arc::clone(&self.slash_confirms));
         self.platforms
             .insert(platform.id(), Route { platform, authz });
     }
@@ -358,6 +364,12 @@ impl GatewayRouter {
     /// Shared gateway approval queue (for tests and host surfaces).
     pub fn approval_registry(&self) -> Arc<ApprovalRegistry> {
         Arc::clone(&self.approvals)
+    }
+
+    /// Shared gateway slash-command confirmation registry (adapter callbacks resolve pending
+    /// handlers through it).
+    pub fn slash_confirm_registry(&self) -> Arc<crate::slash_confirm::SlashConfirmRegistry> {
+        Arc::clone(&self.slash_confirms)
     }
 
     pub fn platform_ids(&self) -> Vec<PlatformId> {
@@ -1974,6 +1986,7 @@ impl GatewayRouter {
             approval,
             session_key: Some(key.to_owned()),
             model_override: self.routes.model_override(key),
+            channel_prompt: event.channel_prompt.clone(),
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));

@@ -94,7 +94,15 @@ async fn discover_after_login(
     let Some(entry) = configured.get(server_name) else {
         return FlowApprovalOutcome::default();
     };
-    match manage::probe_configured_server_detailed(profile_home, server_name, entry, None).await {
+    match manage::probe_configured_server_with_options(
+        profile_home,
+        server_name,
+        entry,
+        None,
+        manage::ProbeOptions::login(),
+    )
+    .await
+    {
         Ok(report) => FlowApprovalOutcome {
             tools: report.tool_rows(),
             discovery_error: None,

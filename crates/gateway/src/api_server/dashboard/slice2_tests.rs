@@ -2390,6 +2390,30 @@ async fn dashboard_audio_routes_config_speak_transcribe_voices_live_and_leases()
         StatusCode::NOT_FOUND
     );
 
+    // Live STT capability reflects stt.streaming + provider wire/credentials.
+    std::fs::write(
+        root.join("config.yaml"),
+        "voice:\n  client_direct: true\nstt:\n  provider: openai\n  streaming: true\n  openai:\n    base_url: http://127.0.0.1:9/v1\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env"), "OPENAI_API_KEY=openai-key\n").unwrap();
+    let config: Value = client
+        .get(format!("{base}/api/audio/voice-config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["stt"]["mode"], json!("direct"));
+    assert_eq!(config["stt"]["streaming"], json!(true));
+    assert_eq!(config["tts"]["mode"], json!("relay"));
+    std::fs::write(
+        root.join(".env"),
+        "GROQ_API_KEY=groq-key\nELEVENLABS_API_KEY=eleven-key\n",
+    )
+    .unwrap();
+
     // GPT-Live status + session.
     std::fs::write(
         root.join("config.yaml"),

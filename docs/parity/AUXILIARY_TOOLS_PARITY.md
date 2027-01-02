@@ -256,6 +256,110 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   wake/respond/catalog/accounts/rename/remove/tools cache/policy get+set, guest mint, fail-closed
   default); unit tests in `guest_identity.rs`, `portal_connectors.rs` and `toolset_scope.rs`.
 
+## Depth slice 4 additions
+
+- **Onboarding record compression tips and delete hooks** (`crates/tools/src/profile_store.rs`,
+  `crates/tools/src/setup_beat.rs`, `crates/rpc/src/server.rs`): `resolve_session_tip` resolves a
+  session id through `hermes_sqlite::compression_tip`; `load_record` reads the live tip when a
+  conversation rotated, `save_record` writes at the tip, and `records`/`run_tips`/`open_session_ids`
+  deduplicate compression copies. `delete_chat` mirrors upstream's session delete hook: deleting the
+  compression tip holding an active run ends it (`ended_by: "deleted"`) on every older SQLite copy and
+  legacy file, closes the install flag before the delete when it is the last open run, and restores
+  the flag when the delete is refused or fails. RPC `session.delete` routes through this hook.
+- **Onboarding turn injection and hidden opening turn** (`crates/runtime/src/lib.rs`,
+  `crates/rpc/src/backend.rs`, `crates/rpc/src/server.rs`): the native turn loop has a deterministic
+  scripted prelude (`prelude_call_id`, `PreludeStep`, `TurnInjection`) that plays the setup_beat
+  greeting/name-card tool call before the first model call and appends an ephemeral turn note to the
+  API user row (never persisted); the RPC `ProfileBackend` computes both from the session's active
+  record and scopes the process/tool registry to the request session id so `setup_beat` targets the
+  right chat. `onboarding.start` now admits the opening prompt through `prompt.submit` as a hidden turn
+  with deterministic `submission_id: onboarding-opening:<run_id>` while still returning
+  `opening_prompt`; the RPC server suppresses the turn note while a `setup_beat` card is open.
+- **Guest identity shared store and dead guests** (`crates/tools/src/guest_identity.rs`): injectable
+  shared-store helpers use `HERMES_SHARED_AUTH_DIR` or `<root>/shared/nous_auth.json`; guest creation
+  adopts a differing shared identity (never replacing a profile's signed-in account with a shared
+  guest), seeds an empty shared store from the profile, persists minted/exchanged guests to it, and
+  retires dead guests (`clear_dead_guest`) on an `anon_credential_dead` exchange before minting a
+  replacement once (respecting token/account matching and mint-memo reset).
+- **Tool-search surface gating and saved composites** (`crates/tools/src/deferral.rs`,
+  `crates/tools/src/toolset_scope.rs`, `crates/tools/src/dispatcher.rs`,
+  `crates/gateway/src/api_server/mod.rs`, `crates/rpc/src/backend.rs`): deferred classification now
+  matches upstream (explicit list wins, core stays eager, every other non-direct-GUI toolset defers),
+  `tool_call`/`tool_describe` report desktop-GUI surface, unavailable-context and session-scope
+  reasons instead of a generic direct-tool hint, `expand_saved_composite_toolsets` reverse-maps saved
+  legacy names/composites (`debugging`, `safe`, `web_tools`) by tool membership, platform bundle
+  aliases (`hermes-<platform>`) resolve as defaults, and RPC `ProfileBackend` applies the one-shot
+  footprint (clarify drop + joined `delegate_task` schema) for `source: "oneshot"` sessions.
+- **Tests**: `crates/tools/tests/auxiliary_tools_depth4.rs`, `crates/runtime/tests/onboarding_prelude.rs`,
+  `crates/rpc/tests/onboarding_depth4.rs`, and unit tests in `crates/rpc/src/backend.rs`.
+
+## Depth slice 5 additions
+
+- **Guest browser challenges and shared-store lock** (`crates/tools/src/guest_challenge.rs`,
+  `crates/tools/src/guest_identity.rs`): `browser-v1` challenges on `428 challenge_required`
+  are parsed with upstream same-origin/printable/clamp rules, per-profile pending state and
+  attempt/outcome/cooldown tracking (`pending_challenge`, `record_host_outcome`, host hints),
+  and an injectable `ChallengePresenter`/clock/sleeper runtime (`ChallengeOptions`).
+  `ensure_guest_identity_with_options` presents required challenges (desktop announces optional
+  ones), polls `/api/anonymous/challenge/status` (`pending`/`needs_interaction` wait, 4xx except
+  429 ends the poll, transport/5xx stays pending), re-mints once, records the pending challenge
+  and fail-fast cooldown on a second 428, and still refuses `pow_` with the upstream
+  proof-of-work copy (the portal page owns the browser proof of work). Background callers and
+  gateways publish the challenge without waiting; `ensure_guest_identity_with` keeps the
+  synchronous no-wait contract and production `ensure_guest_identity` uses the interactive
+  preset. Shared `nous_auth.json` read-modify-write, adoption seeding and dead-guest removal now
+  hold the cross-process `<shared>/nous_auth.lock` via `hermes_config::file_lock::FileLock`.
+- **Hosted connector search/describe/execute routes and tool-search bridge**
+  (`crates/tools/src/connector_search.rs`, `crates/tools/src/hosted_connectors.rs`,
+  `crates/tools/src/deferral.rs`, `crates/tools/src/dispatcher.rs`,
+  `crates/tools/src/connections.rs`): `PortalHostedConnectors` implements
+  `POST v1/connectors/search` (`useCase` queries), `POST v1/connectors/schemas` (both vendor
+  slug candidates, file-input schemas converted to path strings with the upstream note) and
+  `POST v1/connectors/execute` (single-call body with an `Idempotency-Key`, one 502/503/504
+  retry, `TOOL_NOT_FOUND` literal-slug fallback, structured connection-required/error fields,
+  `dataUse` -> `data_use`, account passthrough and position-preserving batch assembly). The
+  hosted connector trait exposes injectable search/describe/execute seams with fail-closed
+  defaults. `ToolCatalog` merges connector search hits (`source: connectors`,
+  `source_name: <connector>`) with local search, describes composed `connectors__<slug>__<TOOL>`
+  names, attaches structured `connectors` failure hints, resolves connector-only `tool_call`
+  entries to `connectors__execute` batches, and dispatcher `prepare`/`approve_external`/`invoke`
+  route both the batch sentinel and direct connector calls when `manage_connections` is in the
+  session toolset. Mixed local/connector batches, malformed names and out-of-scope sessions fail
+  with upstream copy. Remaining connector tool gaps: the legacy array execute form is not sent
+  when a gateway rejects the single-call body, connector file staging/download saving is not
+  ported, 429 `Retry-After` execute retries are not performed, and local tools mixed into one
+  `tool_call` batch still require separate calls.
+- **Dashboard session deletion hooks** (`crates/tools/src/setup_beat.rs`,
+  `crates/gateway/src/api_server/dashboard/session_depth.rs`,
+  `crates/gateway/src/api_server/sessions.rs`, `crates/rpc/src/server.rs`):
+  `setup_beat::delete_chats_guarded` wraps multi/single dashboard deletions (install flag closes
+  before deleting the last open run and restores on refusal or partial delete; deleted live tips
+  end `deleted` on remaining compression copies) and `compat_session_delete`,
+  `compat_bulk_delete`, `compat_empty_delete` and the gateway `DELETE /api/sessions/{id}` route
+  use it (empty sweeps retire legacy records via `end_deleted_sessions`). Gateway delete routes
+  also fire the `on_session_delete` plugin hook through
+  `RpcServer::notify_session_deleted` with upstream's primary/deleted_ids/profile payload.
+- **Onboarding skill resolution** (`crates/tools/src/onboarding_guidance.rs`): `SkillIndex` now
+  merges a configured or injected bundled skill tree (`HERMES_BUNDLED_SKILLS`/checkout `skills/`
+  via `for_profile`, deterministic `for_profile_with_bundled` seam; disabled skills stay
+  excluded) with profile-local skills, and maps catalog plugin ids (`<catalog-name>:<skill>`) to
+  the installed plugin's registered qualified name through the installer-owned
+  `plugins/.install-metadata.json` record (ambiguous install claims resolve to `None`).
+- **Gateway API-server one-shot policy** (`crates/gateway/src/api_server/mod.rs`):
+  `TurnSurfaces` carries `oneshot`; preparation detects a stored session whose `source` is
+  `oneshot`, and tool resolution then drops the `ONESHOT_DISABLED_TOOLSETS` (`clarify`, even
+  when a prompt surface is attached) and applies `Tools::with_oneshot_footprint` (joined
+  `delegate_task` schema without live-control parameters).
+- **Tests**: `crates/tools/tests/auxiliary_tools_depth5.rs` (challenge success/timeout/host
+  hint/no-wait/off-origin/pow, shared-store lock file, bundled skill fallback + catalog plugin
+  mapping, batch delete guard, catalog connector search/describe/batch sentinel, end-to-end
+  tools dispatch for search/describe/tool_call/direct connector calls, wire contract for
+  search/schemas/execute/fallback/errors), dashboard
+  `crates/gateway/src/api_server/dashboard/session_onboarding_tests.rs` (single/bulk/empty
+  delete hooks + refused delete flag restore), gateway mod tests for the one-shot tool surface
+  and stored-source detection, plus unit tests in `guest_challenge.rs` and
+  `connector_search.rs`.
+
 ## Parity notes and documented gaps
 
 - **Browser / computer-use slices**: the browser CDP/use/vault and computer-use tools were
@@ -302,9 +406,10 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   policy/catalog/tools/accounts routes and the concrete RPC connector registry are ported (slice
   3). Remaining connector gaps: guest-pending availability is counted only for profiles with an
   explicit `nous.guest: true` config (a bare unconfigured profile stays fail-closed so default
-  toolset resolution is unchanged), guest creation does not adopt/shared-reconcile the
-  cross-profile auth store, does not run browser challenge polling or execute a proof of work
-  (challenge answers return the upstream refusal), and does not retire dead guests; there is no
+  toolset resolution is unchanged), browser challenge polling and proof-of-work are not ported
+  (challenge answers return the upstream refusal); slice 4 adds shared-store adoption and
+  dead-guest retirement/replacement over `<root>/shared/nous_auth.json` (best-effort atomic writes
+  without a cross-process lock file); there is no
   background operation watch thread or `connection.update` streaming broadcast (operations refresh
   on `operation.wake`/deadline/CLI tool watcher), and the RPC operation store is in-memory and
   covers hosted connector targets only; the desktop connector card uses a single blocking
@@ -326,27 +431,31 @@ This branch adds a bounded set of the remaining auxiliary model-facing tools:
   approval round-trip.
 - **setup_beat / onboarding**: run records persist in
   `session_metadata.model_config.onboarding_run` when the session row exists (legacy
-  `<profile>/onboarding/session-*.json` fallback otherwise); writes are not routed through a
-  compression-tip resolver, session deletion does not end records, and the session id defaults to
-  `HERMES_SESSION_ID`/`HERMES_UI_SESSION_ID` or `default` unless set through
-  `Tools::scope_process_registry`. The `observe_tool_result` hook is wired through the dispatcher
-  for sessions that carry the `onboarding` toolset (no `valid_tool_names` agent object is
-  consulted). First-task guidance filters/resolves profile and plugin-attached skills, but this
-  port does not ship upstream's bundled skill tree, so a profile with no skills at all keeps the
-  identity fallback; plugin skills map by namespace/qualified name rather than catalog plugin id
-  to manifest-name indirection. The hidden `opening_prompt` is rendered and returned by
-  `onboarding.start` rather than submitted as a hidden user turn by the RPC server; `greeting`,
-  `onboarding_prelude` and `turn_note` are available as pure functions but the server turn loop
-  does not yet inject the prelude/turn note automatically. Localized question copy matches the
-  upstream name-only localization (other beats English).
+  `<profile>/onboarding/session-*.json` fallback otherwise); reads/writes resolve the live
+  compression tip, `delete_chat` ends records on session deletion (wired for RPC `session.delete`;
+  gateway dashboard/bulk delete routes are not yet wrapped), and RPC `ProfileBackend` scopes
+  `Tools::scope_process_registry` to the request session id. The `observe_tool_result` hook is
+  wired through the dispatcher for sessions that carry the `onboarding` toolset (no
+  `valid_tool_names` agent object is consulted). First-task guidance filters/resolves profile and
+  plugin-attached skills, but this port does not ship upstream's bundled skill tree, so a profile
+  with no skills at all keeps the identity fallback; plugin skills map by namespace/qualified name
+  rather than catalog plugin id to manifest-name indirection. `onboarding.start` submits the
+  `opening_prompt` as a hidden turn through `prompt.submit` with a deterministic submission id and
+  the RPC turn loop injects the greeting/name-card prelude and turn note (`TurnInjection`); the
+  persisted opening user row does not yet carry a `display_kind` marker because `Message` has no
+  display metadata field, so history projection shows it as an ordinary user row. Localized
+  question copy matches the upstream name-only localization (other beats English).
 - **Defaults and platform folding**: automatic `x_search` injection and `connections` inclusion
   are gated on resolvable credentials/bearer and implicit bundles; explicit
   `nous.guest: true` guest-pending counts as connectors-available, while a bare unconfigured
   profile remains fail-closed. `known_builtin_toolsets` parsing and the recently-shipped
   decline/composite-subset seam are implemented with the pinned upstream empty recently-shipped
-  set; explicit saved composite expansion beyond the existing bundle handling is not refactored.
+  set; saved legacy composites (`debugging`, `safe`, `web_tools`) expand by tool membership and
+  `hermes-<platform>` bundle aliases count as defaults in the dispatcher and gateway resolvers.
   Session folding is applied in the RPC backend, `tools.show`/inventory and gateway resolver; the
-  classic CLI one-shot path applies the oneshot footprint (clarify drop + joined delegate schema)
-  but gateway one-shot sessions do not yet swap the delegate schema, and plugin-projected toolset
-  views do not consult session surface source beyond what those adapters pass; tool-search
-  surface gating is not ported.
+  classic CLI one-shot path and RPC `ProfileBackend` sessions with `source: "oneshot"` apply the
+  oneshot footprint (clarify drop + joined delegate schema). Slice 5 adds the gateway API-server
+  one-shot session policy (detects stored `source: "oneshot"` sessions and applies the same
+  clarify drop + joined delegate schema) and tool-search connector-batch sentinel plus hosted
+  connector search/describe/execute routes; plugin-projected toolset views still do not consult
+  session surface source beyond what those adapters pass.

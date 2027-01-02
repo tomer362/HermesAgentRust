@@ -30,6 +30,14 @@ use super::{audit, json_error, redact::redact_text, scope, ws};
 use hermes_config::env_file;
 use hermes_config::media::MediaConfig;
 use hermes_tools::media::media_config;
+use hermes_tools::media_providers::{EnvManagedGateway, ManagedGateway};
+use hermes_tools::speech_streaming::{
+    INPUT_RATE, Resampler, StreamingConnector, TungsteniteStreamingConnector,
+};
+use hermes_tools::speech_tts_streaming::{
+    ReqwestStreamingTtsHttp, StreamingTtsHttp, StreamingTtsWebSocketConnector,
+    TungsteniteStreamingTtsWebSocketConnector, stream_sentence_with_gateway,
+};
 
 const MAX_TRANSCRIPTION_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_VOICES_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -38,6 +46,8 @@ const MAX_SPEAK_STREAM_TEXT_BYTES: usize = 64 * 1024;
 const MAX_SPEAK_SYNTHESIS_CHARS: usize = 4000;
 const MAX_SPEAK_BUFFER_CHARS: usize = 16 * 1024;
 const MAX_SPEAK_PCM_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_SPEAK_PCM_BYTES: usize = 64 * 1024 * 1024;
+const SPEAK_DECODE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_SPEAK_SAMPLE_RATE: u32 = 24_000;
 const DEFAULT_LIVE_MODEL: &str = "gpt-live-1";
 const DEFAULT_LIVE_VOICE: &str = "marin";
@@ -136,11 +146,237 @@ pub(super) trait AudioRuntime: Send + Sync {
         profile: &Path,
         text: &str,
     ) -> Result<SpeakPcm, SpeakError> {
-        synthesize_sentence_default(profile, text).await
+        synthesize_sentence_sync(profile, text, &DefaultSpeakAudioDecoder::default()).await
     }
 }
 
-pub(super) struct DefaultAudioRuntime;
+/// Injectable process seam for decoding non-WAV TTS audio into 16-bit mono PCM.
+#[async_trait]
+pub(super) trait SpeakAudioDecodeRunner: Send + Sync {
+    async fn decode_s16le_mono(&self, input: Vec<u8>, sample_rate: u32) -> Result<Vec<u8>, String>;
+}
+
+/// Production ffmpeg decoder (`-f s16le -ac 1 -ar 24000 pipe:1`), bounded by a 60s timeout and
+/// the 64 MiB speak-stream audio cap. Missing binaries surface the upstream guidance message.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FfmpegSpeakDecodeRunner;
+
+#[async_trait]
+impl SpeakAudioDecodeRunner for FfmpegSpeakDecodeRunner {
+    async fn decode_s16le_mono(&self, input: Vec<u8>, sample_rate: u32) -> Result<Vec<u8>, String> {
+        use tokio::io::AsyncWriteExt;
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                &sample_rate.to_string(),
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "ffmpeg is required to decode TTS audio for speak-stream".to_owned()
+            } else {
+                format!("ffmpeg decode failed to start: {error}")
+            }
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg decode stdin unavailable".to_owned())?;
+        let writer = async move {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        };
+        let decode = async move {
+            let (_, output) = tokio::join!(writer, child.wait_with_output());
+            output
+        };
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(SPEAK_DECODE_TIMEOUT_SECS),
+            decode,
+        )
+        .await
+        .map_err(|_| "TTS audio decode timed out".to_owned())?
+        .map_err(|error| format!("TTS audio decode failed: {error}"))?;
+        if !output.status.success() {
+            let stderr: String = String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(200)
+                .collect();
+            return Err(format!("TTS audio decode failed: {stderr}"));
+        }
+        if output.stdout.is_empty() {
+            return Err("TTS audio decode failed: no audio produced".to_owned());
+        }
+        if output.stdout.len() > MAX_SPEAK_PCM_BYTES {
+            return Err("TTS audio decode output too large".to_owned());
+        }
+        Ok(output.stdout)
+    }
+}
+
+/// Injectable audio decoder seam used by the default `speak-stream` runtime.
+#[async_trait]
+pub(super) trait SpeakAudioDecoder: Send + Sync {
+    async fn decode(&self, bytes: &[u8]) -> Result<SpeakPcm, String>;
+}
+
+/// WAV fast path (16-bit mono PCM) with the ffmpeg runner fallback for every other container.
+pub(super) struct DefaultSpeakAudioDecoder {
+    runner: Arc<dyn SpeakAudioDecodeRunner>,
+}
+
+impl Default for DefaultSpeakAudioDecoder {
+    fn default() -> Self {
+        Self {
+            runner: Arc::new(FfmpegSpeakDecodeRunner),
+        }
+    }
+}
+
+impl DefaultSpeakAudioDecoder {
+    #[cfg(test)]
+    pub(super) fn with_runner(runner: Arc<dyn SpeakAudioDecodeRunner>) -> Self {
+        Self { runner }
+    }
+}
+
+#[async_trait]
+impl SpeakAudioDecoder for DefaultSpeakAudioDecoder {
+    async fn decode(&self, bytes: &[u8]) -> Result<SpeakPcm, String> {
+        if bytes.len() >= 12
+            && &bytes[..4] == b"RIFF"
+            && &bytes[8..12] == b"WAVE"
+            && let Ok(pcm) = decode_wav_pcm(bytes)
+            && !pcm.bytes.is_empty()
+        {
+            return Ok(pcm);
+        }
+        let pcm = self
+            .runner
+            .decode_s16le_mono(bytes.to_vec(), DEFAULT_SPEAK_SAMPLE_RATE)
+            .await?;
+        if pcm.is_empty() {
+            return Err("TTS audio decoded to silence".to_owned());
+        }
+        Ok(SpeakPcm {
+            bytes: pcm,
+            sample_rate: DEFAULT_SPEAK_SAMPLE_RATE,
+            channels: 1,
+        })
+    }
+}
+
+pub(super) struct DefaultAudioRuntime {
+    tts_http: Arc<dyn StreamingTtsHttp>,
+    tts_websocket: Arc<dyn StreamingTtsWebSocketConnector>,
+    managed_gateway: Arc<dyn ManagedGateway>,
+    decoder: Arc<dyn SpeakAudioDecoder>,
+    streaming_connector: Arc<dyn StreamingConnector>,
+}
+
+impl Default for DefaultAudioRuntime {
+    fn default() -> Self {
+        Self {
+            tts_http: Arc::new(ReqwestStreamingTtsHttp),
+            tts_websocket: Arc::new(TungsteniteStreamingTtsWebSocketConnector::default()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+            decoder: Arc::new(DefaultSpeakAudioDecoder::default()),
+            streaming_connector: Arc::new(TungsteniteStreamingConnector::default()),
+        }
+    }
+}
+
+impl DefaultAudioRuntime {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_seams(
+        tts_http: Arc<dyn StreamingTtsHttp>,
+        tts_websocket: Arc<dyn StreamingTtsWebSocketConnector>,
+        managed_gateway: Arc<dyn ManagedGateway>,
+        decoder: Arc<dyn SpeakAudioDecoder>,
+        streaming_connector: Arc<dyn StreamingConnector>,
+    ) -> Self {
+        Self {
+            tts_http,
+            tts_websocket,
+            managed_gateway,
+            decoder,
+            streaming_connector,
+        }
+    }
+}
+
+struct DefaultTranscribeStreamSession {
+    session: hermes_tools::speech_streaming::StreamingSession,
+    resampler: Option<Resampler>,
+}
+
+#[async_trait]
+impl TranscribeStreamSession for DefaultTranscribeStreamSession {
+    fn set_input_rate(&mut self, sample_rate: u32) -> Result<(), String> {
+        if sample_rate == 0 {
+            return Err("unsupported sample_rate 0".to_owned());
+        }
+        self.resampler =
+            (sample_rate != INPUT_RATE).then(|| Resampler::new(sample_rate, INPUT_RATE));
+        Ok(())
+    }
+
+    async fn push_audio(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let pcm = match &mut self.resampler {
+            Some(resampler) => resampler.process(&bytes),
+            None => bytes,
+        };
+        self.session.push_audio(&pcm)
+    }
+
+    async fn finalize(self: Box<Self>) -> Result<TranscribeOutput, String> {
+        let DefaultTranscribeStreamSession { mut session, .. } = *self;
+        let result = tokio::task::spawn_blocking(move || session.finalize())
+            .await
+            .map_err(|error| format!("live STT finalize task failed: {error}"))?;
+        if result.get("success").and_then(Value::as_bool) == Some(true) {
+            Ok(TranscribeOutput {
+                transcript: result
+                    .get("transcript")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                provider: result
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        } else {
+            Err(redact_text(
+                result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("transcription failed"),
+            ))
+        }
+    }
+
+    fn cancel(self: Box<Self>) {
+        let DefaultTranscribeStreamSession { mut session, .. } = *self;
+        let _ = session.cancel();
+    }
+}
 
 fn audio_extension_for_mime(mime: &str) -> &'static str {
     match mime
@@ -428,6 +664,65 @@ impl AudioRuntime for DefaultAudioRuntime {
             .map_err(|_| LiveError::Upstream("GPT-Live returned an invalid response".to_owned()))
     }
 
+    async fn open_transcribe_stream(
+        &self,
+        profile: &Path,
+        partials: mpsc::Sender<String>,
+    ) -> Result<Option<Box<dyn TranscribeStreamSession>>, String> {
+        let connector = Arc::clone(&self.streaming_connector);
+        let profile = profile.to_path_buf();
+        let session = tokio::task::spawn_blocking(move || {
+            let callback = Box::new(move |text: &str| {
+                let _ = partials.try_send(text.to_owned());
+            });
+            hermes_tools::speech_streaming::open_streaming_session(
+                &profile,
+                connector.as_ref(),
+                Some(callback),
+            )
+        })
+        .await
+        .map_err(|error| format!("live STT session task failed: {error}"))?;
+        Ok(session.map(|session| {
+            Box::new(DefaultTranscribeStreamSession {
+                session,
+                resampler: None,
+            }) as Box<dyn TranscribeStreamSession>
+        }))
+    }
+
+    async fn synthesize_sentence(
+        &self,
+        profile: &Path,
+        text: &str,
+    ) -> Result<SpeakPcm, SpeakError> {
+        let config = media_config(profile).tts;
+        if let Ok(Some(audio)) = stream_sentence_with_gateway(
+            profile,
+            &config,
+            None,
+            text,
+            self.tts_http.as_ref(),
+            self.tts_websocket.as_ref(),
+            self.managed_gateway.as_ref(),
+        )
+        .await
+        {
+            let bytes = audio.bytes();
+            if bytes.is_empty() {
+                return Err(SpeakError::Internal(
+                    "TTS audio decoded to silence".to_owned(),
+                ));
+            }
+            return Ok(SpeakPcm {
+                bytes,
+                sample_rate: audio.sample_rate,
+                channels: audio.channels,
+            });
+        }
+        synthesize_sentence_sync(profile, text, self.decoder.as_ref()).await
+    }
+
     async fn warm_tts(&self, profile: &Path, _lease: &str) -> Result<Value, String> {
         let config = media_config(profile).tts;
         Ok(json!({
@@ -528,17 +823,60 @@ fn direct(
 }
 
 const HALLUCINATION_REPEAT_REGEX: &str = "^(?:thank you|thanks|bye|you|ok|okay|the end|[.,!\\s])+$";
+/// Upstream `speech.voice_mode_transcript.WHISPER_HALLUCINATIONS` (sorted snapshot).
+const WHISPER_HALLUCINATION_PHRASES: [&str; 17] = [
+    "amara.org",
+    "bye",
+    "like and subscribe",
+    "please subscribe",
+    "sottotitoli creati dalla comunità amara.org",
+    "sous-titres",
+    "sous-titres réalisés par la communauté d'amara.org",
+    "subscribe to my channel",
+    "thank you",
+    "thank you for watching",
+    "thanks for watching",
+    "the end",
+    "untertitel von stephanie geiges",
+    "www.mooji.org",
+    "you",
+    "продолжение следует",
+    "ご視聴ありがとうございました",
+];
 
-fn stt_client_config(
-    _profile: &Path,
-    media: &MediaConfig,
-    env: &BTreeMap<String, String>,
-) -> Value {
+fn managed_audio_selection(provider: &str, use_gateway: bool) -> bool {
+    hermes_tools::media_providers::selection_name(provider, use_gateway).as_deref()
+        == Some(hermes_tools::media_providers::NOUS_MANAGED_PROVIDER)
+}
+
+fn managed_openai_audio_route(profile: &Path, section: &str) -> Result<(String, String), String> {
+    let route = hermes_tools::media_providers::resolve_openai_audio_gateway(
+        profile,
+        section,
+        Some(hermes_tools::media_providers::NOUS_MANAGED_PROVIDER),
+        &EnvManagedGateway,
+    )?
+    .ok_or_else(|| {
+        hermes_tools::media_providers::selection_error(
+            section,
+            hermes_tools::media_providers::NOUS_MANAGED_PROVIDER,
+            "the Nous Tool Gateway is not available (not entitled or unreachable)",
+        )
+    })?;
+    Ok((route.v1_origin(), route.user_token))
+}
+
+fn stt_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
     let stt = &media.stt;
     if !stt.enabled {
         return relay("stt disabled");
     }
-    let provider = stt.provider.trim().to_ascii_lowercase();
+    let managed = managed_audio_selection(&stt.provider, stt.use_gateway);
+    let provider = if managed {
+        "openai".to_owned()
+    } else {
+        stt.provider.trim().to_ascii_lowercase()
+    };
     if provider == "local" || provider == "local_command" {
         return relay("local provider");
     }
@@ -556,7 +894,7 @@ fn stt_client_config(
         "language": language,
         "timeout_s": timeout_s,
         "hallucination_filter": {
-            "phrases": [],
+            "phrases": WHISPER_HALLUCINATION_PHRASES,
             "repeat_regex": HALLUCINATION_REPEAT_REGEX,
         },
     });
@@ -607,6 +945,19 @@ fn stt_client_config(
             }
         }
         "openai" => {
+            if managed {
+                return match managed_openai_audio_route(profile, "stt") {
+                    Ok((base, token)) => {
+                        let model = if stt.openai.model.trim().is_empty() {
+                            "whisper-1".to_owned()
+                        } else {
+                            stt.openai.model.clone()
+                        };
+                        direct("openai-multipart", "openai", &base, &token, &model, extra)
+                    }
+                    Err(error) => relay(&format!("openai resolution failed: {error}")),
+                };
+            }
             let key_env = stt.openai.key_env.trim();
             let key = if !stt.openai.api_key.trim().is_empty() {
                 stt.openai.api_key.trim().to_owned()
@@ -709,13 +1060,14 @@ fn stt_client_config(
     }
 }
 
-fn tts_client_config(
-    _profile: &Path,
-    media: &MediaConfig,
-    env: &BTreeMap<String, String>,
-) -> Value {
+fn tts_client_config(profile: &Path, media: &MediaConfig, env: &BTreeMap<String, String>) -> Value {
     let tts = &media.tts;
-    let provider = tts.provider.trim().to_ascii_lowercase();
+    let managed = managed_audio_selection(&tts.provider, tts.use_gateway);
+    let provider = if managed {
+        "openai".to_owned()
+    } else {
+        tts.provider.trim().to_ascii_lowercase()
+    };
     if !matches!(
         provider.as_str(),
         "openai"
@@ -735,6 +1087,40 @@ fn tts_client_config(
     let min_len = media.tts.streaming.min_len;
     match provider.as_str() {
         "openai" => {
+            let mut extra_body = Map::new();
+            if !tts.openai.language.trim().is_empty() {
+                extra_body.insert("lang_code".to_owned(), json!(tts.openai.language.trim()));
+            }
+            if !tts.openai.consent_attestation.trim().is_empty() {
+                extra_body.insert(
+                    "consent_attestation".to_owned(),
+                    json!(tts.openai.consent_attestation.trim()),
+                );
+            }
+            let mut extra = json!({
+                "voice": if tts.openai.voice.trim().is_empty() { "alloy" } else { tts.openai.voice.as_str() },
+                "speed": tts.speed,
+                "min_len": min_len,
+            });
+            if !extra_body.is_empty() {
+                extra["extra_body"] = Value::Object(extra_body);
+            }
+            if managed {
+                return match managed_openai_audio_route(profile, "tts") {
+                    Ok((base, token)) => {
+                        let configured = tts.openai.model.trim();
+                        let model = if tts.openai.base_url.trim().is_empty()
+                            && !matches!(configured, "gpt-4o-mini-tts" | "tts-1" | "tts-1-hd")
+                        {
+                            "gpt-4o-mini-tts".to_owned()
+                        } else {
+                            tts.openai.model.clone()
+                        };
+                        direct("openai-speech", "openai", &base, &token, &model, extra)
+                    }
+                    Err(error) => relay(&format!("openai resolution failed: {error}")),
+                };
+            }
             let key_env = tts.openai.key_env.trim();
             let key = if !tts.openai.api_key.trim().is_empty() {
                 tts.openai.api_key.trim().to_owned()
@@ -759,11 +1145,7 @@ fn tts_client_config(
                 &base,
                 &key,
                 &tts.openai.model,
-                json!({
-                    "voice": tts.openai.voice,
-                    "speed": tts.speed,
-                    "min_len": min_len,
-                }),
+                extra,
             )
         }
         "elevenlabs" => {
@@ -844,10 +1226,11 @@ pub(super) async fn get_voice_config(
         let env = profile_env_map(&root);
         let raw = hermes_config::profile_config::read_config(&root).unwrap_or_default();
         let media = MediaConfig::parse(&raw).unwrap_or_default();
+        let streaming = hermes_tools::speech_streaming::streaming_available(&root);
         if !client_direct_enabled(&root) {
             let reason = "voice.client_direct disabled";
             let mut stt = relay_value(reason);
-            stt["streaming"] = json!(false);
+            stt["streaming"] = json!(streaming);
             return json!({
                 "ok": true,
                 "stt": stt,
@@ -857,7 +1240,7 @@ pub(super) async fn get_voice_config(
         let stt = stt_client_config(&root, &media, &env);
         let mut stt = stt;
         if let Some(object) = stt.as_object_mut() {
-            object.insert("streaming".to_owned(), json!(false));
+            object.insert("streaming".to_owned(), json!(streaming));
         }
         let tts = tts_client_config(&root, &media, &env);
         json!({"ok": true, "stt": stt, "tts": tts})
@@ -1355,7 +1738,11 @@ fn decode_wav_pcm(bytes: &[u8]) -> Result<SpeakPcm, SpeakError> {
     })
 }
 
-async fn synthesize_sentence_default(profile: &Path, text: &str) -> Result<SpeakPcm, SpeakError> {
+async fn synthesize_sentence_sync(
+    profile: &Path,
+    text: &str,
+    decoder: &dyn SpeakAudioDecoder,
+) -> Result<SpeakPcm, SpeakError> {
     let tool = hermes_tools::speech::TextToSpeech::new(profile);
     let raw = tool.invoke(&json!({"text": text})).await;
     let value = parse_speech_json(&raw).map_err(SpeakError::Internal)?;
@@ -1373,13 +1760,13 @@ async fn synthesize_sentence_default(profile: &Path, text: &str) -> Result<Speak
         .ok_or_else(|| SpeakError::Internal("Audio file missing".to_owned()))?;
     let metadata = std::fs::symlink_metadata(file_path)
         .map_err(|_| SpeakError::Internal("Audio file missing".to_owned()))?;
-    if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 * 1024 {
+    if !metadata.file_type().is_file() || metadata.len() > MAX_SPEAK_PCM_BYTES as u64 {
         return Err(SpeakError::Internal("Audio file missing".to_owned()));
     }
     let bytes = std::fs::read(file_path)
         .map_err(|error| SpeakError::Internal(format!("Could not read audio: {error}")));
     let _ = std::fs::remove_file(file_path);
-    decode_wav_pcm(&bytes?)
+    decoder.decode(&bytes?).await.map_err(SpeakError::Internal)
 }
 
 fn strip_markdown_for_speak(text: &str) -> String {
@@ -1961,3 +2348,7 @@ pub(super) fn router() -> axum::Router<GatewayState> {
         .route("/api/audio/tts-lease", post(tts_lease))
         .route("/api/audio/stt-lease", post(stt_lease))
 }
+
+#[cfg(test)]
+#[path = "audio_runtime_tests.rs"]
+mod audio_runtime_tests;

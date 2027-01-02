@@ -1016,6 +1016,7 @@ async fn bluebubbles_webhook(
         reply_to_message_id: webhook.reply_to_message_id.clone(),
         reply_to_text: None,
         reply_to_is_own_message: false,
+        channel_prompt: None,
         timestamp: None,
         admission_seq: None,
     };

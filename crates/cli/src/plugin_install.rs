@@ -1199,7 +1199,7 @@ pub(crate) fn update_named(
     force: bool,
     interactive: bool,
 ) -> Result<bool> {
-    update_named_with_deps(root, name, force, interactive, false)
+    update_named_with_deps(root, name, force, interactive, false, false)
 }
 
 /// Update one plugin and run the post-update Python dependency admission gate. `yes_deps`
@@ -1210,6 +1210,7 @@ pub(crate) fn update_named_with_deps(
     force: bool,
     interactive: bool,
     yes_deps: bool,
+    yes_node: bool,
 ) -> Result<bool> {
     let Some((dir_name, _dir, _manifest)) =
         crate::plugins_cmd::installed_plugin_for_command(root, name)
@@ -1219,7 +1220,7 @@ pub(crate) fn update_named_with_deps(
     let _lock = crate::plugin_cadence::PluginUpdateLock::acquire(root, &dir_name)?;
     let changed = update_named_inner(root, name, force, interactive, yes_deps)?;
     if changed {
-        crate::plugin_pm::admit_after_update(root, name, interactive, yes_deps)?;
+        crate::plugin_pm::admit_after_update(root, name, interactive, yes_deps, yes_node)?;
     }
     Ok(changed)
 }

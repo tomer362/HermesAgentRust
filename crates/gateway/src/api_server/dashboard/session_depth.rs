@@ -16,6 +16,7 @@ use hermes_sqlite::{
     dashboard_session_detail, dashboard_session_messages, dashboard_session_messages_around,
     dashboard_session_timeline, delete_empty_sessions, validate_dashboard_import,
 };
+use hermes_tools::setup_beat;
 use serde_json::{Map, Value, json};
 
 use super::super::{GatewayState, auth_error, authorized, validate_session_id};
@@ -263,6 +264,48 @@ fn scrub_deleted_files(root: &std::path::Path, ids: &[String]) {
         }
         super::super::sessions::scrub_session_files(root, id);
     }
+}
+
+fn deleted_ids_from_value(result: &Value) -> Vec<String> {
+    result
+        .get("deleted_ids")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn profile_name_for_root(root: &std::path::Path) -> String {
+    if root
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some("profiles")
+    {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("default")
+            .to_owned()
+    } else {
+        "default".to_owned()
+    }
+}
+
+async fn notify_sessions_deleted(
+    state: &GatewayState,
+    primary: &str,
+    deleted_ids: &[String],
+    reason: &str,
+) {
+    let profile = profile_name_for_root(&state.profile_root);
+    state
+        .ws_chat
+        .notify_session_deleted(primary, deleted_ids, reason, &profile)
+        .await;
 }
 
 // ---------------------------------------------------------------- listing / detail
@@ -893,20 +936,24 @@ pub(crate) async fn compat_session_delete(
     };
     let root = state.profile_root.clone();
     let profile_root = state.profile_root.clone();
+    let delete_profile = state.profile_root.clone();
+    let delete_id = resolved.clone();
+    let hook_primary = resolved.clone();
     let response = match blocking(move || {
-        dashboard_delete_session(&root, &resolved, receipt.as_ref())
+        let selected = [delete_id.clone()];
+        setup_beat::delete_chats_guarded(
+            &delete_profile,
+            &selected,
+            || dashboard_delete_session(&root, &resolved, receipt.as_ref()),
+            deleted_ids_from_value,
+        )
     })
     .await
     {
         Ok(result) => {
-            if let Some(ids) = result.get("deleted_ids").and_then(Value::as_array) {
-                let ids: Vec<String> = ids
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                scrub_deleted_files(&profile_root, &ids);
-            }
+            let deleted = deleted_ids_from_value(&result);
+            scrub_deleted_files(&profile_root, &deleted);
+            notify_sessions_deleted(&state, &hook_primary, &deleted, "delete").await;
             Json(result).into_response()
         }
         Err(response) => response,
@@ -963,9 +1010,22 @@ pub(crate) async fn compat_bulk_delete(
     }
     let root = state.profile_root.clone();
     let profile_root = state.profile_root.clone();
-    let response = match blocking(move || dashboard_bulk_delete(&root, &ids)).await {
+    let delete_profile = state.profile_root.clone();
+    let hook_primary = ids.first().cloned().unwrap_or_default();
+    let response = match blocking(move || {
+        let selected = ids.clone();
+        setup_beat::delete_chats_guarded(
+            &delete_profile,
+            &ids,
+            || dashboard_bulk_delete(&root, &selected),
+            |outcome| outcome.deleted_ids.clone(),
+        )
+    })
+    .await
+    {
         Ok(outcome) => {
             scrub_deleted_files(&profile_root, &outcome.deleted_ids);
+            notify_sessions_deleted(&state, &hook_primary, &outcome.deleted_ids, "delete").await;
             Json(json!({
                 "ok": true,
                 "deleted": outcome.deleted,
@@ -1006,9 +1066,23 @@ pub(crate) async fn compat_empty_delete(
     };
     let root = state.profile_root.clone();
     let profile_root = state.profile_root.clone();
-    let response = match blocking(move || delete_empty_sessions(&root)).await {
+    let delete_profile = state.profile_root.clone();
+    let response = match blocking(move || {
+        let ids = delete_empty_sessions(&root)?;
+        setup_beat::end_deleted_sessions(&delete_profile, &ids);
+        Ok::<_, DashboardSessionError>(ids)
+    })
+    .await
+    {
         Ok(ids) => {
             scrub_deleted_files(&profile_root, &ids);
+            notify_sessions_deleted(
+                &state,
+                ids.first().map(String::as_str).unwrap_or(""),
+                &ids,
+                "delete",
+            )
+            .await;
             Json(json!({"ok": true, "deleted": ids.len()})).into_response()
         }
         Err(response) => response,

@@ -78,11 +78,17 @@ pub trait UsageFetcher: Send + Sync {
 }
 
 /// Whether a provider has a built-in account-usage fetcher.
-pub fn has_account_usage(provider: &str) -> bool {
+pub fn has_builtin_account_usage(provider: &str) -> bool {
     matches!(
         crate::catalog::normalize_provider(provider).as_str(),
         "openai-codex" | "anthropic" | "openrouter" | "nous" | "opencode-go"
     )
+}
+
+/// Whether a provider can report usage windows at all: a built-in fetcher or a registered
+/// plugin model-provider profile (`account_usage_cache.has_account_usage`).
+pub fn has_account_usage(provider: &str) -> bool {
+    has_builtin_account_usage(provider) || crate::registry::plugin_profile(provider).is_some()
 }
 
 #[derive(Default)]
@@ -115,6 +121,9 @@ impl Drop for RefreshGuard {
 pub struct UsageWarmer {
     profile_root: PathBuf,
     fetcher: Arc<dyn UsageFetcher>,
+    /// Optional plugin/profile hook fallback for providers without a built-in fetcher; built-in
+    /// providers always take precedence (`fetch_account_usage_prefers_builtin_fetcher_over_profile`).
+    hook_fetcher: Option<Arc<dyn UsageFetcher>>,
     clock: Arc<dyn Clock>,
     worker: Arc<dyn BackgroundWorker>,
     state: Mutex<WarmState>,
@@ -130,10 +139,27 @@ impl UsageWarmer {
         Self {
             profile_root: profile_root.into(),
             fetcher,
+            hook_fetcher: None,
             clock,
             worker,
             state: Mutex::new(WarmState::default()),
         }
+    }
+
+    /// Attach the plugin/profile hook fetcher used for providers without a built-in fetcher.
+    pub fn with_hook_fetcher(mut self, fetcher: Arc<dyn UsageFetcher>) -> Self {
+        self.hook_fetcher = Some(fetcher);
+        self
+    }
+
+    fn fetch(&self, request: &UsageWarmRequest, now: f64) -> Result<Option<UsageSnapshot>, String> {
+        if has_builtin_account_usage(&request.provider) {
+            return self.fetcher.fetch(request, now);
+        }
+        if let Some(hook) = &self.hook_fetcher {
+            return hook.fetch(request, now);
+        }
+        self.fetcher.fetch(request, now)
     }
 
     pub fn profile_root(&self) -> &Path {
@@ -308,7 +334,7 @@ impl UsageWarmer {
                         keys: vec![key],
                     };
                     let fetch_started = state.clock.now();
-                    let result = state.fetcher.fetch(&request, fetch_started);
+                    let result = state.fetch(&request, fetch_started);
                     if let Ok(Some(snapshot)) = result {
                         state.remember_account_usage(
                             &task_provider,
@@ -373,7 +399,7 @@ impl UsageWarmer {
                 };
                 for (request, key) in due {
                     let fetch_started = state.clock.now();
-                    let result = state.fetcher.fetch(&request, fetch_started);
+                    let result = state.fetch(&request, fetch_started);
                     if let Ok(Some(snapshot)) = result {
                         state.remember_account_usage(
                             &request.provider,

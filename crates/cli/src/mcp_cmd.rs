@@ -25,9 +25,12 @@ use hermes_tools::mcp::catalog::{
 };
 use hermes_tools::mcp::catalog_install::{SystemCatalogInstallSeam, git_install_entry};
 use hermes_tools::mcp::{
-    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, PasteCallbackFn, ProbeReport,
-    ServerConfig, TokenStorage, login_authorization_code_with_paste, login_device,
-    parse_entry_config, probe_server_async, redact_url, sanitize_error,
+    AuthorizationPrompt, CimdDocument, CimdDocumentPublisher, DevicePrompt, FileCimdPublisher,
+    ListedTool, LoginFlow, OAuthConfig, PasteCallbackFn, ProbeOptions, ProbeReport, ServerConfig,
+    TokenStorage, load_checkout_default_document, load_profile_document,
+    login_authorization_code_with_paste, login_device, parse_entry_config,
+    probe_server_with_options, profile_cimd_path, publish_profile_document, redact_url,
+    sanitize_error,
 };
 use serde_json::{Value, json};
 
@@ -203,6 +206,17 @@ fn probe_server(
     entry: &Value,
     connect_timeout: Option<f64>,
 ) -> std::result::Result<ProbeReport, String> {
+    probe_server_with_mode(root, name, entry, connect_timeout, false)
+}
+
+/// Probe with an explicit login-mode flag (post-login probes verify a token landed).
+fn probe_server_with_mode(
+    root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+    login_mode: bool,
+) -> std::result::Result<ProbeReport, String> {
     let config = probe_config(root, name, entry, connect_timeout)?;
     let name = name.to_owned();
     std::thread::Builder::new()
@@ -212,7 +226,16 @@ fn probe_server(
                 .enable_all()
                 .build()
                 .map_err(|error| format!("could not start probe runtime: {error}"))?;
-            runtime.block_on(async move { probe_server_async(&name, &config).await })
+            runtime.block_on(async move {
+                let options = if login_mode {
+                    ProbeOptions::login()
+                } else {
+                    ProbeOptions::normal()
+                };
+                probe_server_with_options(&name, &config, options)
+                    .await
+                    .map_err(|failure| failure.message)
+            })
         })
         .map_err(|error| format!("could not spawn probe thread: {error}"))?
         .join()
@@ -843,6 +866,121 @@ pub fn catalog(root: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Show or publish the OAuth Client ID Metadata Document for self-hosted CIMD deployments.
+/// Without arguments this reports the effective hosted document (a profile-published document
+/// wins over the built-in default). `--publish` writes the document matching explicit
+/// `--client-id`, `--checkout`, the profile's configured `oauth.client_metadata_url`, or the
+/// default URL into `<profile>/oauth/client-metadata.json`; `--output` writes a custom path.
+pub fn cimd(
+    root: &Path,
+    json: bool,
+    publish: bool,
+    client_id: Option<&str>,
+    output: Option<&Path>,
+    checkout: Option<&Path>,
+) -> Result<()> {
+    let configured = servers(root)?;
+    let configured_client_id = configured.values().find_map(|entry| {
+        entry
+            .get("oauth")
+            .and_then(|oauth| oauth.get("client_metadata_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    });
+    let generated = |url: &str| -> Result<CimdDocument> {
+        let oauth = OAuthConfig {
+            client_metadata_url: Some(url.to_owned()),
+            ..OAuthConfig::default()
+        };
+        CimdDocument::for_self_hosted(url.trim(), &oauth)
+            .map_err(|error| anyhow::anyhow!("invalid CIMD document: {error}"))
+    };
+    let mut source = "saved";
+    let document = if let Some(url) = client_id {
+        source = "client_id";
+        generated(url)?
+    } else if let Some(checkout_root) = checkout {
+        source = "checkout";
+        load_checkout_default_document(checkout_root)
+            .map_err(|error| anyhow::anyhow!("could not load checkout CIMD document: {error}"))?
+    } else if publish || output.is_some() {
+        if let Some(url) = configured_client_id.as_deref() {
+            source = "config";
+            generated(url)?
+        } else if let Some(saved) = load_profile_document(root) {
+            saved
+        } else {
+            source = "default";
+            CimdDocument::hermes_default()
+        }
+    } else if let Some(saved) = load_profile_document(root) {
+        saved
+    } else {
+        source = "default";
+        CimdDocument::hermes_default()
+    };
+    document
+        .validate()
+        .map_err(|error| anyhow::anyhow!("invalid CIMD document: {error}"))?;
+    let profile_path = profile_cimd_path(root);
+    let written = if let Some(output_path) = output {
+        Some(
+            FileCimdPublisher::new(output_path)
+                .publish(&document)
+                .map_err(|error| anyhow::anyhow!("could not publish CIMD document: {error}"))?,
+        )
+    } else if publish {
+        Some(
+            publish_profile_document(root, &document)
+                .map_err(|error| anyhow::anyhow!("could not publish CIMD document: {error}"))?,
+        )
+    } else {
+        None
+    };
+    if json {
+        let mut payload = json!({
+            "document": document.to_json(),
+            "source": source,
+            "profile_path": profile_path.to_string_lossy(),
+            "saved": load_profile_document(root).is_some(),
+        });
+        if let Some(receipt) = &written {
+            payload["published"] = json!(true);
+            payload["location"] = json!(receipt.location);
+            payload["bytes"] = json!(receipt.bytes);
+        } else {
+            payload["published"] = json!(false);
+        }
+        println!("{}", serde_json::to_string(&payload)?);
+        return Ok(());
+    }
+    println!("  Client ID: {}", document.client_id);
+    println!(
+        "  Redirect URIs: {} pinned loopback callback(s)",
+        document.redirect_uris.len()
+    );
+    if let Some(receipt) = written {
+        success(&format!(
+            "Published CIMD document to {} ({} bytes)",
+            receipt.location, receipt.bytes
+        ));
+    } else if load_profile_document(root).is_some() {
+        info(&format!(
+            "Saved document: {} (source: {source})",
+            profile_path.display()
+        ));
+    } else {
+        info("No saved self-hosted document; built-in default applies.");
+        info(&format!(
+            "Publish with: hermes mcp cimd --publish ({})",
+            profile_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// List built-in CLI presets accepted by `hermes mcp add --preset <name>`.
 pub fn presets(json: bool) -> Result<()> {
     let presets = builtin_presets();
@@ -1357,7 +1495,7 @@ async fn login_one(
         );
         return Ok(false);
     }
-    let tool_count = match probe_server(root, name, &server_entry, None) {
+    let tool_count = match probe_server_with_mode(root, name, &server_entry, None, true) {
         Ok(report) => Some(report.tools.len()),
         Err(_) => None,
     };

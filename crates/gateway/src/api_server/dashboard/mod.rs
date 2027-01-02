@@ -103,6 +103,7 @@ mod status_admin;
 mod transfer_admin;
 mod ui_preferences;
 mod uploads_admin;
+mod usage_hooks;
 mod webapp_access_admin;
 pub(super) use session_depth::{
     compat_bulk_delete, compat_empty_count, compat_empty_delete, compat_import,
@@ -472,7 +473,7 @@ impl DashboardState {
             cloud_agents: Mutex::new(Arc::new(portal_admin::HttpCloudAgentsClient)),
             gateway_oauth_flights: Arc::new(Mutex::default()),
             relay_control: Mutex::new(Arc::new(messaging_relay_admin::UnavailableRelayControl)),
-            audio_runtime: Mutex::new(Arc::new(audio_admin::DefaultAudioRuntime)),
+            audio_runtime: Mutex::new(Arc::new(audio_admin::DefaultAudioRuntime::default())),
             audio_leases: Mutex::default(),
             transfer_restore: Mutex::new(Arc::new(transfer_admin::UnavailableTransferRestore)),
             messaging_admin: messaging_admin::MessagingAdminState::default(),
@@ -901,9 +902,27 @@ impl DashboardState {
     /// Tests construct `DashboardState::with_token` and opt in with explicit fakes instead.
     pub(super) fn configure_refresh_warmers(&self, profile_root: &std::path::Path) {
         self.set_pricing_prewarmer(hermes_providers::live_pricing::global_pricing_prewarmer());
-        self.set_usage_warmer(hermes_providers::usage_windows::warm::global_usage_warmer(
-            profile_root,
-        ));
+        let hook_runner = Arc::new(usage_hooks::ProfilePluginUsageHooks::new(profile_root));
+        let hook_fetcher = Arc::new(
+            hermes_providers::usage_windows::hooks::HookUsageFetcher::new(
+                profile_root,
+                hook_runner,
+            ),
+        );
+        let warmer = Arc::new(
+            hermes_providers::usage_windows::warm::UsageWarmer::new(
+                profile_root,
+                Arc::new(
+                    hermes_providers::usage_windows::fetch::BuiltinUsageFetcher::with_http(
+                        profile_root,
+                    ),
+                ),
+                Arc::new(hermes_runtime::clock::SystemClock),
+                Arc::new(hermes_providers::background::ThreadWorker),
+            )
+            .with_hook_fetcher(hook_fetcher),
+        );
+        self.set_usage_warmer(warmer);
     }
 
     #[cfg(test)]
@@ -4458,6 +4477,8 @@ mod peer_tests;
 mod routes_tests;
 #[cfg(test)]
 mod runtime_depth2_tests;
+#[cfg(test)]
+mod session_onboarding_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

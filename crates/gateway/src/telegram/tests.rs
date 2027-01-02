@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -2573,6 +2574,11 @@ async fn dm_topic_lanes_create_persist_reload_rename_and_force_replace() {
     assert_eq!(create.len(), 1);
     assert_eq!(create[0]["chat_id"], json!(42));
     assert_eq!(create[0]["name"], json!("Debug"));
+    let seed = fake.calls("sendMessage");
+    assert_eq!(seed.len(), 1);
+    assert_eq!(seed[0]["chat_id"], json!(42));
+    assert_eq!(seed[0]["message_thread_id"], json!(777));
+    assert_eq!(seed[0]["text"], json!("📌 Debug"));
     let stored: Value =
         serde_json::from_str(&std::fs::read_to_string(dm_topics_path(directory.path())).unwrap())
             .unwrap();
@@ -2712,4 +2718,410 @@ fn cli_command_catalog_projects_into_menu_and_inline_catalog() {
     let catalog = process_command_catalog();
     assert_eq!(catalog, vec![("plan".to_owned(), "Plan".to_owned())]);
     set_process_command_catalog(Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn channel_prompts_resolve_for_dm_topics_and_inherit_parent_chat() {
+    let (_fake, base) = server().await;
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert(
+        "channel_prompts".into(),
+        json!({
+            "42": "DM prompt",
+            "777": "Topic prompt",
+        }),
+    );
+    let telegram = Arc::new(platform(&base).with_config(config));
+    let (sender, mut receiver) = mpsc::channel(8);
+    let mut albums = AlbumBuffer::new();
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 1, "date": 1_700_000_000, "text": "plain dm",
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let plain = receiver.recv().await.unwrap();
+    assert_eq!(plain.channel_prompt.as_deref(), Some("DM prompt"));
+
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 2, "date": 1_700_000_001, "text": "topic dm",
+                        "message_thread_id": 777, "is_topic_message": true,
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let topic = receiver.recv().await.unwrap();
+    assert_eq!(topic.source.thread_id.as_deref(), Some("777"));
+    assert_eq!(topic.channel_prompt.as_deref(), Some("Topic prompt"));
+
+    assert!(
+        telegram
+            .dispatch_update(
+                &json!({
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 3, "date": 1_700_000_002, "text": "inherited dm topic",
+                        "message_thread_id": 888, "is_topic_message": true,
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42, "is_bot": false, "username": "ann"},
+                    }
+                }),
+                &mut albums,
+                0,
+                &sender
+            )
+            .await
+    );
+    let inherited = receiver.recv().await.unwrap();
+    assert_eq!(
+        inherited.channel_prompt.as_deref(),
+        Some("DM prompt"),
+        "topic without its own entry inherits the parent chat prompt"
+    );
+}
+
+#[tokio::test]
+async fn live_config_refreshes_telegram_gates_and_channel_prompts() {
+    let (fake, base) = server().await;
+    let _ = &fake;
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("config.yaml");
+    let write = |body: &str| std::fs::write(&config_path, body).unwrap();
+    let initial_extra = BTreeMap::from([
+        ("allowed_chats".to_owned(), json!(["-100"])),
+        ("channel_prompts".to_owned(), json!({"-100": "Old mode"})),
+    ]);
+    write(
+        "platforms:\n  telegram:\n    enabled: true\n    allowed_chats: ['-100']\n    channel_prompts:\n      '-100': 'Old mode'\n",
+    );
+    let telegram = Arc::new(
+        platform(&base)
+            .with_profile(directory.path())
+            .with_config(PlatformConfig {
+                enabled: true,
+                extra: initial_extra,
+                ..PlatformConfig::default()
+            })
+            .with_live_config_watch(),
+    );
+    let (sender, mut receiver) = mpsc::channel(8);
+    let message = |id: i64, chat: i64, text: &str| {
+        json!({
+            "update_id": id,
+            "message": {
+                "message_id": id, "date": 1_700_000_000, "text": text,
+                "chat": {"id": chat, "type": "group"},
+                "from": {"id": 42, "is_bot": false, "username": "ann"},
+            }
+        })
+    };
+    let mut albums = AlbumBuffer::new();
+    assert!(
+        telegram
+            .dispatch_update(&message(1, -100, "first"), &mut albums, 0, &sender)
+            .await
+    );
+    let first = receiver.recv().await.unwrap();
+    assert_eq!(first.channel_prompt.as_deref(), Some("Old mode"));
+
+    // Edit config: only -200 is allowed now and carries a new prompt.
+    write(
+        "platforms:\n  telegram:\n    enabled: true\n    allowed_chats: ['-200']\n    channel_prompts:\n      '-200': 'New mode'\n",
+    );
+    // Disallowed chat is dropped; allowed chat is delivered with the refreshed prompt.
+    assert!(
+        telegram
+            .dispatch_update(&message(2, -100, "dropped"), &mut albums, 0, &sender)
+            .await
+    );
+    assert!(
+        telegram
+            .dispatch_update(&message(3, -200, "second"), &mut albums, 0, &sender)
+            .await
+    );
+    let second = receiver.recv().await.unwrap();
+    assert_eq!(second.text, "second");
+    assert_eq!(second.channel_prompt.as_deref(), Some("New mode"));
+
+    // Malformed edit keeps the last good gates and prompt.
+    write("platforms:\n  telegram: [broken\n");
+    assert!(
+        telegram
+            .dispatch_update(&message(4, -200, "third"), &mut albums, 0, &sender)
+            .await
+    );
+    let third = receiver.recv().await.unwrap();
+    assert_eq!(third.text, "third");
+    assert_eq!(third.channel_prompt.as_deref(), Some("New mode"));
+
+    // Removing the keys clears the old allowlist and prompt.
+    write("platforms:\n  telegram:\n    enabled: true\n");
+    assert!(
+        telegram
+            .dispatch_update(&message(5, -300, "fourth"), &mut albums, 0, &sender)
+            .await
+    );
+    let fourth = receiver.recv().await.unwrap();
+    assert_eq!(fourth.text, "fourth");
+    assert_eq!(fourth.channel_prompt, None);
+}
+
+#[test]
+fn live_config_refreshes_telegram_callback_authorization() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("config.yaml");
+    let write = |body: &str| std::fs::write(&config_path, body).unwrap();
+    write("platforms:\n  telegram:\n    enabled: true\n    allowed_users: ['42']\n");
+    let initial_extra = BTreeMap::from([("allowed_users".to_owned(), json!(["42"]))]);
+    let telegram = platform("http://127.0.0.1:1")
+        .with_profile(directory.path())
+        .with_config(PlatformConfig {
+            enabled: true,
+            extra: initial_extra,
+            ..PlatformConfig::default()
+        })
+        .with_live_config_watch();
+    let query = |id: &str, user: i64| {
+        parse_callback_query(&json!({
+            "callback_query": {
+                "id": id, "data": "ea:once:p1",
+                "from": {"id": user, "username": format!("u{user}")},
+                "message": {"message_id": 5, "chat": {"id": user, "type": "private"}}
+            }
+        }))
+        .unwrap()
+    };
+    assert!(telegram.callback_authorized(&query("q1", 42)));
+    assert!(!telegram.callback_authorized(&query("q2", 99)));
+
+    write("platforms:\n  telegram:\n    enabled: true\n    allowed_users: ['99']\n");
+    assert!(!telegram.callback_authorized(&query("q3", 42)));
+    assert!(telegram.callback_authorized(&query("q4", 99)));
+}
+
+#[tokio::test]
+async fn model_picker_expensive_warning_requires_confirmation() {
+    let (fake, base) = server().await;
+    let warning: ModelWarningCallback = Arc::new(|_provider: String, model: String| {
+        Box::pin(async move {
+            (model.contains("pro")).then(|| ModelWarning {
+                title: "Expensive Model Warning".to_owned(),
+                message: format!("{model} costs a lot"),
+            })
+        }) as ModelWarningFuture
+    });
+    type ModelWarningFuture =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Option<ModelWarning>> + Send>>;
+    let telegram = Arc::new(
+        platform(&base)
+            .with_allowed_users(["42".to_owned()])
+            .with_model_warning(warning),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback = model_callback(calls.clone(), Ok("Switched to `pro`".to_owned()));
+    let providers = vec![json!({
+        "slug": "provider",
+        "name": "Provider",
+        "models": ["cheap", "pro"],
+        "total_models": 2,
+    })];
+    let sent = telegram
+        .send_model_picker(
+            "42",
+            &providers,
+            "cheap",
+            "provider",
+            "sess-warn",
+            Some(callback),
+            Some(&json!({"user_id": "42"})),
+        )
+        .await;
+    assert!(sent.success);
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q1", "42", "42", 900, "mp:provider"))
+            .await
+    );
+    // Selecting the expensive model renders a confirmation card instead of switching.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q2", "42", "42", 900, "mm:1"))
+            .await
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(answer["text"], json!("Confirm model selection"));
+    let warning_edit = fake.calls("editMessageText").pop().unwrap();
+    let warning_text = warning_edit["text"].as_str().unwrap();
+    assert!(
+        warning_text.contains("Expensive Model Warning"),
+        "{warning_text}"
+    );
+    assert!(warning_text.contains("pro costs a lot"), "{warning_text}");
+    let buttons = keyboard_buttons(&warning_edit);
+    assert!(buttons.iter().any(|b| b["callback_data"] == json!("mc:1")));
+    assert!(buttons.iter().any(|b| b["callback_data"] == json!("mb")));
+    assert!(buttons.iter().any(|b| b["callback_data"] == json!("mx")));
+    assert!(
+        telegram
+            .model_picker_state
+            .lock()
+            .unwrap()
+            .contains_key("42")
+    );
+
+    // Confirming switches the model and consumes the picker.
+    assert!(
+        telegram
+            .handle_callback_query(&picker_click("q3", "42", "42", 900, "mc:1"))
+            .await
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("42".to_owned(), "pro".to_owned(), "provider".to_owned())]
+    );
+    assert!(
+        fake.calls("editMessageText").pop().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Switched")
+    );
+    let decision = telegram.interaction_decisions().pop().unwrap();
+    assert_eq!(decision["kind"], json!("model_picker"));
+    assert_eq!(decision["model_id"], json!("pro"));
+    assert_eq!(decision["success"], json!(true));
+}
+
+#[tokio::test]
+async fn slash_confirm_callback_resolves_live_registry_and_sends_follow_up() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned(), "99".to_owned()]));
+    let registry = Arc::new(crate::slash_confirm::SlashConfirmRegistry::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let handler: crate::slash_confirm::SlashConfirmHandler = Arc::new(move |choice| {
+        let seen = seen_clone.clone();
+        Box::pin(async move {
+            seen.lock().unwrap().push(choice);
+            Ok(Some("Reloaded MCP servers".to_owned()))
+        })
+    });
+    registry.register("sess-2", "c1", "/reload mcp", handler, None);
+    telegram.attach_slash_confirm_registry(registry.clone());
+    let sent = telegram
+        .send_slash_confirm("42", "Confirm", "Run /reload mcp?", "sess-2", "c1", None)
+        .await;
+    assert!(sent.success);
+    let click = |id: &str, user: &str, data: &str| {
+        json!({
+            "update_id": 1,
+            "callback_query": {
+                "id": id,
+                "from": {"id": user.parse::<i64>().unwrap(), "is_bot": false, "username": "owner"},
+                "data": data,
+                "message": {
+                    "message_id": 900,
+                    "text": "Confirm",
+                    "chat": {"id": 42, "type": "private"},
+                },
+            }
+        })
+    };
+    assert!(
+        telegram
+            .handle_callback_query(&click("q1", "42", "sc:once:c1"))
+            .await
+    );
+    assert_eq!(*seen.lock().unwrap(), vec!["once".to_owned()]);
+    assert!(registry.get_pending("sess-2").is_none());
+    let follow_up = fake.calls("sendMessage").pop().unwrap();
+    assert_eq!(follow_up["chat_id"], json!("42"));
+    assert!(
+        follow_up["text"]
+            .as_str()
+            .unwrap()
+            .contains("Reloaded MCP servers"),
+        "{follow_up}"
+    );
+    // Duplicate click is refused locally and never runs the handler twice.
+    assert!(
+        telegram
+            .handle_callback_query(&click("q2", "42", "sc:always:c1"))
+            .await
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // Authority refusal leaves both the local prompt and pending registry entry unresolved.
+    let mut authority = crate::approval::ApprovalAuthority {
+        requester_id: "42".to_owned(),
+        requester_name: "Ann".to_owned(),
+        ..crate::approval::ApprovalAuthority::default()
+    };
+    authority.approvers = vec!["42".to_owned()];
+    let seen_refusal = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_refusal.clone();
+    registry.register(
+        "sess-3",
+        "c2",
+        "/reload mcp",
+        Arc::new(move |choice| {
+            let seen = seen_clone.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(choice);
+                Ok(Some("done".to_owned()))
+            })
+        }),
+        Some(authority),
+    );
+    assert!(
+        telegram
+            .send_slash_confirm("42", "Confirm", "Run /reload mcp?", "sess-3", "c2", None)
+            .await
+            .success
+    );
+    assert!(
+        telegram
+            .handle_callback_query(&click("q3", "99", "sc:once:c2"))
+            .await
+    );
+    let refusal = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(refusal["show_alert"], json!(true));
+    assert!(
+        refusal["text"].as_str().unwrap().contains("Ann"),
+        "{refusal}"
+    );
+    assert!(seen_refusal.lock().unwrap().is_empty());
+    assert!(registry.get_pending("sess-3").is_some());
+    assert!(
+        telegram
+            .handle_callback_query(&click("q4", "42", "sc:always:c2"))
+            .await
+    );
+    assert_eq!(*seen_refusal.lock().unwrap(), vec!["always".to_owned()]);
+    assert!(registry.get_pending("sess-3").is_none());
 }
